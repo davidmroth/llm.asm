@@ -20,6 +20,9 @@ extern kernel_main
 extern serial_putc
 extern console_write_cstr
 extern write_hex64_raw
+extern g_smp_apic_base
+extern msr_read_insn
+extern msr_read_fault
 
 global _start
 global enable_avx_fpu
@@ -257,16 +260,38 @@ enable_avx_fpu:
     ret
 
 ; ----------------------------------------------------------------------------
-; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics
+; 256-entry 64-bit IDT:
+;   - Vectors 0..31:   CPU exception reporters
+;   - Vectors 32..254: Local APIC EOI + iretq (for one-shot wake timer & IRQs)
+;   - Vector 255:      Local APIC spurious handler (iretq without EOI)
 ; ----------------------------------------------------------------------------
 idt_setup_and_load:
     lea     rdi, [rel idt64]
     lea     rsi, [rel isr_stub_table]
     xor     ecx, ecx
-.fill:
+.fill_exc:
     cmp     ecx, 32
-    jae     .load
-    mov     rax, [rsi + rcx*8]          ; handler address
+    jae     .fill_irq
+    mov     rax, [rsi + rcx*8]
+    call    idt_write_gate
+    inc     ecx
+    jmp     .fill_exc
+.fill_irq:
+    cmp     ecx, 255
+    jae     .fill_spurious
+    lea     rax, [rel irq_apic_eoi_stub]
+    call    idt_write_gate
+    inc     ecx
+    jmp     .fill_irq
+.fill_spurious:
+    lea     rax, [rel irq_spurious_stub]
+    call    idt_write_gate
+    lidt    [rel idt64_ptr]
+    ret
+
+; Internal: write one 16-byte 64-bit Interrupt Gate at [rdi] for handler rax,
+; advancing rdi by 16. Preserves rsi and rcx.
+idt_write_gate:
     mov     [rdi + 0], ax               ; offset 15..0
     mov     word [rdi + 2], 0x08        ; 64-bit code selector
     mov     byte [rdi + 4], 0           ; IST = 0
@@ -277,15 +302,26 @@ idt_setup_and_load:
     mov     [rdi + 8], eax              ; offset 63..32
     mov     dword [rdi + 12], 0         ; reserved
     add     rdi, 16
-    inc     ecx
-    jmp     .fill
-.load:
-    lidt    [rel idt64_ptr]
     ret
 
 idt_load:
     lidt    [rel idt64_ptr]
     ret
+
+; External / Local APIC IRQ handler (vectors 32..254): send Local APIC EOI.
+irq_apic_eoi_stub:
+    push    rax
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .no_apic
+    mov     dword [rax + APIC_REG_EOI], 0
+.no_apic:
+    pop     rax
+    iretq
+
+; Local APIC spurious IRQ handler (vector 0xFF): per Intel SDM, do NOT EOI.
+irq_spurious_stub:
+    iretq
 
 ; Common CPU exception reporter (prints vector + RIP + error code to COM1 & halts)
 isr_common:
@@ -343,7 +379,24 @@ ISR_NOERR 9
 ISR_ERR   10
 ISR_ERR   11
 ISR_ERR   12
-ISR_ERR   13
+
+; #GP. A guarded MSR read (kernel/msr.asm) resumes at its fault label with the
+; error code dropped. Every other general protection fault is fatal.
+isr_stub_13:
+    push    rax
+    lea     rax, [rel msr_read_insn]
+    cmp     [rsp + 16], rax             ; [rsp] = rax, [rsp+8] = err, [rsp+16] = rip
+    jne     isr_stub_13_fatal
+    lea     rax, [rel msr_read_fault]
+    mov     [rsp + 16], rax
+    pop     rax
+    add     rsp, 8
+    iretq
+isr_stub_13_fatal:
+    pop     rax
+    push    qword 13
+    jmp     isr_common
+
 ISR_ERR   14
 ISR_NOERR 15
 ISR_NOERR 16
@@ -381,7 +434,7 @@ gdt64_ptr:
 
 align 8
 idt64_ptr:
-    dw 32 * 16 - 1
+    dw 256 * 16 - 1
     dq idt64
 
 align 8
@@ -411,7 +464,7 @@ pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
 fb_pd_spare:    resb 2 * 4096           ; two extra page directories for a GOP framebuffer above 4 GiB
 
 alignb 16
-idt64:          resb 32 * 16
+idt64:          resb 256 * 16
 
 alignb 16
 bsp_stack:      resb BSP_STACK_SIZE

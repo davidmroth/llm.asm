@@ -13,14 +13,18 @@ global input_poll
 global input_kbd_name
 global input_notes
 
+extern serial_is_present
 extern serial_try_getc
 extern ps2_device
 extern xhci_device
+
+%define INPUT_DEV_COUNT 3
 
 ; void input_bus_init(void)
 input_bus_init:
     push    rbx
     push    r12
+    mov     dword [rel poll_cursor], 0
     lea     rbx, [rel input_table]
 .probe:
     mov     r12, [rbx]
@@ -40,27 +44,37 @@ input_bus_init:
     ret
 
 ; int32 input_poll(void) -> byte, or -1
+; Round-robin across input_table so no noisy device can ever starve another.
 input_poll:
     push    rbx
     push    r12
+    push    r13
     lea     rbx, [rel input_table]
+    mov     r13d, INPUT_DEV_COUNT
 .next:
-    mov     r12, [rbx]
-    test    r12, r12
+    test    r13d, r13d
     jz      .none
+    dec     r13d
+    mov     eax, [rel poll_cursor]
+    lea     ecx, [rax + 1]
+    cmp     ecx, INPUT_DEV_COUNT
+    jb      .store_cur
+    xor     ecx, ecx
+.store_cur:
+    mov     [rel poll_cursor], ecx
+    mov     r12, [rbx + rax * 8]
     cmp     byte [r12 + InputDevice.alive], 0
-    je      .skip
+    je      .next
     mov     rdi, r12
     mov     rax, [r12 + InputDevice.ops]
     call    [rax + InputOps.poll]
     cmp     eax, -1
     jne     .out
-.skip:
-    add     rbx, 8
     jmp     .next
 .none:
     mov     eax, -1
 .out:
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -155,8 +169,7 @@ input_append:
     ret
 
 serial_probe:
-    mov     eax, 1
-    ret
+    jmp     serial_is_present
 
 serial_poll:
     jmp     serial_try_getc
@@ -181,9 +194,9 @@ serial_device:
     dq 0
 
 input_table:
-    dq serial_device
     dq ps2_device
     dq xhci_device
+    dq serial_device
     dq 0
 
 name_none:
@@ -191,6 +204,8 @@ name_none:
 
 section .bss
 alignb 8
+poll_cursor:
+    resd 1
 input_kbd_name:
     resb 32
 

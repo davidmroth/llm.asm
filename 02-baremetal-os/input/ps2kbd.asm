@@ -7,6 +7,11 @@ default rel
 %include "input.inc"
 %include "os_constants.inc"
 
+%define PS2_REPLY_ACK       0xFA
+%define PS2_REPLY_RESEND    0xFE
+%define PS2_SEND_TRIES      3
+%define PS2_REPLY_SKIP_MAX  8
+
 section .text
 
 global ps2_device
@@ -41,8 +46,12 @@ ps2_probe:
     mov     edi, 0xAE
     call    ps2_command
     call    ps2_flush
+    ; An 8042 with nothing plugged in still answers its own commands. Only a
+    ; keyboard that acknowledges "enable scanning" is named on the boot line.
     mov     edi, 0xF4
     call    ps2_keyboard
+    test    eax, eax
+    jz      .absent
     mov     rdi, [rbx + InputDevice.priv]
     call    keymap_reset
     mov     eax, 1
@@ -85,16 +94,18 @@ ps2_poll:
     ret
 
 ; edi = command byte for port 0x64. eax = 1 when the controller accepted it.
+; The wait reuses edi for its timeout, so the command is parked in rbx.
 ps2_command:
+    push    rbx
+    mov     ebx, edi
     call    ps2_wait_write
     test    eax, eax
-    jz      .no
-    mov     eax, edi
+    jz      .out
+    mov     eax, ebx
     out     PS2_STATUS, al
     mov     eax, 1
-    ret
-.no:
-    xor     eax, eax
+.out:
+    pop     rbx
     ret
 
 ; eax = config byte, or -1 on timeout.
@@ -135,34 +146,43 @@ ps2_write_config:
     ret
 
 ; edi = byte for the keyboard. eax = 1 on ACK.
+; A key held during boot puts scancodes ahead of the ACK, so a bounded number
+; of bytes that are neither ACK nor RESEND are skipped.
 ps2_keyboard:
     push    rbx
     push    r12
+    push    r13
     mov     r12d, edi
-    mov     ebx, 2
-.retry:
+    mov     ebx, PS2_SEND_TRIES
+.send:
     call    ps2_wait_write
     test    eax, eax
     jz      .no
     mov     eax, r12d
     out     PS2_DATA, al
+    mov     r13d, PS2_REPLY_SKIP_MAX
+.reply:
     call    ps2_wait_read
     test    eax, eax
     jz      .no
-    xor     eax, eax
     in      al, PS2_DATA
-    cmp     al, 0xFA
+    cmp     al, PS2_REPLY_ACK
     je      .yes
-    cmp     al, 0xFE
-    jne     .no
+    cmp     al, PS2_REPLY_RESEND
+    je      .resend
+    dec     r13d
+    jnz     .reply
+    jmp     .no
+.resend:
     dec     ebx
-    jnz     .retry
+    jnz     .send
 .no:
     xor     eax, eax
     jmp     .out
 .yes:
     mov     eax, 1
 .out:
+    pop     r13
     pop     r12
     pop     rbx
     ret

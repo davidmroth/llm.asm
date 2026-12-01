@@ -23,6 +23,9 @@ extern idt64_ptr
 extern enable_avx_fpu
 extern pit_delay_us
 extern timer_ns
+extern power_ap_init
+extern power_ap_mwait
+extern power_ap_wake
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
@@ -33,6 +36,7 @@ section .text
 
 global smp_init
 global tp_shutdown
+global tp_set_idle
 global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
@@ -40,6 +44,8 @@ global tp_gqa_attn
 global g_smp_total_cpus
 global g_smp_online_cpus
 global g_smp_apic_base
+global g_ioapic_addrs
+global g_n_ioapics
 
 ; ----------------------------------------------------------------------------
 ; uint64 smp_init(uint64 max_threads in rdi; 0 = use all detected CPUs)
@@ -59,9 +65,10 @@ smp_init:
 
     mov     r12, rdi                    ; requested max_threads (0 = all)
 
-    ; Initialize thread pool state
+    ; Initialize thread pool state (idle=1 during boot wait until inference)
     mov     qword [rel tp_n_threads], 1
     mov     dword [rel tp_gen], 0
+    mov     dword [rel tp_idle], 1
     mov     dword [rel tp_stop], 0
     mov     dword [rel smp_next_tid], 1
     mov     dword [rel g_smp_online_cpus], 1
@@ -310,6 +317,7 @@ acpi_discover_madt:
     push    r12
     push    r13
     mov     dword [rel n_ap_ids], 0
+    mov     dword [rel g_n_ioapics], 0
     mov     dword [rel g_smp_total_cpus], 1
 
     ; 1. Scan EBDA (BDA 0x40E << 4, 1 KiB)
@@ -416,8 +424,25 @@ acpi_discover_madt:
 
     cmp     ecx, 0                      ; Type 0: Processor Local APIC
     je      .madt_lapic
+    cmp     ecx, 1                      ; Type 1: I/O APIC
+    je      .madt_ioapic
     cmp     ecx, 9                      ; Type 9: Processor Local x2APIC
     je      .madt_x2apic
+    jmp     .madt_next
+
+.madt_ioapic:
+    cmp     edx, 12
+    jb      .madt_next
+    mov     ecx, [rel g_n_ioapics]
+    cmp     ecx, 4
+    jae     .madt_next
+    mov     eax, [r12 + 4]              ; 32-bit I/O APIC physical address
+    test    eax, eax
+    jz      .madt_next
+    lea     r8, [rel g_ioapic_addrs]
+    mov     [r8 + rcx * 4], eax
+    inc     ecx
+    mov     [rel g_n_ioapics], ecx
     jmp     .madt_next
 
 .madt_lapic:
@@ -534,6 +559,8 @@ ap_entry64:
 
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
+    mov     edi, r12d
+    call    power_ap_init
 
     ; Record own APIC ID in ap_started[] and announce online
     mov     rax, [rel g_smp_apic_base]
@@ -549,13 +576,27 @@ ap_entry64:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
     jne     .got_job
+    cmp     dword [rel tp_idle], 0
+    jne     .worker_sleep
     pause
+    jmp     .worker_wait
+
+.worker_sleep:
+    lea     rdi, [rel tp_gen]
+    mov     esi, r13d
+    mov     edx, r12d
+    call    power_ap_mwait
     jmp     .worker_wait
 
 .got_job:
     cmp     dword [rel tp_stop], 0
     jne     .ap_halt
     mov     r13d, eax                   ; latch new generation
+    cmp     dword [rel tp_idle], 0
+    jne     .keep_idle_hwp
+    mov     edi, r12d
+    call    power_ap_wake
+.keep_idle_hwp:
 
     ; Only participate if tid < tp_n_threads
     mov     r8, [rel tp_n_threads]
@@ -643,11 +684,19 @@ ap_entry64:
     jmp     .ap_halt
 
 ; ----------------------------------------------------------------------------
+; void tp_set_idle(uint32 idle in edi) — toggle AP monitor/mwait idle vs spin
+; ----------------------------------------------------------------------------
+tp_set_idle:
+    mov     [rel tp_idle], edi
+    ret
+
+; ----------------------------------------------------------------------------
 ; void tp_shutdown(void) — halts all AP workers cleanly
 ; ----------------------------------------------------------------------------
 tp_shutdown:
     cmp     dword [rel g_smp_online_cpus], 1
     jle     .ret
+    mov     dword [rel tp_idle], 0
     mov     dword [rel tp_stop], 1
     lock inc dword [rel tp_gen]
 .ret:
@@ -889,6 +938,10 @@ default rel
 section .bss
 alignb 64
 tp_gen:            resd 1
+                   resb 60              ; isolated 64B cache line for monitor/mwait
+
+alignb 64
+tp_idle:           resd 1
 tp_stop:           resd 1
 tp_n_threads:      resq 1
 tp_W:              resq 1
@@ -906,6 +959,8 @@ g_smp_total_cpus:  resd 1
 g_smp_online_cpus: resd 1
 smp_next_tid:      resd 1
 n_ap_ids:          resd 1
+g_n_ioapics:       resd 1
+g_ioapic_addrs:    resd 4
 bsp_apic_id:       resb 1
 ap_apic_ids:       resb OS_MAX_CPUS
 ap_started:        resb 256

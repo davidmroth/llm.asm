@@ -17,6 +17,7 @@ default rel
 section .text
 
 global serial_init
+global serial_is_present
 global serial_putc
 global serial_try_getc
 global vga_clear
@@ -26,6 +27,7 @@ global console_write
 global console_write_cstr
 global console_putc
 global console_readline
+global console_status_write
 global pit_delay_us
 global timer_init
 global timer_ns
@@ -36,6 +38,10 @@ global tsc_deadline_us
 global tsc_deadline_reached
 
 extern input_poll
+extern power_boot_idle_wait
+extern power_note_activity
+extern power_meter_tick
+extern fb_status_write
 
 extern g_boot_tsc
 extern fb_prepare
@@ -47,8 +53,17 @@ extern fb_active
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
+;
+; Laptops without a legacy 16550 UART on LPC/eSPI return 0xFF on unclaimed I/O
+; ports. Probing the scratch register + LSR avoids treating floating 0xFF reads
+; as continuous input bytes (which would starve keyboards and CPU idle sleep).
 ; ============================================================================
 serial_init:
+    mov     byte [rel g_serial_present], 0
+    call    serial_detect_scratch
+    test    eax, eax
+    jz      .absent
+
     mov     dx, COM1_IER
     xor     al, al
     out     dx, al                      ; Disable interrupts
@@ -75,24 +90,64 @@ serial_init:
     mov     dx, COM1_MCR
     mov     al, 0x03                    ; DTR + RTS
     out     dx, al
+
+    mov     dx, COM1_LSR
+    in      al, dx
+    cmp     al, 0xFF                    ; Floating bus check after init
+    je      .absent
+    mov     byte [rel g_serial_present], 1
+.absent:
+    ret
+
+; Internal: verify 16550 scratch register (0x3FF) holds 0x5A and 0xA5 across bus clear.
+serial_detect_scratch:
+    mov     dx, COM1_SCR
+    mov     al, 0x5A
+    out     dx, al
+    xor     al, al
+    out     0x80, al
+    in      al, dx
+    cmp     al, 0x5A
+    jne     .no
+    mov     al, 0xA5
+    out     dx, al
+    xor     al, al
+    out     0x80, al
+    in      al, dx
+    cmp     al, 0xA5
+    jne     .no
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
+    ret
+
+; int32 serial_is_present(void) -> eax = 1 if 16550 UART detected at 0x3F8
+serial_is_present:
+    movzx   eax, byte [rel g_serial_present]
     ret
 
 ; void serial_putc(uint8 al)
 ; boot.asm and the framebuffer logger call this with the byte in AL and
-; expect rdi, rsi, and rcx preserved. A missing COM1 reads LSR as 0, so an
-; unbounded THRE poll never returns and the banner stays off the panel.
+; expect rdi, rsi, and rcx preserved.
 serial_putc:
+    cmp     byte [rel g_serial_present], 0
+    je      .skip
     push    rcx
     mov     r8b, al
     mov     dx, COM1_LSR
     mov     ecx, 100000
 .wait:
     in      al, dx
+    cmp     al, 0xFF
+    je      .bail
     test    al, 0x20                    ; THRE (Transmit Holding Register Empty)
     jnz     .send
     dec     ecx
     jnz     .wait
+.bail:
     pop     rcx
+.skip:
     ret
 .send:
     mov     dx, COM1_PORT
@@ -101,15 +156,22 @@ serial_putc:
     pop     rcx
     ret
 
-; int32 serial_try_getc(void) -> eax = byte (0..255) or -1 if empty
+; int32 serial_try_getc(void) -> eax = byte (0..255) or -1 if empty / error
 serial_try_getc:
+    cmp     byte [rel g_serial_present], 0
+    je      .none
     mov     dx, COM1_LSR
     in      al, dx
+    cmp     al, 0xFF                    ; Floating bus guard
+    je      .none
     test    al, 0x01                    ; DR (Data Ready)
     jz      .none
+    mov     cl, al
     mov     dx, COM1_PORT
-    xor     eax, eax
-    in      al, dx
+    in      al, dx                      ; Always pop FIFO byte
+    test    cl, 0x18                    ; Reject Break Interrupt / Framing Error
+    jnz     .none
+    movzx   eax, al
     ret
 .none:
     mov     eax, -1
@@ -131,7 +193,7 @@ vga_clear:
     jz      .vga_text
     mov     dil, [rel vga_attr]
     call    fb_clear
-    ret
+    jmp     console_status_repaint
 .vga_text:
     mov     dil, [rel vga_attr]
     movzx   eax, dil
@@ -141,10 +203,11 @@ vga_clear:
     shl     eax, 16
     or      eax, edx                    ; 2 cells in eax
     mov     rdi, VGA_MEM
-    mov     ecx, (VGA_COLS * VGA_ROWS) / 2
+    mov     ecx, (VGA_COLS * VGA_TEXT_ROWS) / 2
+    cld
     rep     stosd
     call    vga_update_cursor
-    ret
+    jmp     console_status_repaint
 
 ; void vga_set_color(uint8 attr in dil)
 vga_set_color:
@@ -185,7 +248,8 @@ vga_scroll:
     push    rcx
     mov     rdi, VGA_MEM
     mov     rsi, VGA_MEM + (VGA_COLS * 2)
-    mov     ecx, ((VGA_ROWS - 1) * VGA_COLS) / 2
+    mov     ecx, ((VGA_TEXT_ROWS - 1) * VGA_COLS) / 2
+    cld
     rep     movsd
 
     ; Clear bottom row with current attribute
@@ -197,7 +261,7 @@ vga_scroll:
     or      eax, edx
     mov     ecx, VGA_COLS / 2
     rep     stosd
-    mov     dword [rel vga_row], VGA_ROWS - 1
+    mov     dword [rel vga_row], VGA_TEXT_ROWS - 1
     pop     rcx
     pop     rsi
     pop     rdi
@@ -274,7 +338,7 @@ vga_emit_ascii:
 .advance_row:
     mov     eax, [rel vga_row]
     inc     eax
-    cmp     eax, VGA_ROWS
+    cmp     eax, VGA_TEXT_ROWS
     jb      .store_row
     call    vga_scroll
     ret
@@ -450,6 +514,55 @@ console_write_cstr:
     ret
 
 ; ============================================================================
+; Status line: one row of live state at the bottom of the screen.
+; It is not sent to the serial port; a log should not fill with a line that
+; repeats every second.
+; ============================================================================
+
+; void console_status_write(const char *text in rdi)
+; Keeps a copy so a screen clear can put the line back.
+console_status_write:
+    lea     rdx, [rel status_text]
+    mov     ecx, CONSOLE_STATUS_MAX - 1
+.copy:
+    mov     al, [rdi]
+    test    al, al
+    jz      .end
+    mov     [rdx], al
+    inc     rdi
+    inc     rdx
+    dec     ecx
+    jnz     .copy
+.end:
+    mov     byte [rdx], 0
+    jmp     console_status_repaint
+
+console_status_repaint:
+    lea     rdi, [rel status_text]
+    cmp     byte [rel fb_active], 0
+    jne     fb_status_write
+    jmp     vga_status_write
+
+; rdi = text. Fills the whole row so a shorter line leaves nothing behind.
+vga_status_write:
+    mov     rsi, rdi
+    mov     rdi, VGA_MEM + (VGA_STATUS_ROW * VGA_COLS * 2)
+    mov     ecx, VGA_COLS
+    mov     ah, VGA_ATTR_STATUS
+    cld
+.cell:
+    mov     al, ' '
+    cmp     byte [rsi], 0
+    je      .put
+    mov     al, [rsi]
+    inc     rsi
+.put:
+    stosw
+    dec     ecx
+    jnz     .cell
+    ret
+
+; ============================================================================
 ; Interactive Line Reader. The input bus owns serial and every keyboard.
 ; int64 console_readline(char *buf in rdi, uint64 max_len in rsi)
 ; Returns length >= 0 (NUL-terminated), or -1 on Ctrl-D (EOF).
@@ -466,10 +579,14 @@ console_readline:
     call    input_poll
     cmp     eax, -1
     jne     .got_char
-    pause
+    call    power_boot_idle_wait
+    call    power_meter_tick
     jmp     .poll
 
 .got_char:
+    push    rax
+    call    power_note_activity
+    pop     rax
     ; Ignore trailing '\n' right after '\r'
     cmp     eax, 10
     jne     .not_lf_after_cr
@@ -764,5 +881,7 @@ vga_row:        resd 1
 vga_col:        resd 1
 utf8_cp:        resd 1
 utf8_rem:       resd 1
-vga_attr:       resb 1
-last_was_cr:    resb 1
+vga_attr:         resb 1
+last_was_cr:      resb 1
+g_serial_present: resb 1
+status_text:      resb CONSOLE_STATUS_MAX

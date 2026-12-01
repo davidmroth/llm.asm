@@ -19,6 +19,7 @@ FB_GLYPH_W equ 8
 FB_GLYPH_H equ 16
 FB_COLS_MAX equ 240
 FB_ROWS_MAX equ 60
+FB_NO_STATUS_ROW equ 0xFFFFFFFF
 
 section .text
 
@@ -36,6 +37,7 @@ global fb_emit_ascii
 global fb_update_cursor
 global fb_set_attr
 global fb_active
+global fb_status_write
 
 ; int fb_prepare(uint8 attr in dil) -> eax = 1 when the framebuffer is live
 fb_prepare:
@@ -99,6 +101,7 @@ fb_clear:
     shl     eax, 8
     mov     al, ' '
     rep     stosw
+    call    fb_forget_status_cells
     call    fb_place_cursor
     pop     r15
     pop     r14
@@ -106,6 +109,83 @@ fb_clear:
     pop     r12
     pop     rbx
     dec     dword [rel fb_draw_depth]
+    ret
+
+; void fb_status_write(const char *text in rdi)
+; Shows text on the reserved bottom row, padded with blanks to the panel
+; width. The scanout buffer is uncached and slow to write, so only the cells
+; that changed are repainted.
+fb_status_write:
+    cmp     byte [rel fb_active], 0
+    je      .ret
+    cmp     dword [rel fb_status_row], FB_NO_STATUS_ROW
+    je      .ret
+    cmp     dword [rel fb_draw_depth], 0
+    jne     .ret
+    inc     dword [rel fb_draw_depth]
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    call    fb_status_unlocked
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    dec     dword [rel fb_draw_depth]
+.ret:
+    ret
+
+; rdi = text.
+fb_status_unlocked:
+    mov     r12, rdi
+    xor     r13d, r13d
+    call    fb_status_cells
+    mov     r14, rax
+.cell:
+    cmp     r13d, [rel fb_cols]
+    jae     .done
+    mov     al, ' '
+    cmp     byte [r12], 0
+    je      .have
+    mov     al, [r12]
+    inc     r12
+.have:
+    mov     ah, VGA_ATTR_STATUS
+    cmp     [r14 + r13 * 2], ax
+    je      .next
+    mov     [r14 + r13 * 2], ax
+    mov     edi, r13d
+    mov     esi, [rel fb_status_row]
+    call    fb_paint_cell
+.next:
+    inc     r13d
+    jmp     .cell
+.done:
+    ret
+
+; rax = first stored cell of the status row.
+fb_status_cells:
+    mov     eax, [rel fb_status_row]
+    imul    eax, eax, FB_COLS_MAX * 2
+    lea     rdx, [rel fb_cells]
+    add     rax, rdx
+    ret
+
+; A full-screen fill has just erased the status row. Zeroing its stored cells
+; makes the next fb_status_write repaint every one of them.
+fb_forget_status_cells:
+    cmp     dword [rel fb_status_row], FB_NO_STATUS_ROW
+    je      .ret
+    call    fb_status_cells
+    mov     rdi, rax
+    mov     ecx, FB_COLS_MAX
+    xor     eax, eax
+    cld
+    rep     stosw
+.ret:
     ret
 
 ; void fb_emit_ascii(uint8 al)
@@ -180,6 +260,7 @@ fb_try_bind:
     call    fb_choose_geometry
     test    eax, eax
     jz      .reject_geom
+    call    fb_reserve_status_row
     mov     rdi, [rel fb_base]
     mov     esi, [rel fb_pitch]
     mov     eax, [rel fb_height]
@@ -319,6 +400,20 @@ fb_choose_geometry:
     ret
 .fail:
     xor     eax, eax
+    ret
+
+; The bottom text row becomes the status line. Scrolling, clearing, and the
+; cursor all stop at fb_rows, so taking the row out of fb_rows is enough to
+; keep it still. A panel with a single row has no status line.
+fb_reserve_status_row:
+    mov     dword [rel fb_status_row], FB_NO_STATUS_ROW
+    mov     eax, [rel fb_rows]
+    cmp     eax, 2
+    jb      .ret
+    dec     eax
+    mov     [rel fb_rows], eax
+    mov     [rel fb_status_row], eax
+.ret:
     ret
 
 ; ecx = scale, r8d = minimum columns, r9d = minimum rows
@@ -741,17 +836,23 @@ fb_paint_cursor:
     mov     edx, eax
     jmp     fb_fill_rect
 
-; edi = column, esi = row. Redraws the stored cell with no cursor bar.
+; edi = column, esi = text row. Redraws the stored cell with no cursor bar.
 fb_redraw_cell:
+    cmp     edi, [rel fb_cols]
+    jae     .ret
+    cmp     esi, [rel fb_rows]
+    jae     .ret
+    jmp     fb_paint_cell
+.ret:
+    ret
+
+; edi = column, esi = row, both already known to be on the panel.
+fb_paint_cell:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
-    cmp     edi, [rel fb_cols]
-    jae     .out
-    cmp     esi, [rel fb_rows]
-    jae     .out
     mov     r12d, edi
     mov     r13d, esi
     mov     eax, esi
@@ -1129,6 +1230,7 @@ fb_row:         resd 1
 fb_cur_col:     resd 1
 fb_cur_row:     resd 1
 fb_draw_depth:  resd 1
+fb_status_row:  resd 1
 fb_spares_used: resd 1
 fb_pd_slot:     resd 2
 

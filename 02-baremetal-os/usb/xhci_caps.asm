@@ -1,4 +1,4 @@
-; Pure xHCI capability decode and the one-line controller report.
+; Pure xHCI capability / speed helpers and the one-line controller report.
 ; HCSPARAMS2 splits the scratchpad count into a high half at bits 25:21
 ; and a low half at bits 31:27. The high half is the more significant one.
 
@@ -11,7 +11,13 @@ section .text
 
 global xhci_scratch_count
 global xhci_scratch_fits
+global xhci_ep0_initial_mps
 global xhci_format_note
+
+extern line_putc
+extern line_put
+extern line_hex
+extern line_dec
 
 ; edi = HCSPARAMS2. eax = scratchpad pages, 0..1023.
 xhci_scratch_count:
@@ -35,6 +41,22 @@ xhci_scratch_fits:
     xor     eax, eax
     ret
 
+; edi = xHCI PORTSC speed ID (1=FS, 2=LS, 3=HS, >=4=SS/SS+).
+; eax = spec-required initial EP0 Max Packet Size before GET_DESCRIPTOR.
+xhci_ep0_initial_mps:
+    cmp     edi, 4
+    jae     .ss
+    cmp     edi, 3
+    je      .hs
+    mov     eax, 8
+    ret
+.hs:
+    mov     eax, 64
+    ret
+.ss:
+    mov     eax, 512
+    ret
+
 ; rdi = XhciNote*, rsi = dest, rdx = exclusive end.
 ; eax = bytes written, not counting the NUL. A short buffer is truncated.
 xhci_format_note:
@@ -51,32 +73,40 @@ xhci_format_note:
     mov     rbx, r14
     mov     byte [rbx], 0
     lea     rsi, [rel note_pfx]
-    call    note_put
+    call    line_put
     mov     eax, [r12 + XhciNote.reason]
     cmp     eax, XHCI_NOTE_NONE
     je      .reason
     mov     edi, [r12 + XhciNote.bdf]
     call    note_bdf
     lea     rsi, [rel note_bar]
-    call    note_put
+    call    line_put
     mov     rdi, [r12 + XhciNote.bar]
     mov     esi, 16
-    call    note_hex
+    call    line_hex
     lea     rsi, [rel note_sp]
-    call    note_put
+    call    line_put
     mov     edi, [r12 + XhciNote.scratch]
-    call    note_dec
+    call    line_dec
     lea     rsi, [rel note_ports]
-    call    note_put
+    call    line_put
     mov     edi, [r12 + XhciNote.ports]
     mov     esi, 8
-    call    note_hex
+    call    line_hex
+    lea     rsi, [rel note_devs]
+    call    line_put
+    mov     edi, [r12 + XhciNote.devs]
+    call    line_dec
+    lea     rsi, [rel note_kbds]
+    call    line_put
+    mov     edi, [r12 + XhciNote.kbds]
+    call    line_dec
     mov     al, ' '
-    call    note_putc
+    call    line_putc
 .reason:
     call    note_reason
     mov     al, 10
-    call    note_putc
+    call    line_putc
     mov     rax, rbx
     sub     rax, r14
     jmp     .out
@@ -97,23 +127,23 @@ note_bdf:
     shr     eax, 16
     mov     edi, eax
     mov     esi, 2
-    call    note_hex
+    call    line_hex
     mov     al, ':'
-    call    note_putc
+    call    line_putc
     mov     eax, r12d
     shr     eax, 11
     and     eax, 31
     mov     edi, eax
     mov     esi, 2
-    call    note_hex
+    call    line_hex
     mov     al, '.'
-    call    note_putc
+    call    line_putc
     mov     eax, r12d
     shr     eax, 8
     and     eax, 7
     mov     edi, eax
     mov     esi, 1
-    call    note_hex
+    call    line_hex
     pop     r12
     ret
 
@@ -123,80 +153,10 @@ note_reason:
     ja      .bad
     lea     rdx, [rel reason_name]
     mov     rsi, [rdx + rax * 8]
-    jmp     note_put
+    jmp     line_put
 .bad:
     lea     rsi, [rel word_bad]
-    jmp     note_put
-
-; rsi = cstring.
-note_put:
-    mov     al, [rsi]
-    test    al, al
-    jz      .done
-    call    note_putc
-    inc     rsi
-    jmp     note_put
-.done:
-    ret
-
-; al = byte.
-note_putc:
-    cmp     rbx, r13
-    jae     .drop
-    mov     [rbx], al
-    inc     rbx
-    mov     byte [rbx], 0
-.drop:
-    ret
-
-; rdi = value, esi = digit count. High nibble first.
-note_hex:
-    push    r12
-    push    r14
-    mov     r12, rdi
-    mov     r14d, esi
-.next:
-    test    r14d, r14d
-    jz      .done
-    dec     r14d
-    mov     rax, r12
-    mov     ecx, r14d
-    shl     ecx, 2
-    shr     rax, cl
-    and     eax, 15
-    cmp     al, 10
-    jb      .digit
-    add     al, 'a' - 10
-    jmp     .emit
-.digit:
-    add     al, '0'
-.emit:
-    call    note_putc
-    jmp     .next
-.done:
-    pop     r14
-    pop     r12
-    ret
-
-; edi = unsigned value. No leading zeros.
-note_dec:
-    push    r12
-    mov     eax, edi
-    lea     r12, [rel dec_tmp + 15]
-    mov     byte [r12], 0
-.next:
-    xor     edx, edx
-    mov     ecx, 10
-    div     ecx
-    add     dl, '0'
-    dec     r12
-    mov     [r12], dl
-    test    eax, eax
-    jnz     .next
-    mov     rsi, r12
-    call    note_put
-    pop     r12
-    ret
+    jmp     line_put
 
 section .rodata
 align 8
@@ -204,6 +164,8 @@ note_pfx:   db "asm-llm: xhci ", 0
 note_bar:   db " bar ", 0
 note_sp:    db " sp ", 0
 note_ports: db " ports ", 0
+note_devs:  db " devs ", 0
+note_kbds:  db " kbds ", 0
 word_none:  db "none", 0
 word_nobar: db "nobar", 0
 word_nomap: db "nomap", 0
@@ -228,6 +190,3 @@ reason_name:
     dq word_run
     dq word_empty
     dq word_key
-
-section .bss
-dec_tmp: resb 16

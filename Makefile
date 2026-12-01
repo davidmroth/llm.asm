@@ -55,9 +55,15 @@ OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-
 OS_OBJS := \
 	$(OS_BUILD)/boot.o \
 	$(OS_BUILD)/fbcons.o \
+	$(OS_BUILD)/linebuf.o \
 	$(OS_BUILD)/drivers.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
+	$(OS_BUILD)/msr.o \
+	$(OS_BUILD)/power_caps.o \
+	$(OS_BUILD)/power.o \
+	$(OS_BUILD)/power_stat.o \
+	$(OS_BUILD)/power_meter.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/keymap.o \
 	$(OS_BUILD)/input_bus.o \
@@ -143,6 +149,10 @@ $(OS_BUILD)/usbdesc.o $(OS_BUILD)/xhci.o: $(P2_DIR)/usb/usbdesc.inc
 
 $(OS_BUILD)/xhci.o $(OS_BUILD)/xhci_caps.o: $(P2_DIR)/usb/xhci_caps.inc
 
+$(OS_BUILD)/power_caps.o $(OS_BUILD)/power.o: $(P2_DIR)/kernel/power_caps.inc
+
+$(OS_BUILD)/power_stat.o $(OS_BUILD)/power_meter.o: $(P2_DIR)/kernel/power_stat.inc
+
 KEYMAP_CHECK := $(BUILD)/keymap-check
 HOST_AFLAGS  := -f elf64 $(P2_INC)
 
@@ -150,6 +160,9 @@ $(BUILD)/keymap.o: $(P2_DIR)/input/keymap.asm $(P2_DIR)/input/input.inc | $(BUIL
 	$(NASM) $(HOST_AFLAGS) $< -o $@
 
 $(BUILD)/pciaddr.o: $(P2_DIR)/pci/pciaddr.asm | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
+
+$(BUILD)/pciaddr_test.o: $(P2_DIR)/pci/pciaddr_test.asm | $(BUILD)
 	$(NASM) $(HOST_AFLAGS) $< -o $@
 
 $(BUILD)/physrange.o: $(P2_DIR)/pci/physrange.asm | $(BUILD)
@@ -161,10 +174,22 @@ $(BUILD)/usbdesc.o: $(P2_DIR)/usb/usbdesc.asm $(P2_DIR)/usb/usbdesc.inc | $(BUIL
 $(BUILD)/xhci_caps.o: $(P2_DIR)/usb/xhci_caps.asm $(P2_DIR)/usb/xhci_caps.inc | $(BUILD)
 	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(BUILD)/keymap_test.o: $(P2_DIR)/input/keymap_test.asm $(P2_DIR)/input/input.inc $(P2_DIR)/usb/usbdesc.inc $(P2_DIR)/usb/xhci_caps.inc | $(BUILD)
+$(BUILD)/power_caps.o: $(P2_DIR)/kernel/power_caps.asm $(P2_DIR)/kernel/power_caps.inc | $(BUILD)
 	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(KEYMAP_CHECK): $(BUILD)/keymap.o $(BUILD)/pciaddr.o $(BUILD)/physrange.o $(BUILD)/usbdesc.o $(BUILD)/xhci_caps.o $(BUILD)/keymap_test.o $(P2_DIR)/input/keymap_test.ld
+$(BUILD)/linebuf.o: $(P2_DIR)/console/linebuf.asm | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
+
+$(BUILD)/power_stat.o: $(P2_DIR)/kernel/power_stat.asm $(P2_DIR)/kernel/power_stat.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
+
+$(BUILD)/power_stat_test.o: $(P2_DIR)/kernel/power_stat_test.asm $(P2_DIR)/kernel/power_stat.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
+
+$(BUILD)/keymap_test.o: $(P2_DIR)/input/keymap_test.asm $(P2_DIR)/input/input.inc $(P2_DIR)/usb/usbdesc.inc $(P2_DIR)/usb/xhci_caps.inc $(P2_DIR)/kernel/power_caps.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
+
+$(KEYMAP_CHECK): $(BUILD)/keymap.o $(BUILD)/pciaddr.o $(BUILD)/pciaddr_test.o $(BUILD)/physrange.o $(BUILD)/usbdesc.o $(BUILD)/xhci_caps.o $(BUILD)/linebuf.o $(BUILD)/power_caps.o $(BUILD)/power_stat.o $(BUILD)/power_stat_test.o $(BUILD)/keymap_test.o $(P2_DIR)/input/keymap_test.ld
 	$(LD) -m elf_x86_64 -T $(P2_DIR)/input/keymap_test.ld -z max-page-size=0x1000 -z noexecstack -o $@ $(filter %.o,$^)
 
 keymap-check: $(KEYMAP_CHECK)

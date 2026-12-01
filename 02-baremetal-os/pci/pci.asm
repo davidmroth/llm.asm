@@ -13,6 +13,8 @@ global pci_enable_mem
 global pci_read_bar0
 
 extern pci_config_address
+extern pci_bar_is_wide
+extern pci_bar_span
 
 ; int64 pci_find_class(uint32 class24 in edi) -> packed bdf, or -1
 pci_find_class:
@@ -77,7 +79,9 @@ pci_find_class_from:
     mov     edi, eax
     mov     esi, 0x08
     push    rcx
+    push    rdx
     call    pci_read32
+    pop     rdx
     pop     rcx
     shr     eax, 8
     cmp     eax, r12d
@@ -194,14 +198,51 @@ pci_enable_mem:
     ret
 
 ; edi = packed bdf. rax = BAR0 physical address, rdx = size. Both 0 on failure.
-; Memory decoding is off while the BAR is sized, then left enabled.
+; Memory decoding is off while the BAR is sized. A usable BAR leaves memory
+; decoding and bus mastering on; anything else gets its command word back.
+;
+; Every value lives in a callee-saved register. The config helpers are free to
+; use the scratch registers, and the sizing mask has to survive those calls.
 pci_read_bar0:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
+    push    rbp
     mov     ebx, edi
+    call    pci_bar0_decode_off
+    call    pci_bar0_read_pair
+    call    pci_bar0_size_pair
+    call    pci_bar0_write_pair
+    mov     edi, r13d
+    mov     esi, r14d
+    mov     edx, r15d
+    mov     ecx, ebp
+    call    pci_bar_span
+    mov     r13, rax
+    mov     r14, rdx
+    mov     edx, r12d
+    test    rax, rax
+    jz      .command
+    or      edx, 0x06
+.command:
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_write32
+    mov     rax, r13
+    mov     rdx, r14
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ebx = packed bdf. r12d = command word as found. Memory decoding goes off.
+pci_bar0_decode_off:
+    mov     edi, ebx
     mov     esi, 0x04
     call    pci_read32
     mov     r12d, eax
@@ -209,111 +250,66 @@ pci_read_bar0:
     and     edx, ~2
     mov     edi, ebx
     mov     esi, 0x04
-    call    pci_write32
+    jmp     pci_write32
+
+; ebx = packed bdf. r13d = BAR0 low dword, r14d = high dword (0 when 32-bit).
+pci_bar0_read_pair:
     mov     edi, ebx
     mov     esi, 0x10
     call    pci_read32
     mov     r13d, eax
-    test    r13b, 1
-    jnz     .restore
-    mov     eax, r13d
-    and     eax, 6
-    xor     r15d, r15d
-    cmp     eax, 4
-    jne     .got_hi
-    mov     r15d, 1
+    xor     r14d, r14d
+    mov     edi, r13d
+    call    pci_bar_is_wide
+    test    eax, eax
+    jz      .out
     mov     edi, ebx
     mov     esi, 0x14
     call    pci_read32
     mov     r14d, eax
-.got_hi:
+.out:
+    ret
+
+; ebx = packed bdf, r13d = BAR0 low dword.
+; r15d = low sizing mask, ebp = high sizing mask (0 when 32-bit).
+pci_bar0_size_pair:
     mov     edi, ebx
     mov     esi, 0x10
     mov     edx, 0xFFFFFFFF
     call    pci_write32
-    test    r15d, r15d
-    jz      .wrote_mask
+    mov     edi, ebx
+    mov     esi, 0x10
+    call    pci_read32
+    mov     r15d, eax
+    xor     ebp, ebp
+    mov     edi, r13d
+    call    pci_bar_is_wide
+    test    eax, eax
+    jz      .out
     mov     edi, ebx
     mov     esi, 0x14
     mov     edx, 0xFFFFFFFF
     call    pci_write32
-.wrote_mask:
-    mov     edi, ebx
-    mov     esi, 0x10
-    call    pci_read32
-    mov     r8d, eax
-    xor     r9d, r9d
-    test    r15d, r15d
-    jz      .have_mask
     mov     edi, ebx
     mov     esi, 0x14
     call    pci_read32
-    mov     r9d, eax
-.have_mask:
+    mov     ebp, eax
+.out:
+    ret
+
+; ebx = packed bdf. Puts r13d and r14d back into BAR0.
+pci_bar0_write_pair:
     mov     edi, ebx
     mov     esi, 0x10
     mov     edx, r13d
     call    pci_write32
-    test    r15d, r15d
-    jz      .bars_back
+    mov     edi, r13d
+    call    pci_bar_is_wide
+    test    eax, eax
+    jz      .out
     mov     edi, ebx
     mov     esi, 0x14
     mov     edx, r14d
     call    pci_write32
-.bars_back:
-    mov     edx, r12d
-    or      edx, 6
-    mov     edi, ebx
-    mov     esi, 0x04
-    call    pci_write32
-    mov     eax, r13d
-    and     eax, 0xFFFFFFF0
-    xor     edx, edx
-    test    r15d, r15d
-    jz      .phys_ready
-    mov     rdx, r14
-    shl     rdx, 32
-.phys_ready:
-    or      rax, rdx
-    test    rax, rax
-    jz      .fail
-    mov     r10, rax
-    mov     eax, r8d
-    and     eax, 0xFFFFFFF0
-    test    r15d, r15d
-    jz      .size32
-    mov     rdx, r9
-    shl     rdx, 32
-    or      rax, rdx
-    not     rax
-    add     rax, 1
-    jmp     .sized
-.size32:
-    not     eax
-    add     eax, 1
-    mov     eax, eax
-.sized:
-    test    rax, rax
-    jz      .fail
-    cmp     rax, 0x100
-    jb      .fail
-    cmp     rax, 0x1000000
-    ja      .fail
-    mov     rdx, rax
-    mov     rax, r10
-    jmp     .out
-.restore:
-    mov     edx, r12d
-    mov     edi, ebx
-    mov     esi, 0x04
-    call    pci_write32
-.fail:
-    xor     eax, eax
-    xor     edx, edx
 .out:
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
     ret

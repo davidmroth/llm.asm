@@ -44,6 +44,13 @@ extern input_kbd_name
 extern input_notes
 extern smp_init
 extern tp_shutdown
+extern power_init_caps
+extern power_init_timer
+extern power_print_status
+extern power_idle_enter
+extern power_idle_exit
+extern power_meter_init
+extern power_meter_tick
 extern model_init
 extern transformer_forward
 extern tok_build_chat_prompt
@@ -93,6 +100,7 @@ kernel_main:
     je      .err_no_avx2
 
     call    timer_init
+    call    power_init_caps
     call    read_cpu_brand
 
     ; 2. Validate Multiboot 1 magic & extract module + cmdline
@@ -210,6 +218,9 @@ kernel_main:
     mov     rdi, [rel opt_req_threads]
     call    smp_init
     mov     [rel g_active_cores], rax
+    call    power_init_timer
+    call    power_print_status
+    call    power_meter_init
 
     ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena.
     ; Reload the module bounds. The heap line above writes through the console,
@@ -263,6 +274,7 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
     call    write_cstr
+    call    power_idle_enter
 
 .repl_loop:
     mov     dil, VGA_ATTR_GREEN
@@ -510,6 +522,9 @@ run_inference:
     sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
 
     mov     [rel cur_show_ttft], esi
+    mov     r12, rdi                    ; preserve prompt ptr across power_idle_exit
+    call    power_idle_exit
+    mov     rdi, r12
     lea     rbp, [rel g_ctx]
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
@@ -575,6 +590,7 @@ run_inference:
     cmp     rax, r12
     sete    dl                          ; compute_logits = (i == n_prompt - 1)
     call    transformer_forward
+    call    power_meter_tick
     inc     rbx
     inc     r13
     jmp     .prefill_lp
@@ -615,6 +631,7 @@ run_inference:
 
     mov     rdi, r14
     call    tok_write_stdout
+    call    power_meter_tick
 
     cmp     r15, rbx
     jae     .decode_done_unfed
@@ -814,6 +831,7 @@ run_inference:
     call    write_cstr
 
 .done:
+    call    power_idle_enter
     add     rsp, 8
     pop     r15
     pop     r14

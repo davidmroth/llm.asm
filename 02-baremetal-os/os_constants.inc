@@ -48,11 +48,16 @@
 %define COM1_LCR            0x3FB
 %define COM1_MCR            0x3FC
 %define COM1_LSR            0x3FD
+%define COM1_MSR            0x3FE
+%define COM1_SCR            0x3FF
 
 ; --- VGA Text Mode (80x25 @ 0xB8000) ---
 %define VGA_MEM             0x000B8000
 %define VGA_COLS            80
 %define VGA_ROWS            25
+; The bottom row is the status line. Text scrolls in the rows above it.
+%define VGA_TEXT_ROWS       (VGA_ROWS - 1)
+%define VGA_STATUS_ROW      (VGA_ROWS - 1)
 %define VGA_CRTC_IDX        0x3D4
 %define VGA_CRTC_DATA       0x3D5
 
@@ -66,6 +71,8 @@
 %define VGA_ATTR_MAGENTA    0x0D
 %define VGA_ATTR_YELLOW     0x0E
 %define VGA_ATTR_WHITE      0x0F
+%define VGA_ATTR_STATUS     0x1F        ; white on blue, the status line
+%define CONSOLE_STATUS_MAX  128         ; status text bytes kept, NUL included
 
 ; --- PS/2 Keyboard ---
 %define PS2_DATA            0x60
@@ -80,10 +87,34 @@
 ; --- Local APIC MMIO ---
 %define APIC_DEFAULT_BASE   0xFEE00000
 %define APIC_REG_ID         0x020
+%define APIC_REG_TPR        0x080
+%define APIC_REG_EOI        0x0B0
 %define APIC_REG_SVR        0x0F0
 %define APIC_REG_ESR        0x280
 %define APIC_REG_ICR_LO     0x300
 %define APIC_REG_ICR_HI     0x310
+%define APIC_REG_LVT_TIMER  0x320
+%define APIC_REG_LVT_THERM  0x330
+%define APIC_REG_LVT_PMC    0x340
+%define APIC_REG_LVT_LINT0  0x350
+%define APIC_REG_LVT_LINT1  0x360
+%define APIC_REG_LVT_ERR    0x370
+%define APIC_REG_TMR_INIT   0x380
+%define APIC_REG_TMR_CURR   0x390
+%define APIC_REG_TMR_DCR    0x3E0
+%define APIC_LVT_MASKED     0x00010000
+
+; --- I/O APIC MMIO ---
+%define IOAPIC_DEFAULT_BASE 0xFEC00000
+%define IOAPIC_REG_VER      0x01
+%define IOAPIC_REDTBL_BASE  0x10
+%define IOAPIC_RTE_MASKED   0x00010000
+
+; --- Legacy 8259 PIC (remapped and masked before opening IF for APIC timer) ---
+%define PIC1_CMD            0x20
+%define PIC1_DATA           0x21
+%define PIC2_CMD            0xA0
+%define PIC2_DATA           0xA1
 
 ; --- SMP AP Trampoline physical addresses (low memory < 1 MiB) ---
 %define TRAMP_BASE          0x00008000

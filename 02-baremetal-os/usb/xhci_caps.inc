@@ -1,8 +1,9 @@
-; xHCI capability fields the driver and the host test both use.
-; Scratchpad pointers occupy DMA_SCRPTR..DMA_CMDRING (96 entries).
-; 96 pages of 4 KiB fit after DMA_SCRATCH inside the 2 MiB DMA window.
+; xHCI capability fields shared by usb/xhci_caps.asm, usb/xhci.asm, and
+; host unit tests in input/keymap_test.asm.
+; Scratchpad pointers sit in an 8 KiB table (1024 entries), covering the full
+; 10-bit HCSPARAMS2 architectural range (0..1023 pages) inside the 6 MiB DMA window.
 
-%define XHCI_SCRATCH_MAX 96
+%define XHCI_SCRATCH_MAX 1023
 
 %define XHCI_NOTE_NONE  0
 %define XHCI_NOTE_NOBAR 1
@@ -21,6 +22,8 @@ struc XhciNote
     .bar:     resq 1
     .scratch: resd 1
     .ports:   resd 1
+    .devs:    resd 1
+    .kbds:    resd 1
     .reason:  resd 1
     .pad1:    resd 1
 endstruc
