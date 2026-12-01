@@ -47,7 +47,9 @@ OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+P2_ASM_DIRS := boot kernel console input pci usb
+P2_INC     := -I$(P2_DIR)/ $(foreach dir,$(P2_ASM_DIRS),-I$(P2_DIR)/$(dir)/)
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ $(P2_INC)
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
@@ -127,39 +129,43 @@ check: $(TARGET)
 $(OS_BUILD):
 	mkdir -p $(OS_BUILD)
 
-$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
+define P2_ASM_RULE
+$(OS_BUILD)/%.o: $(P2_DIR)/$(1)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$$(NASM) $$(OS_AFLAGS) $$< -o $$@
+endef
+$(foreach dir,$(P2_ASM_DIRS),$(eval $(call P2_ASM_RULE,$(dir))))
 
-$(OS_BUILD)/fbcons.o: $(P2_DIR)/font8x16.inc
+$(OS_BUILD)/fbcons.o: $(P2_DIR)/console/font8x16.inc
 
-$(OS_BUILD)/keymap.o $(OS_BUILD)/input_bus.o $(OS_BUILD)/ps2kbd.o $(OS_BUILD)/xhci.o: $(P2_DIR)/input.inc
+$(OS_BUILD)/keymap.o $(OS_BUILD)/input_bus.o $(OS_BUILD)/ps2kbd.o $(OS_BUILD)/xhci.o: $(P2_DIR)/input/input.inc
 
-$(OS_BUILD)/usbdesc.o $(OS_BUILD)/xhci.o: $(P2_DIR)/usbdesc.inc
+$(OS_BUILD)/usbdesc.o $(OS_BUILD)/xhci.o: $(P2_DIR)/usb/usbdesc.inc
 
-$(OS_BUILD)/xhci.o $(OS_BUILD)/xhci_caps.o: $(P2_DIR)/xhci_caps.inc
+$(OS_BUILD)/xhci.o $(OS_BUILD)/xhci_caps.o: $(P2_DIR)/usb/xhci_caps.inc
 
 KEYMAP_CHECK := $(BUILD)/keymap-check
+HOST_AFLAGS  := -f elf64 $(P2_INC)
 
-$(BUILD)/keymap.o: $(P2_DIR)/keymap.asm $(P2_DIR)/input.inc | $(BUILD)
-	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+$(BUILD)/keymap.o: $(P2_DIR)/input/keymap.asm $(P2_DIR)/input/input.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(BUILD)/pciaddr.o: $(P2_DIR)/pciaddr.asm | $(BUILD)
-	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+$(BUILD)/pciaddr.o: $(P2_DIR)/pci/pciaddr.asm | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(BUILD)/physrange.o: $(P2_DIR)/physrange.asm | $(BUILD)
-	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+$(BUILD)/physrange.o: $(P2_DIR)/pci/physrange.asm | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(BUILD)/usbdesc.o: $(P2_DIR)/usbdesc.asm $(P2_DIR)/usbdesc.inc | $(BUILD)
-	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+$(BUILD)/usbdesc.o: $(P2_DIR)/usb/usbdesc.asm $(P2_DIR)/usb/usbdesc.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(BUILD)/xhci_caps.o: $(P2_DIR)/xhci_caps.asm $(P2_DIR)/xhci_caps.inc | $(BUILD)
-	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+$(BUILD)/xhci_caps.o: $(P2_DIR)/usb/xhci_caps.asm $(P2_DIR)/usb/xhci_caps.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(BUILD)/keymap_test.o: $(P2_DIR)/keymap_test.asm $(P2_DIR)/input.inc $(P2_DIR)/usbdesc.inc $(P2_DIR)/xhci_caps.inc | $(BUILD)
-	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+$(BUILD)/keymap_test.o: $(P2_DIR)/input/keymap_test.asm $(P2_DIR)/input/input.inc $(P2_DIR)/usb/usbdesc.inc $(P2_DIR)/usb/xhci_caps.inc | $(BUILD)
+	$(NASM) $(HOST_AFLAGS) $< -o $@
 
-$(KEYMAP_CHECK): $(BUILD)/keymap.o $(BUILD)/pciaddr.o $(BUILD)/physrange.o $(BUILD)/usbdesc.o $(BUILD)/xhci_caps.o $(BUILD)/keymap_test.o $(P2_DIR)/keymap_test.ld
-	$(LD) -m elf_x86_64 -T $(P2_DIR)/keymap_test.ld -z max-page-size=0x1000 -z noexecstack -o $@ $(filter %.o,$^)
+$(KEYMAP_CHECK): $(BUILD)/keymap.o $(BUILD)/pciaddr.o $(BUILD)/physrange.o $(BUILD)/usbdesc.o $(BUILD)/xhci_caps.o $(BUILD)/keymap_test.o $(P2_DIR)/input/keymap_test.ld
+	$(LD) -m elf_x86_64 -T $(P2_DIR)/input/keymap_test.ld -z max-page-size=0x1000 -z noexecstack -o $@ $(filter %.o,$^)
 
 keymap-check: $(KEYMAP_CHECK)
 	$(KEYMAP_CHECK)
@@ -190,7 +196,7 @@ os-check: $(OS_ELF)
 	readelf -S $(OS_ELF)
 	readelf -l $(OS_ELF)
 	readelf -d $(OS_ELF) || true
-	wc -l $(P2_DIR)/*.asm $(P2_DIR)/*.inc $(P2_DIR)/linker.ld
+	wc -l $(P2_DIR)/*.inc $(P2_DIR)/linker.ld $(P2_DIR)/*/*.asm $(P2_DIR)/*/*.inc
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'

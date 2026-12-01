@@ -157,15 +157,16 @@ llm.asm/
 │   ├── README.md
 │   ├── main.asm
 │   └── test_math.asm
-├── 02-baremetal-os/               # Phase 2: 24 KB bare-metal bootable LLM OS (4,167 lines)
+├── 02-baremetal-os/               # Phase 2: 24 KB bare-metal bootable LLM OS
 │   ├── README.md
-│   ├── boot.asm                   # Multiboot 1 -> 4-level paging -> Long Mode -> AVX2/FMA -> IDT
-│   ├── drivers.asm                # COM1 115200, 80x25 Color VGA, PS/2 keyboard, PIT+RDTSC, ACPI poweroff
-│   ├── kernel.asm                 # Kernel entrypoint, CPUID banner, cmdline parser, multi-turn chat REPL
 │   ├── linker.ld                  # Bare-metal linker script at 0x00100000
 │   ├── os_constants.inc           # Hardware, Multiboot 1, Local APIC, and SMP constants
-│   ├── runtime.asm                # Multiboot mmap bump allocator + bare-metal formatting runtime
-│   └── smp.asm                    # ACPI MADT + 16->32->64 AP trampoline + INIT-SIPI-SIPI spin-barrier
+│   ├── boot/boot.asm              # Multiboot 1 -> 4-level paging -> Long Mode -> AVX2/FMA -> IDT
+│   ├── kernel/                    # Banner, REPL, bump allocator, SMP bring-up
+│   ├── console/                   # Serial, VGA, GOP framebuffer, 8x16 font
+│   ├── input/                     # Input vtable, keymap, PS/2, host keymap test
+│   ├── pci/                       # Config space, BARs, uncacheable MMIO
+│   └── usb/                       # HID descriptors and the xHCI boot keyboard
 ├── 03-minigpt-train/              # Phase 3: 32 KB Mini-GPT trainer + inference engine (7,977 lines)
 │   ├── README.md
 │   ├── train_constants.inc        # Training context offsets, SGEMM flags, .gptckpt format
