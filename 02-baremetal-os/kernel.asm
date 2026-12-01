@@ -22,6 +22,8 @@ extern g_has_avx2_fma
 extern g_tsc_mhz
 extern g_total_ram_mb
 extern g_arena_used_mb
+extern g_heap_base
+extern g_heap_end
 extern g_smp_total_cpus
 extern g_smp_online_cpus
 
@@ -37,6 +39,9 @@ extern timer_ns
 extern qemu_shutdown
 
 extern mem_init
+extern input_bus_init
+extern input_kbd_name
+extern input_notes
 extern smp_init
 extern tp_shutdown
 extern model_init
@@ -71,10 +76,17 @@ kernel_main:
     push    r14
     push    r15
 
-    ; 1. Early hardware init: COM1 Serial + Color VGA + PIT/RDTSC Timer
+    ; 1. Early hardware init: COM1 Serial + framebuffer console.
+    ; The status line is drawn before any calibration so a later hang
+    ; cannot look like a blank panel with only a cursor.
     call    serial_init
     mov     dil, VGA_ATTR_GREY
     call    vga_clear
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_boot_early]
+    call    write_cstr
 
     ; Check AVX2 + FMA before executing any AVX instructions
     cmp     dword [rel g_has_avx2_fma], 0
@@ -159,15 +171,51 @@ kernel_main:
     call    mem_init
     test    rax, rax
     js      .err_oom
+    call    input_bus_init
+
+    mov     edi, 1
+    lea     rsi, [rel msg_heap]
+    call    write_cstr
+    mov     rsi, [rel g_heap_end]
+    sub     rsi, [rel g_heap_base]
+    shr     rsi, 20
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_heap_mid]
+    call    write_cstr
+    mov     rdi, [rel g_heap_base]
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel msg_kbd]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel input_kbd_name]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    cmp     byte [rel input_notes], 0
+    je      .notes_done
+    mov     edi, 1
+    lea     rsi, [rel input_notes]
+    call    write_cstr
+.notes_done:
 
     ; 4. Boot all SMP AP cores via Local APIC INIT-SIPI-SIPI + 16-bit trampoline
     mov     rdi, [rel opt_req_threads]
     call    smp_init
     mov     [rel g_active_cores], rax
 
-    ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
-    mov     rdi, r13                    ; mod_start
-    mov     rsi, r15                    ; mod_size
+    ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena.
+    ; Reload the module bounds. The heap line above writes through the console,
+    ; and those helpers are not required to keep these registers.
+    mov     rdi, [rel g_mod_start]
+    mov     rsi, [rel g_mod_size]
     mov     rdx, [rel opt_ctx_len]      ; max_seq_override
     call    model_init
     test    rax, rax
@@ -411,7 +459,34 @@ kernel_main:
     lea     rdi, [rel msg_err_oom]
     jmp     .fatal
 .err_model:
-    lea     rdi, [rel msg_err_model]
+    cmp     rax, -3
+    lea     rdi, [rel msg_err_model_hdr]
+    je      .fatal
+    mov     dil, VGA_ATTR_RED
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_err_need]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     rsi, [rax + CTX_ARENA_SIZE]
+    add     rsi, 0x000FFFFF
+    shr     rsi, 20
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_err_free]
+    call    write_cstr
+    mov     rsi, [rel g_heap_end]
+    sub     rsi, [rel g_heap_base]
+    add     rsi, 0x000FFFFF
+    shr     rsi, 20
+    mov     edi, 1
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_err_mib_nl]
+    call    write_cstr
+    call    tp_shutdown
+    call    qemu_shutdown
 .fatal:
     push    rdi
     mov     dil, VGA_ATTR_RED
@@ -1327,6 +1402,10 @@ msg_tps_end:    db " tok/s)", 10, 0
 msg_tps_cores:  db " tok/s, cores=", 0
 msg_ctx_lbl:    db ") ctx=", 0
 msg_close_nl:   db ")", 10, 0
+msg_boot_early: db "asm-llm: panel online", 10, 0
+msg_heap:       db "asm-llm: heap ", 0
+msg_heap_mid:   db " MiB at ", 0
+msg_kbd:        db "asm-llm: keyboard ", 0
 msg_boot_ttft:  db "[asm-llm-os] boot   : ready ", 0
 msg_ttft_mid:   db " ms | boot->1st-tok ", 0
 msg_ms_nl:      db " ms", 10, 0
@@ -1363,13 +1442,18 @@ msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
 msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
-msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+msg_err_model_hdr: db "[FATAL] model header rejected", 10, 0
+msg_err_need:   db "[FATAL] model arena OOM (need ", 0
+msg_err_free:   db " MiB, free ", 0
+msg_err_mib_nl: db " MiB)", 10, 0
 
 ; ============================================================================
 ; Kernel State (.bss)
 ; ============================================================================
 section .bss
 alignb 8
+global g_mod_start
+global g_mod_end
 g_mod_start:      resq 1
 g_mod_end:        resq 1
 g_mod_size:       resq 1

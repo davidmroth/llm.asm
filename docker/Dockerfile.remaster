@@ -1,0 +1,34 @@
+# Rebuild the hybrid ISO from the kernel and model already packed in the
+# previous image. Weight export is not repeated.
+FROM --platform=linux/amd64 ubuntu:24.04 AS iso
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        grub-common \
+        grub-efi-amd64-bin \
+        grub-pc-bin \
+        mtools \
+        python3 \
+        xorriso \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -d /usr/lib/grub/i386-pc \
+    && test -d /usr/lib/grub/x86_64-efi \
+    && test -f /usr/share/grub/unicode.pf2
+
+WORKDIR /src
+COPY scripts/mkiso.sh scripts/mkiso.sh
+COPY scripts/check_multiboot_header.py scripts/check_multiboot_header.py
+COPY scripts/test_boot_menu.py scripts/test_boot_menu.py
+COPY docker/extract_boot_files.py docker/extract_boot_files.py
+COPY --from=stickiso asm-llm-os.iso /in/asm-llm-os.iso
+
+RUN python3 docker/extract_boot_files.py /in/asm-llm-os.iso /src/parts \
+    && bash scripts/mkiso.sh /src/parts/asm-llm-os.elf /src/parts/model.asmbin /src/build/asm-llm-os.iso \
+    && python3 /src/scripts/test_boot_menu.py /src/build/asm-llm-os.iso
+
+FROM scratch AS artifact
+COPY --from=iso /src/build/asm-llm-os.iso /asm-llm-os.iso

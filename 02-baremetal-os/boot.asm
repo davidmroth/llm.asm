@@ -27,6 +27,8 @@ global idt_load
 global gdt64_ptr
 global idt64_ptr
 global pml4_table
+global pdpt_table
+global fb_pd_spare
 global g_mb_magic
 global g_mb_info
 global g_boot_tsc
@@ -35,10 +37,19 @@ global g_has_avx2_fma
 ; ============================================================================
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
 ; ============================================================================
-section .multiboot align=4
+section .multiboot progbits alloc exec nowrite align=4
     dd MB_HEADER_MAGIC
     dd MB_HEADER_FLAGS
     dd MB_HEADER_CHECKSUM
+    dd 0                                ; header_addr (flag bit 16 clear)
+    dd 0                                ; load_addr
+    dd 0                                ; load_end_addr
+    dd 0                                ; bss_end_addr
+    dd 0                                ; entry_addr
+    dd 0                                ; mode_type: 0 = linear framebuffer
+    dd 0                                ; width:  firmware / GRUB chooses
+    dd 0                                ; height: firmware / GRUB chooses
+    dd 0                                ; depth:  bootloader keeps the native mode
 
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap
@@ -397,6 +408,7 @@ alignb 4096
 pml4_table:     resb 4096
 pdpt_table:     resb 4096
 pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
+fb_pd_spare:    resb 2 * 4096           ; two extra page directories for a GOP framebuffer above 4 GiB
 
 alignb 16
 idt64:          resb 32 * 16

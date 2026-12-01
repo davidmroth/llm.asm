@@ -15,6 +15,7 @@ default rel
 %include "os_constants.inc"
 
 extern _kernel_end
+extern pdpt_table
 extern console_write
 extern timer_ns
 
@@ -42,10 +43,11 @@ global g_arena_used_mb
 
 ; ----------------------------------------------------------------------------
 ; int64 mem_init(const void *mbi in rdi, uint64 mod_start in rsi, uint64 mod_end in rdx)
-; Finds the largest usable RAM region below 0xF0000000 (3.75 GiB, strictly
-; inside our 4 GiB identity map and below Local APIC MMIO) that does NOT
-; overlap [0, kernel_end) or [mod_start, mod_end).
-; Returns 0 on success, -1 if no usable heap found.
+; Finds the largest usable Multiboot RAM span that does not overlap the kernel
+; or the model module. Spans below 0xF0000000 are already identity-mapped.
+; A larger span above 4 GiB is mapped with 2 MiB pages, up to 1 GiB, because
+; the 614 MiB model leaves too little contiguous DRAM below the firmware hole
+; for the KV arena. Returns 0 on success, -1 if no usable heap remains.
 ; ----------------------------------------------------------------------------
 mem_init:
     push    rbx
@@ -76,6 +78,9 @@ mem_init:
     xor     r15d, r15d                  ; best_size = 0
     mov     qword [rel g_heap_base], 0
     mov     qword [rel g_heap_end], 0
+    mov     qword [rel low_heap_base], 0
+    mov     qword [rel low_heap_end], 0
+    mov     qword [rel low_heap_size], 0
     mov     qword [rel total_ram_bytes], 0
 
     ; Check Multiboot mmap flag (bit 6 = 0x40)
@@ -104,65 +109,7 @@ mem_init:
     mov     r9,  [rbx + 12]             ; region length
     add     [rel total_ram_bytes], r9
     lea     r9,  [r8 + r9]              ; region end = start + length
-
-    ; Clamp to [min_floor, 0xF0000000)
-    cmp     r8, r14
-    jae     .s_ok
-    mov     r8, r14
-.s_ok:
-    mov     rax, 0xF0000000
-    cmp     r9, rax
-    jbe     .e_ok
-    mov     r9, rax
-.e_ok:
-    cmp     r9, r8
-    jbe     .mmap_next
-
-    ; Subtract [mod_start, mod_end) -> up to 2 candidate intervals:
-    ;   Candidate 1 (below module): [r8, min(r9, mod_start))
-    ;   Candidate 2 (above module): [max(r8, mod_end), r9)
-    cmp     r13, r12                    ; no module?
-    jbe     .try_whole
-
-    ; Check if region overlaps module at all
-    cmp     r9, r12
-    jbe     .try_whole
-    cmp     r8, r13
-    jae     .try_whole
-
-    ; Candidate 1: [r8, mod_start)
-    mov     rax, r12
-    cmp     rax, r8
-    jbe     .try_above
-    mov     rcx, rax
-    sub     rcx, r8
-    cmp     rcx, r15
-    jbe     .try_above
-    mov     r15, rcx
-    mov     [rel g_heap_base], r8
-    mov     [rel g_heap_end], rax
-
-.try_above:
-    ; Candidate 2: [mod_end, r9)
-    cmp     r9, r13
-    jbe     .mmap_next
-    mov     rcx, r9
-    sub     rcx, r13
-    cmp     rcx, r15
-    jbe     .mmap_next
-    mov     r15, rcx
-    mov     [rel g_heap_base], r13
-    mov     [rel g_heap_end], r9
-    jmp     .mmap_next
-
-.try_whole:
-    mov     rcx, r9
-    sub     rcx, r8
-    cmp     rcx, r15
-    jbe     .mmap_next
-    mov     r15, rcx
-    mov     [rel g_heap_base], r8
-    mov     [rel g_heap_end], r9
+    call    clip_region
 
 .mmap_next:
     mov     eax, [rbx + 0]              ; entry size
@@ -178,41 +125,37 @@ mem_init:
     mov     [rel total_ram_bytes], r9
     mov     rax, 0xF0000000
     cmp     r9, rax
-    jbe     .fb_eok
+    jbe     .fb_span
     mov     r9, rax
-.fb_eok:
-    ; Test below & above module inside [r14, r9)
+.fb_span:
     mov     r8, r14
-    cmp     r12, r8
-    jbe     .fb_above
-    mov     rax, r12
-    cmp     rax, r9
-    jbe     .fb_c1
-    mov     rax, r9
-.fb_c1:
-    mov     rcx, rax
-    sub     rcx, r8
-    mov     r15, rcx
-    mov     [rel g_heap_base], r8
-    mov     [rel g_heap_end], rax
-.fb_above:
-    cmp     r9, r13
-    jbe     .mmap_done
-    mov     rcx, r9
-    sub     rcx, r13
-    cmp     rcx, r15
-    jbe     .mmap_done
-    mov     r15, rcx
-    mov     [rel g_heap_base], r13
-    mov     [rel g_heap_end], r9
+    call    offer_span
 
 .mmap_done:
+    ; A winning span above 4 GiB is not in the boot identity map yet.
+    mov     rax, [rel g_heap_base]
+    mov     rcx, 0x100000000            ; cmp has no 64-bit immediate
+    cmp     rax, rcx
+    jb      .heap_chosen
+    call    map_high_heap
+    test    eax, eax
+    jns     .heap_chosen
+    mov     rax, [rel low_heap_base]
+    mov     [rel g_heap_base], rax
+    mov     rax, [rel low_heap_end]
+    mov     [rel g_heap_end], rax
+
+.heap_chosen:
     ; Align heap_base up to 4096 bytes
     mov     rax, [rel g_heap_base]
     add     rax, 4095
     and     rax, -4096
+    cmp     rax, [rel g_heap_end]
+    jae     .err
     mov     [rel g_heap_base], rax
     mov     [rel g_heap_cur], rax
+    mov     r15, [rel g_heap_end]
+    sub     r15, rax
 
     ; Compute g_total_ram_mb = (total_ram_bytes + 524288) >> 20
     mov     rax, [rel total_ram_bytes]
@@ -233,6 +176,282 @@ mem_init:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; clip_region(start r8, end r9)
+; Splits one usable region into the low identity window and the high-RAM
+; window, then offers each piece. The APIC / firmware hole is neither.
+; ----------------------------------------------------------------------------
+clip_region:
+    push    r8
+    push    r9
+    mov     rax, r14
+    cmp     r8, rax
+    jae     .low_start
+    mov     r8, rax
+.low_start:
+    mov     rax, 0xF0000000
+    cmp     r9, rax
+    jbe     .low_end
+    mov     r9, rax
+.low_end:
+    call    offer_span
+    pop     r9
+    pop     r8
+    mov     rax, 0x100000000
+    cmp     r8, rax
+    jae     .high_start
+    mov     r8, rax
+.high_start:
+    mov     rax, 0x1000000000           ; ignore DRAM above 64 GiB
+    cmp     r9, rax
+    jbe     .high_end
+    mov     r9, rax
+.high_end:
+    jmp     offer_span
+
+; ----------------------------------------------------------------------------
+; offer_span(start r8, end r9)
+; Removes the model module from the span, then records what remains.
+; ----------------------------------------------------------------------------
+offer_span:
+    cmp     r9, r8
+    jbe     .empty
+    cmp     r13, r12
+    jbe     note_span
+    cmp     r9, r12
+    jbe     note_span
+    cmp     r8, r13
+    jae     note_span
+    push    r9
+    mov     r9, r12
+    call    note_span
+    pop     r9
+    mov     r8, r13
+    jmp     note_span
+.empty:
+    ret
+
+; ----------------------------------------------------------------------------
+; note_span(start r8, end r9)
+; Keeps the largest span, and separately the largest span already mapped
+; below the firmware hole, for use when the high-RAM map cannot be built.
+; ----------------------------------------------------------------------------
+note_span:
+    cmp     r9, r8
+    jbe     .ret
+    mov     rcx, r9
+    sub     rcx, r8
+    cmp     rcx, r15
+    jbe     .chk_low
+    mov     r15, rcx
+    mov     [rel g_heap_base], r8
+    mov     [rel g_heap_end], r9
+.chk_low:
+    mov     rax, 0xF0000000
+    cmp     r9, rax
+    ja      .ret
+    cmp     rcx, [rel low_heap_size]
+    jbe     .ret
+    mov     [rel low_heap_size], rcx
+    mov     [rel low_heap_base], r8
+    mov     [rel low_heap_end], r9
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; int32 map_high_heap(void)
+; Identity-maps up to 1 GiB of the largest unmapped run inside the high span.
+; A GOP scanout page is already present and is left alone; the run continues
+; after it. Returns 0, or -1 if no 16 MiB run can be mapped.
+; ----------------------------------------------------------------------------
+map_high_heap:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     r14, [rel g_heap_base]
+    add     r14, 0x1FFFFF
+    and     r14, -0x200000
+    mov     r15, [rel g_heap_end]
+    and     r15, -0x200000
+    cmp     r15, r14
+    jbe     .fail
+    call    find_high_run
+    test    eax, eax
+    js      .fail
+    xor     r13d, r13d
+    mov     r12, r14
+
+.commit:
+    cmp     r12, r15
+    jae     .mapped
+    mov     rcx, r12
+    shr     rcx, 30
+    call    ensure_heap_pd
+    test    eax, eax
+    jz      .fail
+    mov     rax, r12
+    shr     rax, 21
+    and     eax, 511
+    mov     rdx, r12
+    or      rdx, 0x83                   ; present, writable, 2 MiB, write-back
+    mov     [rbx + rax*8], rdx
+    add     r12, 0x200000
+    jmp     .commit
+
+.mapped:
+    mov     [rel g_heap_base], r14
+    mov     [rel g_heap_end], r15
+    mov     rax, cr3
+    mov     cr3, rax
+    xor     eax, eax
+    jmp     .ret
+.fail:
+    mov     eax, -1
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; find_high_run(start r14, end r15) -> r14 = run base, r15 = run end, eax = 0
+; The run is the longest contiguous unmapped span, capped at 1 GiB. eax = -1
+; when that span is under 16 MiB. r8 holds the open-run base, r9 its length,
+; r10 the best base, and r11 the best length.
+; ----------------------------------------------------------------------------
+find_high_run:
+    push    r8
+    push    r9
+    push    r10
+    push    r11
+    push    r12
+    xor     r9d, r9d
+    xor     r10d, r10d
+    xor     r11d, r11d
+    mov     r12, r14
+
+.scan:
+    cmp     r12, r15
+    jae     .choose
+    mov     rdi, r12
+    call    high_page_free
+    test    eax, eax
+    jz      .gap
+    test    r9, r9
+    jnz     .grow
+    mov     r8, r12
+.grow:
+    add     r9, 0x200000
+    cmp     r9, r11
+    jbe     .step
+    mov     r11, r9
+    mov     r10, r8
+    cmp     r11, 0x40000000
+    jae     .choose
+    jmp     .step
+.gap:
+    xor     r9d, r9d
+.step:
+    add     r12, 0x200000
+    jmp     .scan
+
+.choose:
+    cmp     r11, 0x01000000
+    jb      .none
+    cmp     r11, 0x40000000
+    jbe     .keep
+    mov     r11, 0x40000000
+.keep:
+    mov     r14, r10
+    lea     r15, [r10 + r11]
+    xor     eax, eax
+    jmp     .out
+.none:
+    mov     eax, -1
+.out:
+    pop     r12
+    pop     r11
+    pop     r10
+    pop     r9
+    pop     r8
+    ret
+
+; ----------------------------------------------------------------------------
+; high_page_free(phys in rdi) -> eax = 1 when no present leaf covers that
+; 2 MiB page. A missing directory means the whole 1 GiB window is still free.
+; ----------------------------------------------------------------------------
+high_page_free:
+    mov     rcx, rdi
+    shr     rcx, 30
+    cmp     rcx, 512
+    jae     .no
+    lea     rdx, [rel pdpt_table]
+    mov     rax, [rdx + rcx*8]
+    test    al, 1
+    jz      .yes
+    test    al, 0x80
+    jnz     .no
+    and     rax, -4096
+    mov     rcx, rdi
+    shr     rcx, 21
+    and     ecx, 511
+    mov     eax, [rax + rcx*8]
+    test    al, 1
+    jnz     .no
+.yes:
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; ensure_heap_pd(pdpt index in rcx) -> eax = 1 and rbx = page directory, or 0
+; Reuses a directory the framebuffer mapper already installed. Allocates at
+; most two directories from heap_pd for windows the firmware left unmapped.
+; ----------------------------------------------------------------------------
+ensure_heap_pd:
+    lea     rdx, [rel pdpt_table]
+    mov     rax, [rdx + rcx*8]
+    test    al, 1
+    jz      .alloc
+    test    al, 0x80                   ; a 1 GiB page has no directory to edit
+    jnz     .no
+    and     rax, -4096
+    mov     rbx, rax
+    mov     eax, 1
+    ret
+.alloc:
+    cmp     r13, 2
+    jae     .no
+    lea     rbx, [rel heap_pd]
+    mov     rax, r13
+    shl     rax, 12
+    add     rbx, rax
+    inc     r13
+    push    rdi
+    push    rcx
+    mov     rdi, rbx
+    xor     eax, eax
+    mov     ecx, 512
+    cld
+    rep     stosq
+    pop     rcx
+    pop     rdi
+    mov     rax, rbx
+    or      rax, 3
+    mov     [rdx + rcx*8], rax
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------
@@ -528,3 +747,9 @@ g_heap_base:     resq 1
 g_heap_cur:      resq 1
 g_heap_end:      resq 1
 g_arena_used_mb: resq 1
+low_heap_base:   resq 1
+low_heap_end:    resq 1
+low_heap_size:   resq 1
+
+alignb 4096
+heap_pd:         resb 2 * 4096          ; two 1 GiB windows for the KV arena above 4 GiB

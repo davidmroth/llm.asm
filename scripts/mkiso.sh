@@ -23,6 +23,7 @@ if [[ ! -f "$MODEL_BIN" ]]; then
     exit 1
 fi
 
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$(dirname "$OUT_ISO")"
 mkdir -p "$OUT_DIR"
 WORK_BASE="${TMPDIR:-$(cd "$OUT_DIR" && pwd)}"
@@ -33,7 +34,23 @@ ISO_ROOT="$WORK_DIR/iso"
 mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/asm-llm-os.elf"
 
-# Note: quote cmdline carefully for GRUB2 multiboot command
+# The photographed panel is GRUB's EFI text console:
+#   WARNING: no console will be available to OS
+#   error: no suitable video mode found.
+# GRUB prints the first line only when the kernel file it opened does not
+# request a linear framebuffer. This kernel does. A stick that shows the
+# warning without the asm-llm: lines below is an older image.
+#
+# GRUB 2.12's multiboot command rewrites gfxpayload from the header. Width
+# and height are 0, so that rewrite is "auto". On EFI, auto asks the GOP for
+# the EDID mode and rejects every larger mode; a 3440-wide list also calls
+# SetMode. Either one leaves this ultrawide on the two GRUB lines.
+#
+# gfxmode=auto adopts the GOP mode the firmware is already scanning. The
+# multiboot command then overwrites gfxpayload, so gfxpayload=keep is set
+# after that command and the boot reuses the mode gfxterm already activated.
+python3 "$ROOT_DIR/scripts/check_multiboot_header.py" "$KERNEL_ELF"
+
 cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
 serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
 terminal_input console serial
@@ -42,8 +59,22 @@ set timeout=0
 set default=0
 
 menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3-0.6B in Pure x86-64 Assembly)" {
+    echo "asm-llm: keeping the firmware display"
+    if [ "\$grub_platform" = "efi" ]; then
+        insmod efi_gop
+        insmod font
+        insmod gfxterm
+        if loadfont unicode; then
+            set gfxmode=auto
+            terminal_output gfxterm serial
+        fi
+    fi
+    echo "asm-llm: loading the kernel"
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
+    set gfxpayload=keep
+    echo "asm-llm: loading the model"
     module /boot/model.asmbin
+    echo "asm-llm: starting"
     boot
 }
 EOF
@@ -72,7 +103,7 @@ EOF
 grub-mkstandalone \
     -O x86_64-efi \
     -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
-    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile" \
+    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile all_video efi_gop gfxterm font" \
     "boot/grub/grub.cfg=$WORK_DIR/embed.cfg"
 
 # Create minimal FAT16 EFI System Partition image (zero root, zero mtools needed)

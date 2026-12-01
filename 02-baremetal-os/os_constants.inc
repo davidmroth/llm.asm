@@ -5,7 +5,7 @@
 
 ; --- Multiboot 1 ---
 %define MB_HEADER_MAGIC     0x1BADB002
-%define MB_HEADER_FLAGS     0x00000003      ; PAGE_ALIGN | MEMORY_INFO
+%define MB_HEADER_FLAGS     0x00000007      ; PAGE_ALIGN | MEMORY_INFO | VIDEO_MODE
 %define MB_HEADER_CHECKSUM  (-(MB_HEADER_MAGIC + MB_HEADER_FLAGS))
 %define MB_BOOTLOADER_MAGIC 0x2BADB002
 
@@ -18,6 +18,23 @@
 %define MBI_MODS_ADDR       24
 %define MBI_MMAP_LENGTH     44
 %define MBI_MMAP_ADDR       48
+%define MBI_FLAG_FB         0x00001000
+%define MBI_FB_ADDR         88
+%define MBI_FB_PITCH        96
+%define MBI_FB_WIDTH        100
+%define MBI_FB_HEIGHT       104
+%define MBI_FB_BPP          108
+%define MBI_FB_TYPE         109
+%define MBI_FB_RED_POS      110
+%define MBI_FB_RED_SIZE     111
+%define MBI_FB_GREEN_POS    112
+%define MBI_FB_GREEN_SIZE   113
+%define MBI_FB_BLUE_POS     114
+%define MBI_FB_BLUE_SIZE    115
+%define FB_TYPE_RGB         1
+%define FB_MIN_WIDTH        640
+%define FB_MIN_HEIGHT       200
+%define FB_SCALE_MAX        4
 
 ; Multiboot module struct (16 bytes)
 %define MB_MOD_START        0
@@ -54,7 +71,7 @@
 %define PS2_DATA            0x60
 %define PS2_STATUS          0x64
 
-; --- PIT Channel 2 (1,193,182 Hz) ---
+; --- PIT Channel 2 ports. Delays use RDTSC; 0x61 bit 5 stays low here. ---
 %define PIT_CH2_DATA        0x42
 %define PIT_CMD             0x43
 %define PIT_PORT_B          0x61

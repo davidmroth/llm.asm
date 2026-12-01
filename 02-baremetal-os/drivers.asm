@@ -26,15 +26,24 @@ global console_write
 global console_write_cstr
 global console_putc
 global console_readline
-global ps2_try_getc
 global pit_delay_us
 global timer_init
 global timer_ns
 global qemu_shutdown
 global g_tsc_hz
 global g_tsc_mhz
+global tsc_deadline_us
+global tsc_deadline_reached
+
+extern input_poll
 
 extern g_boot_tsc
+extern fb_prepare
+extern fb_clear
+extern fb_emit_ascii
+extern fb_update_cursor
+extern fb_set_attr
+extern fb_active
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -68,19 +77,28 @@ serial_init:
     out     dx, al
     ret
 
-; void serial_putc(uint8 al) — preserves rdi, rsi, rdx? No, clobbers dx, r8b, al.
-; Actually let's follow clean reg discipline: input in dil OR al; provide serial_putc(al)
-; Wait: boot.asm calls `mov al, 10; call serial_putc`, so take byte in AL and preserve rdi/rsi/rcx!
+; void serial_putc(uint8 al)
+; boot.asm and the framebuffer logger call this with the byte in AL and
+; expect rdi, rsi, and rcx preserved. A missing COM1 reads LSR as 0, so an
+; unbounded THRE poll never returns and the banner stays off the panel.
 serial_putc:
+    push    rcx
     mov     r8b, al
     mov     dx, COM1_LSR
+    mov     ecx, 100000
 .wait:
     in      al, dx
     test    al, 0x20                    ; THRE (Transmit Holding Register Empty)
-    jz      .wait
+    jnz     .send
+    dec     ecx
+    jnz     .wait
+    pop     rcx
+    ret
+.send:
     mov     dx, COM1_PORT
     mov     al, r8b
     out     dx, al
+    pop     rcx
     ret
 
 ; int32 serial_try_getc(void) -> eax = byte (0..255) or -1 if empty
@@ -108,7 +126,14 @@ vga_clear:
     mov     dword [rel vga_col], 0
     mov     dword [rel utf8_rem], 0
     mov     dword [rel utf8_cp], 0
-
+    call    fb_prepare
+    test    eax, eax
+    jz      .vga_text
+    mov     dil, [rel vga_attr]
+    call    fb_clear
+    ret
+.vga_text:
+    mov     dil, [rel vga_attr]
     movzx   eax, dil
     shl     eax, 8
     or      eax, 0x20                   ; space + attr
@@ -124,10 +149,15 @@ vga_clear:
 ; void vga_set_color(uint8 attr in dil)
 vga_set_color:
     mov     [rel vga_attr], dil
+    call    fb_set_attr
     ret
 
 ; Internal: update hardware VGA cursor via CRTC 0x3D4/0x3D5
 vga_update_cursor:
+    cmp     byte [rel fb_active], 0
+    je      .vga_hw
+    jmp     fb_update_cursor
+.vga_hw:
     mov     eax, [rel vga_row]
     imul    eax, eax, VGA_COLS
     add     eax, [rel vga_col]
@@ -175,6 +205,10 @@ vga_scroll:
 
 ; Internal: emit a single ASCII byte (al) to VGA text buffer
 vga_emit_ascii:
+    cmp     byte [rel fb_active], 0
+    je      .vga_text
+    jmp     fb_emit_ascii
+.vga_text:
     cmp     al, 10                      ; '\n'
     je      .newline
     cmp     al, 13                      ; '\r'
@@ -360,10 +394,10 @@ vga_putc_utf8:
 console_putc:
     push    rbx
     mov     bl, dil
-    mov     al, bl
-    call    serial_putc
     movzx   edi, bl
     call    vga_putc_utf8
+    mov     al, bl
+    call    serial_putc
     call    vga_update_cursor
     pop     rbx
     ret
@@ -382,9 +416,10 @@ console_write:
     jae     .done
     movzx   eax, byte [r12 + rbx]
     push    rax
-    call    serial_putc
-    pop     rdi
+    mov     edi, eax
     call    vga_putc_utf8
+    pop     rax
+    call    serial_putc
     inc     rbx
     jmp     .lp
 .done:
@@ -403,9 +438,10 @@ console_write_cstr:
     test    al, al
     jz      .done
     push    rax
-    call    serial_putc
-    pop     rdi
+    mov     edi, eax
     call    vga_putc_utf8
+    pop     rax
+    call    serial_putc
     inc     rbx
     jmp     .lp
 .done:
@@ -414,67 +450,7 @@ console_write_cstr:
     ret
 
 ; ============================================================================
-; 3. PS/2 Keyboard Driver (0x60 / 0x64 polling, Scancode Set 1 -> ASCII)
-; ============================================================================
-
-; int32 ps2_try_getc(void) -> eax = ASCII (0..127) or -1 if no key
-ps2_try_getc:
-    in      al, PS2_STATUS
-    test    al, 0x01                    ; Output buffer full?
-    jz      .none
-    test    al, 0x20                    ; Mouse data? Skip
-    jnz     .drain_none
-
-    xor     eax, eax
-    in      al, PS2_DATA
-
-    ; Ignore 0xE0 / 0xE1 extended prefix
-    cmp     al, 0xE0
-    je      .none
-    cmp     al, 0xE1
-    je      .none
-
-    ; Track Left/Right Shift make & break
-    cmp     al, 0x2A                    ; LShift make
-    je      .shift_on
-    cmp     al, 0x36                    ; RShift make
-    je      .shift_on
-    cmp     al, 0xAA                    ; LShift break
-    je      .shift_off
-    cmp     al, 0xB6                    ; RShift break
-    je      .shift_off
-
-    ; Ignore other key releases (bit 7 set)
-    test    al, 0x80
-    jnz     .none
-
-    ; Translate scancode -> ASCII
-    cmp     byte [rel ps2_shift], 0
-    jne     .use_shift
-    lea     rdx, [rel ps2_tbl_norm]
-    jmp     .lookup
-.use_shift:
-    lea     rdx, [rel ps2_tbl_shift]
-.lookup:
-    movzx   eax, byte [rdx + rax]
-    test    eax, eax
-    jz      .none
-    ret
-
-.shift_on:
-    mov     byte [rel ps2_shift], 1
-    jmp     .none
-.shift_off:
-    mov     byte [rel ps2_shift], 0
-    jmp     .none
-.drain_none:
-    in      al, PS2_DATA
-.none:
-    mov     eax, -1
-    ret
-
-; ============================================================================
-; Interactive Line Reader (polls COM1 Serial AND PS/2 Keyboard simultaneously)
+; Interactive Line Reader. The input bus owns serial and every keyboard.
 ; int64 console_readline(char *buf in rdi, uint64 max_len in rsi)
 ; Returns length >= 0 (NUL-terminated), or -1 on Ctrl-D (EOF).
 ; ============================================================================
@@ -487,10 +463,7 @@ console_readline:
     xor     ebx, ebx                    ; len = 0
 
 .poll:
-    call    serial_try_getc
-    cmp     eax, -1
-    jne     .got_char
-    call    ps2_try_getc
+    call    input_poll
     cmp     eax, -1
     jne     .got_char
     pause
@@ -566,111 +539,158 @@ console_readline:
     ret
 
 ; ============================================================================
-; 4. PIT Channel 2 Delay & RDTSC Calibrated Nanosecond Timer
+; 4. RDTSC Timer
+;
+; Port 0x61 bit 5 is the PC-speaker timer output. On this UEFI laptop that
+; bit stays low, so a poll of it never returns. The old timer_init ran that
+; poll immediately after clearing the panel, which left a single cursor at
+; the top-left and never reached the banner.
 ; ============================================================================
 
-; Internal: wait for exact N PIT ticks (1..65535 in edi) using PIT Channel 2
-pit_wait_ticks:
-    mov     ecx, edi
-    ; Gate CH2 ON (bit 0 = 1), Speaker OFF (bit 1 = 0)
-    in      al, PIT_PORT_B
-    and     al, 0xFC                    ; clear bits 0,1
-    out     PIT_PORT_B, al
-    or      al, 0x01                    ; enable CH2 gate
-    out     PIT_PORT_B, al
-
-    ; Program CH2: mode 0 (interrupt on terminal count), lobyte/hibyte
-    mov     al, 0xB0
-    out     PIT_CMD, al
-    mov     al, cl
-    out     PIT_CH2_DATA, al
-    mov     al, ch
-    out     PIT_CH2_DATA, al
-
-    ; Poll OUT2 (bit 5 of port 0x61) until high
-.wait:
-    in      al, PIT_PORT_B
-    test    al, 0x20
-    jz      .wait
+; void tsc_spin_cycles(uint64 cycles in rdi)
+tsc_spin_cycles:
+    test    rdi, rdi
+    jnz     .go
+    ret
+.go:
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     rcx, rax
+.spin:
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, rcx
+    cmp     rax, rdi
+    jb      .spin
     ret
 
 ; void pit_delay_us(uint64 us in rdi)
-; Accurate microsecond delay using PIT Channel 2 (supports arbitrary durations).
+; Name kept for the SMP callers. The wait is an RDTSC spin, not the PIT.
 pit_delay_us:
     push    rbx
-    ; Total PIT ticks = us * 1193182 / 1000000
-    mov     rax, rdi
-    mov     rcx, PIT_FREQ_HZ
-    mul     rcx
-    mov     rcx, 1000000
-    div     rcx
-    test    rax, rax
-    jnz     .have_ticks
-    mov     rax, 1
-.have_ticks:
-    mov     rbx, rax
-.chunk_lp:
+    push    r12
+    mov     r12, rdi
+    mov     rbx, [rel g_tsc_hz]
     test    rbx, rbx
+    jnz     .chunk
+    mov     rbx, 2000000000
+.chunk:
+    test    r12, r12
     jz      .done
-    mov     rdi, rbx
-    cmp     rdi, 50000
-    jbe     .run_chunk
-    mov     rdi, 50000
-.run_chunk:
-    sub     rbx, rdi
-    call    pit_wait_ticks
-    jmp     .chunk_lp
+    mov     rax, r12
+    mov     rcx, 100000
+    cmp     rax, rcx
+    jbe     .span
+    mov     rax, rcx
+.span:
+    sub     r12, rax
+    mul     rbx                         ; rdx:rax = us * tsc_hz
+    mov     rcx, 1000000
+    div     rcx                         ; rax = cycles
+    mov     rdi, rax
+    call    tsc_spin_cycles
+    jmp     .chunk
 .done:
+    pop     r12
     pop     rbx
     ret
 
-; void timer_init(void)
-; Calibrates RDTSC frequency against PIT Channel 2 using a 20 ms window
-; (23,864 PIT ticks = 20.0003 ms) for accurate bare-metal tok/s timing.
-timer_init:
-    push    rbx
-    push    r12
-
-    ; Warm up PIT channel 2 briefly (1 ms)
-    mov     edi, 1193
-    call    pit_wait_ticks
-
-    ; Measure RDTSC across 23,864 PIT ticks (~20.000 ms)
+; rax = TSC value at which edi microseconds have elapsed. Leaves r8 alone.
+tsc_deadline_us:
+    mov     eax, edi
+    mov     rcx, [rel g_tsc_hz]
+    test    rcx, rcx
+    jnz     .have_hz
+    mov     rcx, 2000000000
+.have_hz:
+    mul     rcx
+    mov     rcx, 1000000
+    div     rcx
+    mov     rcx, rax
     lfence
     rdtsc
     shl     rdx, 32
     or      rax, rdx
-    mov     r12, rax                    ; t0
+    add     rax, rcx
+    ret
 
-    mov     edi, 23864
-    call    pit_wait_ticks
-
+; eax = 1 when the TSC has reached the deadline in rdi. Leaves r8 alone.
+tsc_deadline_reached:
     lfence
     rdtsc
     shl     rdx, 32
     or      rax, rdx
-    sub     rax, r12                    ; delta_tsc
+    cmp     rax, rdi
+    setae   al
+    movzx   eax, al
+    ret
 
-    ; tsc_hz = (delta_tsc * 1,193,182) / 23864
-    mov     rcx, PIT_FREQ_HZ
-    mul     rcx                         ; rdx:rax = delta_tsc * PIT_FREQ_HZ
-    mov     rcx, 23864
-    div     rcx                         ; rax = tsc_hz
-
-    ; Sanity floor (>= 100 MHz) to prevent division by zero in weird emulators
+; rax = TSC frequency in Hz. Publishes g_tsc_hz and g_tsc_mhz.
+timer_store_hz:
     cmp     rax, 100000000
-    jae     .hz_ok
-    mov     rax, 2000000000             ; fallback 2.0 GHz
-.hz_ok:
+    jae     .ok
+    mov     rax, 2000000000
+.ok:
     mov     [rel g_tsc_hz], rax
-
-    ; tsc_mhz = (tsc_hz + 500000) / 1000000
     add     rax, 500000
     xor     edx, edx
     mov     rcx, 1000000
     div     rcx
     mov     [rel g_tsc_mhz], rax
+    ret
 
+; void timer_init(void)
+; CPUID 0x15 is crystal_hz * numerator / denominator. CPUID 0x16 is the
+; base MHz when the crystal field is zero. Both are constant on this i7.
+timer_init:
+    push    rbx
+    push    r12
+    push    r13
+    xor     eax, eax
+    cpuid
+    mov     r13d, eax
+    cmp     r13d, 0x15
+    jb      .fallback
+
+    mov     eax, 0x15
+    xor     ecx, ecx
+    cpuid
+    mov     r12d, eax                   ; denominator
+    test    r12d, r12d
+    jz      .leaf16
+    test    ebx, ebx
+    jz      .leaf16
+    test    ecx, ecx
+    jz      .leaf16
+    mov     eax, ecx                    ; crystal Hz
+    mul     rbx                         ; rdx:rax = crystal * numerator
+    mov     rcx, r12
+    div     rcx
+    jmp     .store
+
+.leaf16:
+    cmp     r13d, 0x16
+    jb      .fallback
+    mov     eax, 0x16
+    xor     ecx, ecx
+    cpuid
+    test    eax, eax
+    jz      .fallback
+    mov     r12d, eax
+    mov     eax, r12d
+    mov     ecx, 1000000
+    mul     rcx                         ; rax = base MHz * 1_000_000
+    jmp     .store
+
+.fallback:
+    mov     rax, 2000000000
+.store:
+    call    timer_store_hz
+    pop     r13
     pop     r12
     pop     rbx
     ret
@@ -733,22 +753,6 @@ cyr_ascii_tbl:
     db 'a','b','v','g','d','e','z','z','i','y','k','l','m','n','o','p'
     db 'r','s','t','u','f','h','c','c','s','s',"'",'y',"'",'e','u','a'
 
-; PS/2 Scancode Set 1 -> ASCII (unshifted, 128 bytes)
-ps2_tbl_norm:
-    db 0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8,   9
-    db 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 10,  0,   'a', 's'
-    db 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', "'", '`', 0,   '\', 'z', 'x', 'c', 'v'
-    db 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
-    times 64 db 0
-
-; PS/2 Scancode Set 1 -> ASCII (shifted, 128 bytes)
-ps2_tbl_shift:
-    db 0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 8,   9
-    db 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 10,  0,   'A', 'S'
-    db 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z', 'X', 'C', 'V'
-    db 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
-    times 64 db 0
-
 ; ============================================================================
 ; Driver State (.bss)
 ; ============================================================================
@@ -761,5 +765,4 @@ vga_col:        resd 1
 utf8_cp:        resd 1
 utf8_rem:       resd 1
 vga_attr:       resb 1
-ps2_shift:      resb 1
 last_was_cr:    resb 1

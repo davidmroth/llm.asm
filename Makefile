@@ -52,10 +52,21 @@ OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-
 
 OS_OBJS := \
 	$(OS_BUILD)/boot.o \
+	$(OS_BUILD)/fbcons.o \
 	$(OS_BUILD)/drivers.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/kernel.o \
+	$(OS_BUILD)/keymap.o \
+	$(OS_BUILD)/input_bus.o \
+	$(OS_BUILD)/ps2kbd.o \
+	$(OS_BUILD)/pciaddr.o \
+	$(OS_BUILD)/pci.o \
+	$(OS_BUILD)/physrange.o \
+	$(OS_BUILD)/mmio.o \
+	$(OS_BUILD)/usbdesc.o \
+	$(OS_BUILD)/xhci_caps.o \
+	$(OS_BUILD)/xhci.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
 	$(OS_BUILD)/tokenizer.o \
@@ -76,7 +87,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean docker-iso keymap-check
 
 all: inference $(TEST) os train
 
@@ -119,6 +130,40 @@ $(OS_BUILD):
 $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
+$(OS_BUILD)/fbcons.o: $(P2_DIR)/font8x16.inc
+
+$(OS_BUILD)/keymap.o $(OS_BUILD)/input_bus.o $(OS_BUILD)/ps2kbd.o $(OS_BUILD)/xhci.o: $(P2_DIR)/input.inc
+
+$(OS_BUILD)/usbdesc.o $(OS_BUILD)/xhci.o: $(P2_DIR)/usbdesc.inc
+
+$(OS_BUILD)/xhci.o $(OS_BUILD)/xhci_caps.o: $(P2_DIR)/xhci_caps.inc
+
+KEYMAP_CHECK := $(BUILD)/keymap-check
+
+$(BUILD)/keymap.o: $(P2_DIR)/keymap.asm $(P2_DIR)/input.inc | $(BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(BUILD)/pciaddr.o: $(P2_DIR)/pciaddr.asm | $(BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(BUILD)/physrange.o: $(P2_DIR)/physrange.asm | $(BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(BUILD)/usbdesc.o: $(P2_DIR)/usbdesc.asm $(P2_DIR)/usbdesc.inc | $(BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(BUILD)/xhci_caps.o: $(P2_DIR)/xhci_caps.asm $(P2_DIR)/xhci_caps.inc | $(BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(BUILD)/keymap_test.o: $(P2_DIR)/keymap_test.asm $(P2_DIR)/input.inc $(P2_DIR)/usbdesc.inc $(P2_DIR)/xhci_caps.inc | $(BUILD)
+	$(NASM) -f elf64 -I$(P2_DIR)/ $< -o $@
+
+$(KEYMAP_CHECK): $(BUILD)/keymap.o $(BUILD)/pciaddr.o $(BUILD)/physrange.o $(BUILD)/usbdesc.o $(BUILD)/xhci_caps.o $(BUILD)/keymap_test.o $(P2_DIR)/keymap_test.ld
+	$(LD) -m elf_x86_64 -T $(P2_DIR)/keymap_test.ld -z max-page-size=0x1000 -z noexecstack -o $@ $(filter %.o,$^)
+
+keymap-check: $(KEYMAP_CHECK)
+	$(KEYMAP_CHECK)
+
 $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
@@ -149,6 +194,9 @@ os-check: $(OS_ELF)
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+
+docker-iso:
+	bash docker/build-iso.sh
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
