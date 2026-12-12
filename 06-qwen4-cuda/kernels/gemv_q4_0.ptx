@@ -1,0 +1,406 @@
+.version 7.5
+.target sm_86
+.address_size 64
+
+// ============================================================================
+// gemv_q4_0.ptx -- Pure PTX Q4_0 Matrix-Vector Multiply for NVIDIA Ampere sm_86
+//
+// Computes y[M] = W_q4[M, K] * x[K]
+// Weight layout (split per-block, block size = 32):
+//   W_q : M * (K / 2) bytes   -- 16 bytes per block, 2 unsigned 4-bit nibbles/byte
+//                                signed weight = (nibble - 8) * scale
+//   W_s : M * (K / 32) fp16   -- 2-byte IEEE-754 half-precision scale per block
+//
+// Launch configuration:
+//   blockDim = (32, 4, 1)  (4 warps per CTA, 1 warp per output row)
+//   gridDim  = ((M + 3) / 4, 1, 1)
+// ============================================================================
+
+.visible .entry gemv_q4_0(
+    .param .u64 p_wq,
+    .param .u64 p_ws,
+    .param .u64 p_x,
+    .param .u64 p_y,
+    .param .u32 p_m,
+    .param .u32 p_nb
+)
+{
+    .reg .pred %p<4>;
+    .reg .u32  %lane, %warp, %ctax, %row, %m, %nb, %blk;
+    .reg .u32  %w0, %w1, %w2, %w3, %q;
+    .reg .u64  %wq_base, %ws_base, %x_base, %y_base;
+    .reg .u64  %row_blk, %blk_idx, %off64, %addr;
+    .reg .b16  %sh;
+    .reg .f32  %sc, %acc, %bdot, %bxsum, %qf, %tmp;
+    .reg .f32  %x0, %x1, %x2, %x3;
+
+    // Load kernel parameters
+    ld.param.u64 %wq_base, [p_wq];
+    ld.param.u64 %ws_base, [p_ws];
+    ld.param.u64 %x_base,  [p_x];
+    ld.param.u64 %y_base,  [p_y];
+    ld.param.u32 %m,       [p_m];
+    ld.param.u32 %nb,      [p_nb];
+
+    // Warp-uniform row index: row = ctaid.x * 4 + tid.y
+    mov.u32 %lane, %tid.x;
+    mov.u32 %warp, %tid.y;
+    mov.u32 %ctax, %ctaid.x;
+    shl.b32 %row, %ctax, 2;
+    add.u32 %row, %row, %warp;
+
+    // Warp-uniform bounds check (safe for subsequent shfl.sync with 0xffffffff)
+    setp.ge.u32 %p0, %row, %m;
+    @%p0 bra DONE;
+
+    // row_blk = (u64)row * (u64)nb
+    mul.wide.u32 %row_blk, %row, %nb;
+
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %blk, %lane;
+
+BLK_LOOP:
+    setp.ge.u32 %p1, %blk, %nb;
+    @%p1 bra BLK_END;
+
+    // blk_idx = row_blk + blk
+    cvt.u64.u32 %off64, %blk;
+    add.u64 %blk_idx, %row_blk, %off64;
+
+    // Coalesced 128-bit load of 16 bytes (32 x 4-bit weights)
+    shl.b64 %off64, %blk_idx, 4;
+    add.u64 %addr, %wq_base, %off64;
+    ld.global.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+
+    // Coalesced 16-bit load of FP16 block scale
+    shl.b64 %off64, %blk_idx, 1;
+    add.u64 %addr, %ws_base, %off64;
+    ld.global.b16 %sh, [%addr];
+    cvt.f32.f16 %sc, %sh;
+
+    // Base address of x[blk * 32] (128 bytes per block)
+    cvt.u64.u32 %off64, %blk;
+    shl.b64 %off64, %off64, 7;
+    add.u64 %addr, %x_base, %off64;
+
+    mov.f32 %bdot, 0f00000000;
+    mov.f32 %bxsum, 0f00000000;
+
+    // --- Word 0 (weights 0..7) ---
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 0];
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w0, %w0, 4;
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w0, %w0, 4;
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w0, %w0, 4;
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3; shr.b32 %w0, %w0, 4;
+
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 16];
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w0, %w0, 4;
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w0, %w0, 4;
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w0, %w0, 4;
+    and.b32 %q, %w0, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3;
+
+    // --- Word 1 (weights 8..15) ---
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 32];
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w1, %w1, 4;
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w1, %w1, 4;
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w1, %w1, 4;
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3; shr.b32 %w1, %w1, 4;
+
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 48];
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w1, %w1, 4;
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w1, %w1, 4;
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w1, %w1, 4;
+    and.b32 %q, %w1, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3;
+
+    // --- Word 2 (weights 16..23) ---
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 64];
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w2, %w2, 4;
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w2, %w2, 4;
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w2, %w2, 4;
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3; shr.b32 %w2, %w2, 4;
+
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 80];
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w2, %w2, 4;
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w2, %w2, 4;
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w2, %w2, 4;
+    and.b32 %q, %w2, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3;
+
+    // --- Word 3 (weights 24..31) ---
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 96];
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w3, %w3, 4;
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w3, %w3, 4;
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w3, %w3, 4;
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3; shr.b32 %w3, %w3, 4;
+
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%addr + 112];
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x0, %bdot; add.f32 %bxsum, %bxsum, %x0; shr.b32 %w3, %w3, 4;
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x1, %bdot; add.f32 %bxsum, %bxsum, %x1; shr.b32 %w3, %w3, 4;
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x2, %bdot; add.f32 %bxsum, %bxsum, %x2; shr.b32 %w3, %w3, 4;
+    and.b32 %q, %w3, 15; cvt.rn.f32.u32 %qf, %q; fma.rn.f32 %bdot, %qf, %x3, %bdot; add.f32 %bxsum, %bxsum, %x3;
+
+    // sum((q - 8) * x) * scale = (bdot - 8.0 * bxsum) * sc
+    fma.rn.f32 %bdot, %bxsum, 0fC1000000, %bdot;
+    fma.rn.f32 %acc, %bdot, %sc, %acc;
+
+    add.u32 %blk, %blk, 32;
+    bra BLK_LOOP;
+
+BLK_END:
+    // Warp butterfly reduction across 32 lanes
+    shfl.sync.bfly.b32 %tmp, %acc, 16, 31, 0xffffffff;
+    add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 8,  31, 0xffffffff;
+    add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 4,  31, 0xffffffff;
+    add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 2,  31, 0xffffffff;
+    add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 1,  31, 0xffffffff;
+    add.f32 %acc, %acc, %tmp;
+
+    // Lane 0 stores output y[row]
+    setp.ne.u32 %p2, %lane, 0;
+    @%p2 bra DONE;
+
+    cvt.u64.u32 %off64, %row;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %y_base, %off64;
+    st.global.f32 [%addr], %acc;
+
+DONE:
+    ret;
+}
+
+// ============================================================================
+// quantize_q8_0 -- Quantize FP32 activation x[K] into Q8_0 (even/odd packed)
+//
+// Layout per 32-element block (matches W_q nibble layout for zero-shuffle dp4a):
+//   x_q    : 32 bytes/block, packed as 4 groups of [even4, odd4] int8s
+//   x_meta : float2 { sx, x_bias } where x_bias = -8.0f * sx * sum(qx)
+//
+// Launch configuration:
+//   blockDim = (32, 1, 1)  (1 warp per 32-element block)
+//   gridDim  = (nb, 1, 1)
+// ============================================================================
+
+.visible .entry quantize_q8_0(
+    .param .u64 p_x,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32  %lane, %blk, %g, %s, %odd, %biw, %dst_off;
+    .reg .s32  %q, %qsum, %qtmp;
+    .reg .u64  %x_base, %xq_base, %xm_base, %off64, %addr;
+    .reg .f32  %xf, %ax, %amax, %tmp, %sx, %inv_sx, %qsumf, %xbias;
+
+    ld.param.u64 %x_base,  [p_x];
+    ld.param.u64 %xq_base, [p_xq];
+    ld.param.u64 %xm_base, [p_xmeta];
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %blk,  %ctaid.x;
+
+    // Coalesced load of x[blk * 32 + lane]
+    shl.b32 %dst_off, %blk, 5;
+    add.u32 %dst_off, %dst_off, %lane;
+    cvt.u64.u32 %off64, %dst_off;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %x_base, %off64;
+    ld.global.f32 %xf, [%addr];
+
+    // Warp butterfly max(|x|)
+    abs.f32 %amax, %xf;
+    shfl.sync.bfly.b32 %tmp, %amax, 16, 31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 8,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 4,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 2,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 1,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+
+    // sx = amax / 127.0, inv_sx = (amax > 0) ? (127.0 / amax) : 0.0
+    div.rn.f32 %sx, %amax, 0f42FE0000;
+    setp.gt.f32 %p0, %amax, 0f00000000;
+    div.rn.f32 %inv_sx, 0f42FE0000, %amax;
+    selp.f32 %inv_sx, %inv_sx, 0f00000000, %p0;
+
+    // Quantize to int8 in [-127, 127]
+    mul.rn.f32 %ax, %xf, %inv_sx;
+    cvt.rni.s32.f32 %q, %ax;
+
+    // Store q in even/odd-paired layout:
+    //   dst_off = (lane >> 3) * 8 + (lane & 1) * 4 + ((lane & 7) >> 1)
+    shr.b32 %g, %lane, 3;
+    and.b32 %s, %lane, 7;
+    and.b32 %odd, %s, 1;
+    shr.b32 %biw, %s, 1;
+    shl.b32 %g, %g, 3;
+    shl.b32 %odd, %odd, 2;
+    or.b32  %dst_off, %g, %odd;
+    or.b32  %dst_off, %dst_off, %biw;
+
+    cvt.u64.u32 %off64, %blk;
+    shl.b64 %off64, %off64, 5;
+    cvt.u64.u32 %addr, %dst_off;
+    add.u64 %off64, %off64, %addr;
+    add.u64 %addr, %xq_base, %off64;
+    st.global.s8 [%addr], %q;
+
+    // Warp butterfly sum(q) for precomputed x_bias = -8.0 * sx * sum(q)
+    mov.s32 %qsum, %q;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 16, 31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 8,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 4,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 2,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 1,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+
+    setp.ne.u32 %p1, %lane, 0;
+    @%p1 bra Q8_DONE;
+
+    cvt.rn.f32.s32 %qsumf, %qsum;
+    mul.rn.f32 %xbias, %qsumf, %sx;
+    mul.rn.f32 %xbias, %xbias, 0fC1000000;
+
+    cvt.u64.u32 %off64, %blk;
+    shl.b64 %off64, %off64, 3;
+    add.u64 %addr, %xm_base, %off64;
+    st.global.v2.f32 [%addr], {%sx, %xbias};
+
+Q8_DONE:
+    ret;
+}
+
+// ============================================================================
+// gemv_q4_0_dp4a -- High-bandwidth Ampere dp4a.s32.s32 Q4_0 x Q8_0 GEMV
+//
+// Uses 8 x dp4a.s32.s32 per 32-weight block (20 int insns vs ~160 fp32 insns)
+// Launch configuration:
+//   blockDim = (32, 4, 1)  (4 warps/CTA, 1 warp/row)
+//   gridDim  = ((M + 3) / 4, 1, 1)
+// ============================================================================
+
+.visible .entry gemv_q4_0_dp4a(
+    .param .u64 p_wq,
+    .param .u64 p_ws,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta,
+    .param .u64 p_y,
+    .param .u32 p_m,
+    .param .u32 p_nb
+)
+{
+    .reg .pred %p<4>;
+    .reg .u32  %lane, %warp, %ctax, %row, %m, %nb, %blk;
+    .reg .b32  %w0, %w1, %w2, %w3, %lo, %hi;
+    .reg .b32  %xq0, %xq1, %xq2, %xq3, %xq4, %xq5, %xq6, %xq7;
+    .reg .s32  %idot;
+    .reg .u64  %wq_base, %ws_base, %xq_base, %xm_base, %y_base;
+    .reg .u64  %row_blk, %blk_idx, %off64, %addr;
+    .reg .b16  %sh;
+    .reg .f32  %sw, %sx, %xbias, %fdot, %acc, %tmp;
+
+    ld.param.u64 %wq_base, [p_wq];
+    ld.param.u64 %ws_base, [p_ws];
+    ld.param.u64 %xq_base, [p_xq];
+    ld.param.u64 %xm_base, [p_xmeta];
+    ld.param.u64 %y_base,  [p_y];
+    ld.param.u32 %m,       [p_m];
+    ld.param.u32 %nb,      [p_nb];
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %warp, %tid.y;
+    mov.u32 %ctax, %ctaid.x;
+    shl.b32 %row, %ctax, 2;
+    add.u32 %row, %row, %warp;
+
+    setp.ge.u32 %p0, %row, %m;
+    @%p0 bra DP4A_DONE;
+
+    mul.wide.u32 %row_blk, %row, %nb;
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %blk, %lane;
+
+DP4A_LOOP:
+    setp.ge.u32 %p1, %blk, %nb;
+    @%p1 bra DP4A_END;
+
+    cvt.u64.u32 %off64, %blk;
+    add.u64 %blk_idx, %row_blk, %off64;
+
+    // 1. Coalesced 128-bit weight load (32 x 4-bit nibbles)
+    shl.b64 %off64, %blk_idx, 4;
+    add.u64 %addr, %wq_base, %off64;
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+
+    // 2. Coalesced FP16 weight scale load
+    shl.b64 %off64, %blk_idx, 1;
+    add.u64 %addr, %ws_base, %off64;
+    ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %sw, %sh;
+
+    // 3. Cached Q8_0 activation loads (32 bytes = 2 x 128-bit loads)
+    cvt.u64.u32 %off64, %blk;
+    shl.b64 %off64, %off64, 5;
+    add.u64 %addr, %xq_base, %off64;
+    ld.global.nc.v4.u32 {%xq0, %xq1, %xq2, %xq3}, [%addr + 0];
+    ld.global.nc.v4.u32 {%xq4, %xq5, %xq6, %xq7}, [%addr + 16];
+
+    // 4. Cached activation metadata { sx, x_bias }
+    cvt.u64.u32 %off64, %blk;
+    shl.b64 %off64, %off64, 3;
+    add.u64 %addr, %xm_base, %off64;
+    ld.global.nc.v2.f32 {%sx, %xbias}, [%addr];
+
+    // 5. 8 x dp4a.s32.s32 across all 32 elements
+    mov.s32 %idot, 0;
+
+    and.b32 %lo, %w0, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %lo, %xq0, %idot;
+    shr.b32 %hi, %w0, 4;
+    and.b32 %hi, %hi, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %hi, %xq1, %idot;
+
+    and.b32 %lo, %w1, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %lo, %xq2, %idot;
+    shr.b32 %hi, %w1, 4;
+    and.b32 %hi, %hi, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %hi, %xq3, %idot;
+
+    and.b32 %lo, %w2, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %lo, %xq4, %idot;
+    shr.b32 %hi, %w2, 4;
+    and.b32 %hi, %hi, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %hi, %xq5, %idot;
+
+    and.b32 %lo, %w3, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %lo, %xq6, %idot;
+    shr.b32 %hi, %w3, 4;
+    and.b32 %hi, %hi, 0x0f0f0f0f;
+    dp4a.s32.s32 %idot, %hi, %xq7, %idot;
+
+    // 6. Scale & accumulate: acc += sw * (idot * sx + x_bias)
+    cvt.rn.f32.s32 %fdot, %idot;
+    fma.rn.f32 %fdot, %fdot, %sx, %xbias;
+    fma.rn.f32 %acc, %fdot, %sw, %acc;
+
+    add.u32 %blk, %blk, 32;
+    bra DP4A_LOOP;
+
+DP4A_END:
+    shfl.sync.bfly.b32 %tmp, %acc, 16, 31, 0xffffffff; add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 8,  31, 0xffffffff; add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 4,  31, 0xffffffff; add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 2,  31, 0xffffffff; add.f32 %acc, %acc, %tmp;
+    shfl.sync.bfly.b32 %tmp, %acc, 1,  31, 0xffffffff; add.f32 %acc, %acc, %tmp;
+
+    setp.ne.u32 %p2, %lane, 0;
+    @%p2 bra DP4A_DONE;
+
+    cvt.u64.u32 %off64, %row;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %y_base, %off64;
+    st.global.f32 [%addr], %acc;
+
+DP4A_DONE:
+    ret;
+}

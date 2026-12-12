@@ -1,0 +1,1864 @@
+; ============================================================================
+; qwen4_engine.asm — Pure x86-64 NASM Qwen4-35B-A3B CUDA/PTX Inference Engine
+;
+; Architecture:
+;   - Host (NASM): mmaps .asmbin v3 & host-only .ple.bin (0 VRAM for PLE),
+;                  does FP16 embed_tokens & 16-head n-gram PLE lookups,
+;                  dispatches 19 sm_86 PTX kernels per token via libcuda.so.1.
+;   - Device (RTX 3090): holds entire Q4_0 backbone (~19.8 GB), DeltaNet states,
+;                        KV-cache, and runs zero-sync layer-by-layer forward pass.
+; ============================================================================
+
+bits 64
+default rel
+
+%include "constants.inc"
+%include "cuda_driver.inc"
+%include "qwen4_format.inc"
+
+extern sys_openat_ro
+extern sys_close
+extern sys_fstat
+extern sys_mmap_file
+extern sys_mmap_anon
+extern sys_exit_group
+extern write_cstr
+extern write_u64
+
+extern cuda_init_device
+extern cuda_load_ptx_mod_raw
+extern cuda_get_fn_raw
+extern cuda_alloc
+extern cuda_memset_zero
+extern cuda_htod
+extern cuda_dtoh
+extern cuda_htod_async
+extern cuda_dtoh_async
+extern cuda_launch
+extern cuda_sync
+extern cuda_stream_create
+extern cuda_stream_sync
+extern cuda_graph_begin
+extern cuda_graph_end_instantiate
+extern cuda_graph_launch
+
+section .rodata
+
+ptx_gemv_mod:
+    incbin "kernels/gemv_q4_0.ptx"
+    db 0
+
+ptx_qwen4_mod:
+    incbin "kernels/qwen4_kernels.ptx"
+    db 0
+
+; Kernel entry names
+kn_quant_q8:        db "quantize_q8_0", 0
+kn_gemv_dp4a:       db "gemv_q4_0_dp4a", 0
+kn_rmsnorm:         db "rmsnorm_zero_centered", 0
+kn_rmsnorm_gated:   db "rmsnorm_gated_sigmoid", 0
+kn_gemv_f32:        db "gemv_f32", 0
+kn_hc_silu:         db "hc_silu_scale", 0
+kn_hc_mix:          db "hc_mix_streams", 0
+kn_hc_inject:       db "hc_inject_streams", 0
+kn_conv1d:          db "conv1d_silu_step", 0
+kn_deltanet:        db "deltanet_step", 0
+kn_moe_router:      db "moe_router_topk", 0
+kn_argmax:          db "argmax_f32", 0
+kn_rope_kv:         db "rope_partial_kv_write", 0
+kn_gqa:             db "gqa_attention_gated", 0
+kn_moe_gu:          db "gemv_q4_0_moe_gate_up_dp4a", 0
+kn_moe_down:        db "gemv_q4_0_moe_down_dp4a", 0
+kn_swiglu:          db "swiglu_vec", 0
+kn_add_gated:       db "add_gated_vec", 0
+kn_ple_gate:        db "ple_gate_step", 0
+kn_vec_add:         db "vec_add_f32", 0
+
+err_open_model:     db "[ERR] Failed to open model .asmbin", 10, 0
+err_bad_magic:      db "[ERR] Invalid .asmbin v3 magic/version", 10, 0
+err_open_ple:       db "[ERR] Failed to open .ple.bin", 10, 0
+
+align 4
+f32_one:            dd 1.0
+
+section .bss
+align 16
+
+; --- CUDA Runtime & PTX Kernel Handles ---
+global g_q4_rt
+global g_ctx
+g_q4_rt:            resb CU_RT_SIZE
+g_ctx:              resb CTX_SIZE
+g_mod_gemv:         resq 1
+g_mod_qwen4:        resq 1
+
+fn_quant_q8:        resq 1
+fn_gemv_dp4a:       resq 1
+fn_rmsnorm:         resq 1
+fn_rmsnorm_gated:   resq 1
+fn_gemv_f32:        resq 1
+fn_hc_silu:         resq 1
+fn_hc_mix:          resq 1
+fn_hc_inject:       resq 1
+fn_conv1d:          resq 1
+fn_deltanet:        resq 1
+fn_moe_router:      resq 1
+fn_argmax:          resq 1
+fn_rope_kv:         resq 1
+fn_gqa:             resq 1
+fn_moe_gu:          resq 1
+fn_moe_down:        resq 1
+fn_swiglu:          resq 1
+fn_add_gated:       resq 1
+fn_ple_gate:        resq 1
+fn_vec_add:         resq 1
+
+; --- Host mmap & Model Config ---
+g_model_base:       resq 1
+g_model_size:       resq 1
+g_embed_base:       resq 1
+g_layer_descs:      resq 1
+g_ple_base:         resq 1
+g_ple_size:         resq 1
+g_ple_table:        resq 1
+
+global g_cfg_hidden
+global g_cfg_nlayers
+global g_cfg_vocab
+global g_cfg_eos
+g_cfg_hidden:       resd 1
+g_cfg_hc:           resd 1
+g_cfg_hc_d:         resd 1
+g_cfg_hc_lr:        resd 1
+g_cfg_nlayers:      resd 1
+g_cfg_nheads:       resd 1
+g_cfg_nkvh:         resd 1
+g_cfg_head_dim:     resd 1
+g_cfg_rope_dim:     resd 1
+g_cfg_linkh:        resd 1
+g_cfg_linvh:        resd 1
+g_cfg_linhd:        resd 1
+g_cfg_convk:        resd 1
+g_cfg_nexp:         resd 1
+g_cfg_topk:         resd 1
+g_cfg_moe_inter:    resd 1
+g_cfg_sh_inter:     resd 1
+g_cfg_vocab:        resd 1
+g_cfg_ple_idx:      resd 1
+g_cfg_ple_convk:    resd 1
+g_cfg_ple_dil:      resd 1
+g_cfg_eos:          resd 1
+g_cfg_max_seq:      resd 1
+g_cfg_rms_eps:      resd 1
+g_cfg_rope_theta:   resd 1
+g_cfg_inv_hc:       resd 1
+
+; --- GPU Weight Slab & Descriptors ---
+g_d_slab:           resq 1
+g_slab_bytes:       resq 1
+g_off_final_hc:     resq 1
+g_off_lm_wq:        resq 1
+g_off_lm_ws:        resq 1
+g_off_ple_gpu:      resq 1
+
+; --- GPU Scratch & Persistent State Pointers ---
+g_d_h:              resq 1
+g_d_hnorm:          resq 1
+g_d_hc_lr:          resq 1
+g_d_hc_up:          resq 1
+g_d_hc_inj:         resq 1
+g_d_x:              resq 1
+g_d_xq:             resq 1
+g_d_xmeta:          resq 1
+g_d_qkv:            resq 1
+g_d_qkv_conv:       resq 1
+g_d_z:              resq 1
+g_d_a:              resq 1
+g_d_b:              resq 1
+g_d_qg:             resq 1
+g_d_q:              resq 1
+g_d_gate:           resq 1
+g_d_k:              resq 1
+g_d_v:              resq 1
+g_d_attn_out:       resq 1
+g_d_y:              resq 1
+g_d_router:         resq 1
+g_d_exp_ids:        resq 1
+g_d_exp_w:          resq 1
+g_d_moe_act:        resq 1
+g_d_moe_xq:         resq 1
+g_d_moe_xmeta:      resq 1
+g_d_sh_gu:          resq 1
+g_d_sh_act:         resq 1
+g_d_sh_out:         resq 1
+g_d_sh_glogit:      resq 1
+g_d_ple_emb:        resq 1
+g_d_ple_k:          resq 1
+g_d_ple_kn:         resq 1
+g_d_ple_qn:         resq 1
+g_d_ple_v:          resq 1
+g_d_ple_gated:      resq 1
+g_d_ple_gnorm:      resq 1
+g_d_ple_cout:       resq 1
+g_d_ple_cstate:     resq 1
+g_d_logits:         resq 1
+g_d_out_tok:        resq 1
+g_d_pos:            resq 1
+
+; CUDA stream & captured graphs (decode + prefill)
+g_stream:           resq 1
+g_graph_decode:     resq 1
+g_graph_prefill:    resq 1
+g_pos_host:         resd 1
+
+; Persistent layer states
+g_d_lin_cstates:    resq 1
+g_d_lin_ssm:        resq 1
+g_d_k_caches:       resq 1
+g_d_v_caches:       resq 1
+g_lin_cstate_stride: resq 1
+g_lin_ssm_stride:   resq 1
+g_kv_layer_stride:  resq 1
+
+; Host scratch buffers (FP32 embed + PLE staging, max 8192 floats = 32 KB)
+alignb 64
+g_host_h:           resd 8192
+g_host_ple:         resd 2048
+g_prev_tok1:        resq 1
+g_prev_tok2:        resq 1
+g_out_tok_host:     resd 1
+g_statbuf:          resb STAT_SIZE
+
+; Reusable kernel launch state
+g_lcfg:             resb LAUNCH_CFG_SIZE
+g_kargs:            resq 16
+g_kptrs:            resq 16
+
+section .text
+
+global qwen4_init
+global qwen4_forward_token
+
+; ----------------------------------------------------------------------------
+; Helper: fp16_to_f32_scalar (edi = uint16 -> xmm0 = float32)
+; Handles zero, normal, and subnormal/inf safely.
+; ----------------------------------------------------------------------------
+fp16_to_f32_scalar:
+    mov     eax, edi
+    and     eax, 0x7FFF
+    jz      .z
+    mov     ecx, edi
+    and     ecx, 0x8000
+    shl     ecx, 16
+    mov     edx, eax
+    shr     edx, 10
+    test    edx, edx
+    jz      .z                  ; flush tiny subnormals to 0
+    add     edx, 112
+    shl     edx, 23
+    and     eax, 0x03FF
+    shl     eax, 13
+    or      eax, edx
+    or      eax, ecx
+    movd    xmm0, eax
+    ret
+.z:
+    xorps   xmm0, xmm0
+    ret
+
+; ----------------------------------------------------------------------------
+; Helper: init_kptrs(n_args in ecx) — fills g_kptrs[i] = &g_kargs[i]
+; ----------------------------------------------------------------------------
+init_kptrs:
+    lea     rax, [rel g_kargs]
+    lea     rdx, [rel g_kptrs]
+    xor     r8d, r8d
+.lp:
+    cmp     r8d, ecx
+    jge     .done
+    lea     r9, [rax + r8 * 8]
+    mov     [rdx + r8 * 8], r9
+    inc     r8d
+    jmp     .lp
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
+; Helper: dispatch_kernel(rdi=fn, esi=gx, edx=gy, ecx=bx, r8d=by, r9d=nargs)
+; ----------------------------------------------------------------------------
+dispatch_kernel:
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    push    r8
+    mov     ecx, r9d
+    call    init_kptrs
+    pop     r8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+
+    lea     rax, [rel g_lcfg]
+    mov     [rax + LAUNCH_GRID_X], esi
+    mov     [rax + LAUNCH_GRID_Y], edx
+    mov     dword [rax + LAUNCH_GRID_Z], 1
+    mov     [rax + LAUNCH_BLOCK_X], ecx
+    mov     [rax + LAUNCH_BLOCK_Y], r8d
+    mov     dword [rax + LAUNCH_BLOCK_Z], 1
+    mov     dword [rax + LAUNCH_SHARED_BYTES], 0
+    lea     r10, [rel g_kptrs]
+    mov     [rax + LAUNCH_PARAMS_PTR], r10
+    mov     r10, [rel g_stream]
+    mov     [rax + LAUNCH_STREAM], r10
+    mov     rsi, rax
+    jmp     cuda_launch
+
+; ----------------------------------------------------------------------------
+; Helper: run_quant_q8(rdi=d_x, rsi=d_xq, rdx=d_xmeta, ecx=nb)
+; ----------------------------------------------------------------------------
+run_quant_q8:
+    mov     [rel g_kargs + 0], rdi
+    mov     [rel g_kargs + 8], rsi
+    mov     [rel g_kargs + 16], rdx
+    mov     rdi, [rel fn_quant_q8]
+    mov     esi, ecx            ; gridX = nb
+    mov     edx, 1
+    mov     ecx, 32
+    mov     r8d, 1
+    mov     r9d, 3
+    jmp     dispatch_kernel
+
+; ----------------------------------------------------------------------------
+; Helper: run_gemv_q4(rdi=wq_off, rsi=ws_off, rdx=d_x, rcx=d_y, r8d=M, r9d=K)
+; Quantizes d_x -> g_d_xq/g_d_xmeta, then runs gemv_q4_0_dp4a.
+; ----------------------------------------------------------------------------
+run_gemv_q4:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16
+    mov     rax, [rel g_d_slab]
+    lea     r12, [rax + rdi]    ; d_wq
+    lea     r13, [rax + rsi]    ; d_ws
+    mov     r14, rcx            ; d_y
+    mov     r15d, r8d           ; M
+    mov     ebx, r9d
+    shr     ebx, 5              ; nb = K / 32
+
+    mov     rdi, rdx            ; d_x
+    mov     rsi, [rel g_d_xq]
+    mov     rdx, [rel g_d_xmeta]
+    mov     ecx, ebx
+    call    run_quant_q8
+
+    mov     [rel g_kargs + 0], r12
+    mov     [rel g_kargs + 8], r13
+    mov     rax, [rel g_d_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     [rel g_kargs + 32], r14
+    mov     [rel g_kargs + 40], r15d
+    mov     [rel g_kargs + 48], ebx
+
+    mov     rdi, [rel fn_gemv_dp4a]
+    lea     esi, [r15d + 3]
+    shr     esi, 2
+    mov     edx, 1
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 7
+    call    dispatch_kernel
+
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Helper: run_gemv_f32(rdi=w_off, rsi=d_x, rdx=d_y, ecx=M, r8d=K)
+; ----------------------------------------------------------------------------
+run_gemv_f32:
+    mov     rax, [rel g_d_slab]
+    add     rax, rdi
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rsi
+    mov     [rel g_kargs + 16], rdx
+    mov     [rel g_kargs + 24], ecx
+    mov     [rel g_kargs + 32], r8d
+
+    mov     rdi, [rel fn_gemv_f32]
+    lea     esi, [ecx + 3]
+    shr     esi, 2
+    mov     edx, 1
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 5
+    jmp     dispatch_kernel
+
+; ----------------------------------------------------------------------------
+; Helper: run_rmsnorm(rdi=d_x, rsi=w_off, rdx=d_out, ecx=n_groups, r8d=dim, r9d=w_shared)
+; ----------------------------------------------------------------------------
+run_rmsnorm:
+    mov     rax, [rel g_d_slab]
+    add     rax, rsi
+    mov     [rel g_kargs + 0], rdi
+    mov     [rel g_kargs + 8], rax
+    mov     [rel g_kargs + 16], rdx
+    mov     [rel g_kargs + 24], r8d
+    mov     [rel g_kargs + 32], r9d
+    mov     eax, [rel g_cfg_rms_eps]
+    mov     [rel g_kargs + 40], eax
+
+    mov     rdi, [rel fn_rmsnorm]
+    mov     esi, ecx            ; gridX = n_groups
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 6
+    jmp     dispatch_kernel
+
+; ----------------------------------------------------------------------------
+; Helper: run_hc_mix(rdi=hc_norm_off, rsi=dn_q, rdx=dn_s, rcx=up_q, r8=up_s, r9=inj_off_or_0)
+; Computes mixed_input -> g_d_x, and if r9 != 0 computes injection logits -> g_d_hc_inj.
+; ----------------------------------------------------------------------------
+run_hc_mix:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16
+    mov     r12, rsi            ; dn_q
+    mov     r13, rdx            ; dn_s
+    mov     r14, rcx            ; up_q
+    mov     r15, r8             ; up_s
+    mov     rbx, r9             ; inj_off (0 for final mixer)
+
+    ; 1. g_d_hnorm = rmsnorm(g_d_h, hc_norm, hc_count groups of hidden, w_shared=0)
+    mov     rsi, rdi
+    mov     rdi, [rel g_d_h]
+    mov     rdx, [rel g_d_hnorm]
+    mov     ecx, [rel g_cfg_hc]
+    mov     r8d, [rel g_cfg_hidden]
+    xor     r9d, r9d
+    call    run_rmsnorm
+
+    ; 2. g_d_hc_lr = down(g_d_hnorm) [hc_lr, hc_d]
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, [rel g_d_hnorm]
+    mov     rcx, [rel g_d_hc_lr]
+    mov     r8d, [rel g_cfg_hc_lr]
+    mov     r9d, [rel g_cfg_hc_d]
+    call    run_gemv_q4
+
+    ; 3. hc_silu_scale(g_d_hc_lr, 1/hc, hc_lr)
+    mov     rax, [rel g_d_hc_lr]
+    mov     [rel g_kargs + 0], rax
+    mov     eax, [rel g_cfg_inv_hc]
+    mov     [rel g_kargs + 8], eax
+    mov     eax, [rel g_cfg_hc_lr]
+    mov     [rel g_kargs + 16], eax
+    mov     rdi, [rel fn_hc_silu]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 3
+    call    dispatch_kernel
+
+    ; 4. g_d_hc_up = up(g_d_hc_lr) [hc_d, hc_lr]
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, [rel g_d_hc_lr]
+    mov     rcx, [rel g_d_hc_up]
+    mov     r8d, [rel g_cfg_hc_d]
+    mov     r9d, [rel g_cfg_hc_lr]
+    call    run_gemv_q4
+
+    ; 5. g_d_x = hc_mix_streams(g_d_hc_up, g_d_hnorm, hc, hidden)
+    mov     rax, [rel g_d_hc_up]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_hnorm]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_x]
+    mov     [rel g_kargs + 16], rax
+    mov     eax, [rel g_cfg_hc]
+    mov     [rel g_kargs + 24], eax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 32], eax
+    mov     rdi, [rel fn_hc_mix]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 5
+    call    dispatch_kernel
+
+    ; 6. If inj_off != 0: g_d_hc_inj = gemv_f32(inj_w, g_d_hnorm) [hc, hc_d]
+    test    rbx, rbx
+    jz      .done
+    mov     rdi, rbx
+    mov     rsi, [rel g_d_hnorm]
+    mov     rdx, [rel g_d_hc_inj]
+    mov     ecx, [rel g_cfg_hc]
+    mov     r8d, [rel g_cfg_hc_d]
+    call    run_gemv_f32
+
+.done:
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Helper: run_hc_inject(void) — g_d_h += 2*sigmoid(g_d_hc_inj/hc) * g_d_y
+; ----------------------------------------------------------------------------
+run_hc_inject:
+    mov     rax, [rel g_d_h]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_y]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_hc_inj]
+    mov     [rel g_kargs + 16], rax
+    mov     edx, [rel g_cfg_hc]
+    mov     [rel g_kargs + 24], edx
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 32], eax
+
+    mov     rdi, [rel fn_hc_inject]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    ; edx already holds hc
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 5
+    jmp     dispatch_kernel
+
+; ----------------------------------------------------------------------------
+; void qwen4_init(const char *model_path, const char *ple_path, uint32 max_seq)
+; ----------------------------------------------------------------------------
+qwen4_init:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 32             ; 5*8 + 8 + 32 = 80 (16B aligned)
+    mov     r12, rdi            ; model_path
+    mov     r13, rsi            ; ple_path (nullable)
+    mov     [rel g_cfg_max_seq], edx
+
+    ; 1. Open & mmap .asmbin v3
+    mov     rdi, r12
+    call    sys_openat_ro
+    test    rax, rax
+    js      .err_model
+    mov     rbx, rax            ; fd
+
+    mov     rdi, rbx
+    lea     rsi, [rel g_statbuf]
+    call    sys_fstat
+    mov     rax, [rel g_statbuf + STAT_ST_SIZE]
+    mov     [rel g_model_size], rax
+
+    mov     rdi, rax
+    mov     rsi, rbx
+    call    sys_mmap_file
+    mov     [rel g_model_base], rax
+    mov     r14, rax            ; header ptr
+
+    mov     rdi, rbx
+    call    sys_close
+
+    ; Validate magic & version
+    cmp     dword [r14 + Q4H_MAGIC], Q4_MAGIC
+    jne     .err_magic
+    cmp     dword [r14 + Q4H_VERSION], Q4_VERSION
+    jne     .err_magic
+
+    ; Unpack header config
+    mov     eax, [r14 + Q4H_HIDDEN_SIZE]
+    mov     [rel g_cfg_hidden], eax
+    mov     ecx, [r14 + Q4H_HC_COUNT]
+    mov     [rel g_cfg_hc], ecx
+    imul    eax, ecx
+    mov     [rel g_cfg_hc_d], eax
+
+    ; g_cfg_inv_hc = 1.0f / hc_count
+    cvtsi2ss xmm0, ecx
+    movss   xmm1, [rel f32_one]
+    divss   xmm1, xmm0
+    movss   [rel g_cfg_inv_hc], xmm1
+
+    mov     eax, [r14 + Q4H_HC_LOWRANK]
+    mov     [rel g_cfg_hc_lr], eax
+    mov     eax, [r14 + Q4H_N_LAYERS]
+    mov     [rel g_cfg_nlayers], eax
+    mov     eax, [r14 + Q4H_N_HEADS]
+    mov     [rel g_cfg_nheads], eax
+    mov     eax, [r14 + Q4H_N_KV_HEADS]
+    mov     [rel g_cfg_nkvh], eax
+    mov     eax, [r14 + Q4H_HEAD_DIM]
+    mov     [rel g_cfg_head_dim], eax
+    mov     eax, [r14 + Q4H_ROPE_DIM]
+    mov     [rel g_cfg_rope_dim], eax
+    mov     eax, [r14 + Q4H_LIN_K_HEADS]
+    mov     [rel g_cfg_linkh], eax
+    mov     eax, [r14 + Q4H_LIN_V_HEADS]
+    mov     [rel g_cfg_linvh], eax
+    mov     eax, [r14 + Q4H_LIN_HEAD_DIM]
+    mov     [rel g_cfg_linhd], eax
+    mov     eax, [r14 + Q4H_LIN_CONV_K]
+    mov     [rel g_cfg_convk], eax
+    mov     eax, [r14 + Q4H_N_EXPERTS]
+    mov     [rel g_cfg_nexp], eax
+    mov     eax, [r14 + Q4H_TOP_K]
+    mov     [rel g_cfg_topk], eax
+    mov     eax, [r14 + Q4H_MOE_INTER]
+    mov     [rel g_cfg_moe_inter], eax
+    mov     eax, [r14 + Q4H_SHARED_INTER]
+    mov     [rel g_cfg_sh_inter], eax
+    mov     eax, [r14 + Q4H_VOCAB_SIZE]
+    mov     [rel g_cfg_vocab], eax
+    mov     eax, [r14 + Q4H_PLE_LAYER_IDX]
+    mov     [rel g_cfg_ple_idx], eax
+    mov     eax, [r14 + Q4H_PLE_CONV_K]
+    mov     [rel g_cfg_ple_convk], eax
+    mov     eax, [r14 + Q4H_PLE_DILATION]
+    mov     [rel g_cfg_ple_dil], eax
+    mov     eax, [r14 + Q4H_EOS_TOKEN_ID]
+    mov     [rel g_cfg_eos], eax
+    mov     [rel g_prev_tok1], rax
+    mov     [rel g_prev_tok2], rax
+    mov     eax, [r14 + Q4H_RMS_EPS]
+    mov     [rel g_cfg_rms_eps], eax
+    mov     eax, [r14 + Q4H_ROPE_THETA]
+    mov     [rel g_cfg_rope_theta], eax
+
+    mov     rax, [r14 + Q4H_OFF_EMBED]
+    add     rax, r14
+    mov     [rel g_embed_base], rax
+
+    mov     rax, [r14 + Q4H_OFF_LAYER_DESC]
+    add     rax, r14
+    mov     [rel g_layer_descs], rax
+
+    mov     rax, [r14 + Q4H_OFF_FINAL_HC]
+    mov     [rel g_off_final_hc], rax
+    mov     rax, [r14 + Q4H_OFF_LM_HEAD_WQ]
+    mov     [rel g_off_lm_wq], rax
+    mov     rax, [r14 + Q4H_OFF_LM_HEAD_WS]
+    mov     [rel g_off_lm_ws], rax
+    mov     rax, [r14 + Q4H_OFF_PLE_GPU]
+    mov     [rel g_off_ple_gpu], rax
+
+    ; Populate shared g_ctx tokenizer pointers for shared/tokenizer.asm
+    mov     rbx, [r14 + Q4H_OFF_TOKENIZER]
+    add     rbx, r14            ; tok_hdr base
+    lea     r15, [rel g_ctx]
+    mov     rax, [rbx + TOKH_OFF_B2T]
+    add     rax, rbx
+    mov     [r15 + CTX_B2T_PTR], rax
+    mov     rax, [rbx + TOKH_OFF_OFFSETS]
+    add     rax, rbx
+    mov     [r15 + CTX_TOK_OFFS_PTR], rax
+    mov     rax, [rbx + TOKH_OFF_BYTES]
+    add     rax, rbx
+    mov     [r15 + CTX_TOK_BYTES_PTR], rax
+    mov     rax, [rbx + TOKH_OFF_HT]
+    add     rax, rbx
+    mov     [r15 + CTX_HT_PTR], rax
+    mov     eax, [r14 + Q4H_HT_MASK]
+    mov     [r15 + CTX_HT_MASK], rax
+    mov     eax, [r14 + Q4H_VOCAB_SIZE]
+    mov     [r15 + CTX_VOCAB_SIZE], rax
+
+    ; 2. Optional host-mmap PLE table
+    test    r13, r13
+    jz      .skip_ple
+    mov     rdi, r13
+    call    sys_openat_ro
+    test    rax, rax
+    js      .err_ple
+    mov     rbx, rax
+    mov     rdi, rbx
+    lea     rsi, [rel g_statbuf]
+    call    sys_fstat
+    mov     rax, [rel g_statbuf + STAT_ST_SIZE]
+    mov     [rel g_ple_size], rax
+    mov     rdi, rax
+    mov     rsi, rbx
+    call    sys_mmap_file
+    mov     [rel g_ple_base], rax
+    mov     rdx, [rax + PLEH_TABLE_OFF]
+    add     rdx, rax
+    mov     [rel g_ple_table], rdx
+    mov     rdi, rbx
+    call    sys_close
+.skip_ple:
+
+    ; 3. Init RTX 3090 GPU 0 & load both embedded PTX modules
+    lea     rdi, [rel g_q4_rt]
+    xor     esi, esi
+    call    cuda_init_device
+
+    lea     rdi, [rel ptx_gemv_mod]
+    call    cuda_load_ptx_mod_raw
+    mov     [rel g_mod_gemv], rax
+    mov     r15, rax
+
+    mov     rdi, r15
+    lea     rsi, [rel kn_quant_q8]
+    call    cuda_get_fn_raw
+    mov     [rel fn_quant_q8], rax
+
+    mov     rdi, r15
+    lea     rsi, [rel kn_gemv_dp4a]
+    call    cuda_get_fn_raw
+    mov     [rel fn_gemv_dp4a], rax
+
+    lea     rdi, [rel ptx_qwen4_mod]
+    call    cuda_load_ptx_mod_raw
+    mov     [rel g_mod_qwen4], rax
+    mov     r15, rax
+
+%macro LOAD_Q4_FN 2
+    mov     rdi, r15
+    lea     rsi, [rel %1]
+    call    cuda_get_fn_raw
+    mov     [rel %2], rax
+%endmacro
+    LOAD_Q4_FN kn_rmsnorm,       fn_rmsnorm
+    LOAD_Q4_FN kn_rmsnorm_gated, fn_rmsnorm_gated
+    LOAD_Q4_FN kn_gemv_f32,      fn_gemv_f32
+    LOAD_Q4_FN kn_hc_silu,       fn_hc_silu
+    LOAD_Q4_FN kn_hc_mix,        fn_hc_mix
+    LOAD_Q4_FN kn_hc_inject,     fn_hc_inject
+    LOAD_Q4_FN kn_conv1d,        fn_conv1d
+    LOAD_Q4_FN kn_deltanet,      fn_deltanet
+    LOAD_Q4_FN kn_moe_router,    fn_moe_router
+    LOAD_Q4_FN kn_argmax,        fn_argmax
+    LOAD_Q4_FN kn_rope_kv,       fn_rope_kv
+    LOAD_Q4_FN kn_gqa,           fn_gqa
+    LOAD_Q4_FN kn_moe_gu,        fn_moe_gu
+    LOAD_Q4_FN kn_moe_down,      fn_moe_down
+    LOAD_Q4_FN kn_swiglu,        fn_swiglu
+    LOAD_Q4_FN kn_add_gated,     fn_add_gated
+    LOAD_Q4_FN kn_ple_gate,      fn_ple_gate
+    LOAD_Q4_FN kn_vec_add,       fn_vec_add
+
+    ; 4. Upload GPU weight slab in 512 MiB chunks
+    mov     rax, [r14 + Q4H_GPU_SLAB_BYTES]
+    mov     [rel g_slab_bytes], rax
+    mov     rdi, rax
+    call    cuda_alloc
+    mov     [rel g_d_slab], rax
+
+    mov     rbx, [r14 + Q4H_OFF_GPU_SLAB]
+    add     rbx, r14            ; host src
+    mov     r12, rax            ; dev dst
+    mov     r13, [rel g_slab_bytes] ; remaining
+.up_lp:
+    test    r13, r13
+    jz      .up_done
+    mov     rax, 0x20000000     ; 512 MiB chunk
+    cmp     r13, rax
+    cmovb   rax, r13
+    mov     [rsp + 0], rax
+    mov     rdi, r12
+    mov     rsi, rbx
+    mov     rdx, rax
+    call    cuda_htod
+    mov     rax, [rsp + 0]
+    add     r12, rax
+    add     rbx, rax
+    sub     r13, rax
+    jmp     .up_lp
+.up_done:
+
+    ; 5. Allocate GPU scratch & persistent state buffers
+%macro ALLOC_ZERO 2
+    mov     rdi, %1
+    mov     [rsp + 8], rdi
+    call    cuda_alloc
+    mov     [rel %2], rax
+    mov     rdi, rax
+    mov     rsi, [rsp + 8]
+    call    cuda_memset_zero
+    mov     rax, [rsp + 8]
+%endmacro
+
+    mov     eax, [rel g_cfg_hc_d]
+    shl     rax, 2              ; hc_d * 4 bytes
+    mov     r12, rax
+    ALLOC_ZERO r12, g_d_h
+    ALLOC_ZERO r12, g_d_hnorm
+    ALLOC_ZERO r12, g_d_hc_up
+    ALLOC_ZERO r12, g_d_ple_k
+    ALLOC_ZERO r12, g_d_ple_kn
+    ALLOC_ZERO r12, g_d_ple_qn
+    ALLOC_ZERO r12, g_d_ple_gated
+    ALLOC_ZERO r12, g_d_ple_gnorm
+    ALLOC_ZERO r12, g_d_ple_cout
+
+    ; PLE conv state: hc_d * (ple_convk - 1) * ple_dil * 4
+    mov     eax, [rel g_cfg_ple_convk]
+    dec     eax
+    imul    eax, [rel g_cfg_ple_dil]
+    imul    rax, r12
+    ALLOC_ZERO rax, g_d_ple_cstate
+
+    mov     eax, [rel g_cfg_hc_lr]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_hc_lr
+    mov     eax, [rel g_cfg_hc]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_hc_inj
+
+    mov     eax, [rel g_cfg_hidden]
+    shl     rax, 2
+    mov     r13, rax
+    ALLOC_ZERO r13, g_d_x
+    ALLOC_ZERO r13, g_d_y
+    ALLOC_ZERO r13, g_d_sh_out
+    ALLOC_ZERO r13, g_d_ple_emb
+    ALLOC_ZERO r13, g_d_ple_v
+
+    ; Max Q8 activation buffer: 16384 bytes (supports K up to 16384)
+    ALLOC_ZERO 16384, g_d_xq
+    ALLOC_ZERO 4096,  g_d_xmeta
+
+    ; Linear & Full attention scratch
+    mov     eax, [rel g_cfg_linkh]
+    imul    eax, [rel g_cfg_linhd]
+    shl     eax, 1
+    mov     ecx, [rel g_cfg_linvh]
+    imul    ecx, [rel g_cfg_linhd]
+    add     eax, ecx            ; qkv_dim
+    mov     r15, rax            ; save qkv_dim
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_qkv
+    ALLOC_ZERO rax, g_d_qkv_conv
+
+    mov     eax, [rel g_cfg_linvh]
+    imul    eax, [rel g_cfg_linhd]
+    mov     ecx, [rel g_cfg_nheads]
+    imul    ecx, [rel g_cfg_head_dim]
+    cmp     eax, ecx
+    cmovb   eax, ecx            ; max(v_dim, nheads*head_dim)
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_z
+    ALLOC_ZERO rax, g_d_attn_out
+    ALLOC_ZERO rax, g_d_q
+    ALLOC_ZERO rax, g_d_gate
+    shl     rax, 1
+    ALLOC_ZERO rax, g_d_qg
+
+    mov     eax, [rel g_cfg_nkvh]
+    imul    eax, [rel g_cfg_head_dim]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_k
+    ALLOC_ZERO rax, g_d_v
+
+    mov     eax, [rel g_cfg_linvh]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_a
+    ALLOC_ZERO rax, g_d_b
+
+    ; MoE + Shared expert scratch
+    mov     eax, [rel g_cfg_nexp]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_router
+    mov     eax, [rel g_cfg_topk]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_exp_ids
+    ALLOC_ZERO rax, g_d_exp_w
+
+    mov     eax, [rel g_cfg_topk]
+    imul    eax, [rel g_cfg_moe_inter]
+    mov     rbx, rax
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_moe_act
+    ALLOC_ZERO rbx, g_d_moe_xq
+    shr     rbx, 5
+    shl     rbx, 3
+    ALLOC_ZERO rbx, g_d_moe_xmeta
+
+    mov     eax, [rel g_cfg_sh_inter]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_sh_act
+    shl     rax, 1
+    ALLOC_ZERO rax, g_d_sh_gu
+    ALLOC_ZERO 16,  g_d_sh_glogit
+
+    ; Logits + output token
+    mov     eax, [rel g_cfg_vocab]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_logits
+    ALLOC_ZERO 16,  g_d_out_tok
+
+    ; Persistent per-layer states: linear conv1d + DeltaNet SSM + full-attn KV caches
+    mov     eax, [rel g_cfg_convk]
+    dec     eax
+    imul    rax, r15            ; qkv_dim * (convk - 1)
+    shl     rax, 2
+    mov     [rel g_lin_cstate_stride], rax
+    mov     ecx, [rel g_cfg_nlayers]
+    imul    rax, rcx
+    ALLOC_ZERO rax, g_d_lin_cstates
+
+    mov     eax, [rel g_cfg_linhd]
+    imul    eax, eax
+    imul    eax, [rel g_cfg_linvh]
+    shl     rax, 2
+    mov     [rel g_lin_ssm_stride], rax
+    mov     ecx, [rel g_cfg_nlayers]
+    imul    rax, rcx
+    ALLOC_ZERO rax, g_d_lin_ssm
+
+    mov     eax, [rel g_cfg_max_seq]
+    imul    eax, [rel g_cfg_nkvh]
+    imul    eax, [rel g_cfg_head_dim]
+    shl     rax, 2
+    mov     [rel g_kv_layer_stride], rax
+    mov     ecx, [rel g_cfg_nlayers]
+    imul    rax, rcx
+    ALLOC_ZERO rax, g_d_k_caches
+    ALLOC_ZERO rax, g_d_v_caches
+    ALLOC_ZERO 16,  g_d_pos
+
+    ; 6. Create non-blocking stream & capture decode + prefill CUDA Graphs!
+    call    cuda_stream_create
+    mov     [rel g_stream], rax
+
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_begin
+    mov     edi, 1              ; with_lm_head = 1 (decode graph)
+    call    record_qwen4_pass
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_end_instantiate
+    mov     [rel g_graph_decode], rax
+
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_begin
+    xor     edi, edi            ; with_lm_head = 0 (prefill graph, skips lm_head)
+    call    record_qwen4_pass
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_end_instantiate
+    mov     [rel g_graph_prefill], rax
+
+    add     rsp, 32
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+.err_model:
+    mov     edi, 2
+    lea     rsi, [rel err_open_model]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.err_magic:
+    mov     edi, 2
+    lea     rsi, [rel err_bad_magic]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.err_ple:
+    mov     edi, 2
+    lea     rsi, [rel err_open_ple]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+; ----------------------------------------------------------------------------
+; Host helper: host_lookup_ple(uint32 token_id) -> uploads 8 KB FP32 to g_d_ple_emb
+; Computes 16 prime-modulo n-gram hashes (8 bigram + 8 trigram) from mmap .ple.bin.
+; ----------------------------------------------------------------------------
+host_lookup_ple:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
+
+    mov     r12, [rel g_ple_base]
+    test    r12, r12
+    jz      .done
+
+    mov     eax, edi            ; t0 = token_id
+    mov     r13, [rel g_prev_tok1] ; t1
+    mov     r14, [rel g_prev_tok2] ; t2
+    ; Update history for next token
+    mov     [rel g_prev_tok2], r13
+    mov     [rel g_prev_tok1], rax
+
+    ; mixed2 = (t0 * m0) ^ (t1 * m1)
+    mov     rcx, rax
+    imul    rcx, [r12 + PLEH_MULTIPLIERS + 0]
+    mov     rdx, r13
+    imul    rdx, [r12 + PLEH_MULTIPLIERS + 8]
+    xor     rcx, rdx
+    mov     [rsp + 0], rcx      ; mixed2
+
+    ; mixed3 = mixed2 ^ (t2 * m2)
+    mov     rdx, r14
+    imul    rdx, [r12 + PLEH_MULTIPLIERS + 16]
+    xor     rcx, rdx
+    mov     [rsp + 8], rcx      ; mixed3
+
+    mov     r15d, [r12 + PLEH_HEAD_DIM] ; head_dim (128 or 16)
+    mov     ebp, [r12 + PLEH_NGRAM_HEADS] ; 16
+    mov     ebx, [r12 + PLEH_HEADS_PER_NGRAM] ; 8
+    xor     r8d, r8d            ; head_idx = 0
+
+.head_lp:
+    cmp     r8d, ebp
+    jge     .upload
+
+    mov     rax, [rsp + 0]
+    cmp     r8d, ebx
+    cmovge  rax, [rsp + 8]
+    ; unsigned remainder: row_in_head = rax % vocab_sizes[head_idx]
+    xor     edx, edx
+    div     qword [r12 + PLEH_VOCAB_SIZES + r8 * 8]
+    add     rdx, [r12 + PLEH_OFFSETS + r8 * 8] ; global row index
+
+    ; src = g_ple_table + row * head_dim * 2 (use r11; fp16_to_f32_scalar clobbers edx)
+    imul    rdx, r15
+    shl     rdx, 1
+    add     rdx, [rel g_ple_table]
+    mov     r11, rdx
+
+    ; dst = g_host_ple + head_idx * head_dim * 4
+    mov     rax, r8
+    imul    rax, r15
+    lea     r9, [rel g_host_ple]
+    lea     r9, [r9 + rax * 4]
+
+    xor     r10d, r10d
+.dim_lp:
+    cmp     r10d, r15d
+    jge     .next_head
+    movzx   edi, word [r11 + r10 * 2]
+    call    fp16_to_f32_scalar
+    movss   [r9 + r10 * 4], xmm0
+    inc     r10d
+    jmp     .dim_lp
+
+.next_head:
+    inc     r8d
+    jmp     .head_lp
+
+.upload:
+    mov     rdi, [rel g_d_ple_emb]
+    lea     rsi, [rel g_host_ple]
+    mov     edx, [rel g_cfg_hidden]
+    shl     rdx, 2
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void record_qwen4_pass(uint32 with_lm_head)
+; Records all Qwen4 layers (and optional final_hc + lm_head + argmax) onto g_stream
+; for CUDA Graph capture. Zero host/device syncs; reads position from g_d_pos.
+; ----------------------------------------------------------------------------
+record_qwen4_pass:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+    mov     [rsp + 0], edi      ; with_lm_head
+
+    ; Layer loop: L = 0 .. n_layers - 1
+    xor     ebp, ebp            ; L = 0
+.layer_lp:
+    cmp     ebp, [rel g_cfg_nlayers]
+    jge     .final_head
+
+    ; r12 = &layer_descs[L]
+    mov     eax, ebp
+    imul    rax, LD_SIZE
+    add     rax, [rel g_layer_descs]
+    mov     r12, rax
+
+    ; --- 3a. PLE Layer (only on ple_layer_idx) ---
+    cmp     dword [r12 + LD_HAS_PLE], 0
+    je      .do_attn_hc
+    cmp     qword [rel g_ple_base], 0
+    je      .do_attn_hc
+
+    ; r13 = host pointer to PLE_GPU_DESC inside mmap'd file
+    mov     rax, [rel g_model_base]
+    add     rax, [rax + Q4H_OFF_GPU_SLAB]
+    add     rax, [rel g_off_ple_gpu]
+    mov     r13, rax
+
+    ; key_proj: d_ple_k = key_proj(d_ple_emb) [hc_d, D]
+    mov     rdi, [r13 + PLE_GPU_KEY_WQ]
+    mov     rsi, [r13 + PLE_GPU_KEY_WS]
+    mov     rdx, [rel g_d_ple_emb]
+    mov     rcx, [rel g_d_ple_k]
+    mov     r8d, [rel g_cfg_hc_d]
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    ; value_proj: d_ple_v = value_proj(d_ple_emb) [D, D]
+    mov     rdi, [r13 + PLE_GPU_VAL_WQ]
+    mov     rsi, [r13 + PLE_GPU_VAL_WS]
+    mov     rdx, [rel g_d_ple_emb]
+    mov     rcx, [rel g_d_ple_v]
+    mov     r8d, [rel g_cfg_hidden]
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    ; norm_key & norm_query
+    mov     rdi, [rel g_d_ple_k]
+    mov     rsi, [r13 + PLE_GPU_NORM_KEY]
+    mov     rdx, [rel g_d_ple_kn]
+    mov     ecx, [rel g_cfg_hc]
+    mov     r8d, [rel g_cfg_hidden]
+    xor     r9d, r9d
+    call    run_rmsnorm
+
+    mov     rdi, [rel g_d_h]
+    mov     rsi, [r13 + PLE_GPU_NORM_Q]
+    mov     rdx, [rel g_d_ple_qn]
+    mov     ecx, [rel g_cfg_hc]
+    mov     r8d, [rel g_cfg_hidden]
+    xor     r9d, r9d
+    call    run_rmsnorm
+
+    ; ple_gate_step -> g_d_ple_gated
+    mov     rax, [rel g_d_ple_kn]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_ple_qn]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_ple_v]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_ple_gated]
+    mov     [rel g_kargs + 24], rax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 32], eax
+    mov     rdi, [rel fn_ple_gate]
+    mov     esi, [rel g_cfg_hc]
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 5
+    call    dispatch_kernel
+
+    ; norm_conv -> g_d_ple_gnorm
+    mov     rdi, [rel g_d_ple_gated]
+    mov     rsi, [r13 + PLE_GPU_NORM_CONV]
+    mov     rdx, [rel g_d_ple_gnorm]
+    mov     ecx, [rel g_cfg_hc]
+    mov     r8d, [rel g_cfg_hidden]
+    xor     r9d, r9d
+    call    run_rmsnorm
+
+    ; conv1d_silu_step(dil=3) -> g_d_ple_cout
+    mov     rax, [rel g_d_ple_gnorm]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_ple_cstate]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_slab]
+    add     rax, [r13 + PLE_GPU_CONV1D]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_ple_cout]
+    mov     [rel g_kargs + 24], rax
+    mov     eax, [rel g_cfg_hc_d]
+    mov     [rel g_kargs + 32], eax
+    mov     ecx, [rel g_cfg_ple_convk]
+    mov     [rel g_kargs + 40], ecx
+    mov     ecx, [rel g_cfg_ple_dil]
+    mov     [rel g_kargs + 48], ecx
+    mov     rdi, [rel fn_conv1d]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 7
+    call    dispatch_kernel
+
+    ; g_d_h += g_d_ple_gated + g_d_ple_cout
+    mov     rax, [rel g_d_h]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_ple_gated]
+    mov     [rel g_kargs + 8], rax
+    mov     eax, [rel g_cfg_hc_d]
+    mov     [rel g_kargs + 16], eax
+    mov     rdi, [rel fn_vec_add]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 3
+    call    dispatch_kernel
+
+    mov     rax, [rel g_d_h]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_ple_cout]
+    mov     [rel g_kargs + 8], rax
+    mov     eax, [rel g_cfg_hc_d]
+    mov     [rel g_kargs + 16], eax
+    mov     rdi, [rel fn_vec_add]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 3
+    call    dispatch_kernel
+
+.do_attn_hc:
+    ; --- 3b. Attention Hyper-Connection ---
+    mov     rdi, [r12 + LD_AHC_NORM]
+    mov     rsi, [r12 + LD_AHC_DOWN_WQ]
+    mov     rdx, [r12 + LD_AHC_DOWN_WS]
+    mov     rcx, [r12 + LD_AHC_UP_WQ]
+    mov     r8,  [r12 + LD_AHC_UP_WS]
+    mov     r9,  [r12 + LD_AHC_INJECT]
+    call    run_hc_mix
+
+    cmp     dword [r12 + LD_LAYER_TYPE], LAYER_FULL_ATTN
+    je      .do_full_attn
+
+    ; --- 3c-1. Linear Attention (Gated DeltaNet) ---
+    mov     eax, [rel g_cfg_linkh]
+    imul    eax, [rel g_cfg_linhd]
+    shl     eax, 1
+    mov     ecx, [rel g_cfg_linvh]
+    imul    ecx, [rel g_cfg_linhd]
+    add     eax, ecx
+    mov     r14d, eax           ; qkv_dim
+    mov     r15d, ecx           ; v_dim
+
+    ; in_proj_qkv, in_proj_z, in_proj_a, in_proj_b
+    mov     rdi, [r12 + LD_ATTN_A0_WQ]
+    mov     rsi, [r12 + LD_ATTN_A0_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_qkv]
+    mov     r8d, r14d
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    mov     rdi, [r12 + LD_ATTN_A1_WQ]
+    mov     rsi, [r12 + LD_ATTN_A1_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_z]
+    mov     r8d, r15d
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    mov     rdi, [r12 + LD_ATTN_A3]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_a]
+    mov     ecx, [rel g_cfg_linvh]
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+
+    mov     rdi, [r12 + LD_ATTN_A4]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_b]
+    mov     ecx, [rel g_cfg_linvh]
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+
+    ; conv1d_silu_step(dil=1)
+    mov     rax, [rel g_d_qkv]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, rbp
+    imul    rax, [rel g_lin_cstate_stride]
+    add     rax, [rel g_d_lin_cstates]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_slab]
+    add     rax, [r12 + LD_ATTN_A5]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_qkv_conv]
+    mov     [rel g_kargs + 24], rax
+    mov     [rel g_kargs + 32], r14d
+    mov     eax, [rel g_cfg_convk]
+    mov     [rel g_kargs + 40], eax
+    mov     dword [rel g_kargs + 48], 1
+    mov     rdi, [rel fn_conv1d]
+    lea     esi, [r14d + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 7
+    call    dispatch_kernel
+
+    ; deltanet_step -> g_d_attn_out
+    mov     rax, [rel g_d_qkv_conv]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_a]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_b]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_slab]
+    add     rax, [r12 + LD_ATTN_A6]
+    mov     [rel g_kargs + 24], rax
+    mov     rax, [rel g_d_slab]
+    add     rax, [r12 + LD_ATTN_A7]
+    mov     [rel g_kargs + 32], rax
+    mov     rax, rbp
+    imul    rax, [rel g_lin_ssm_stride]
+    add     rax, [rel g_d_lin_ssm]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_attn_out]
+    mov     [rel g_kargs + 48], rax
+    mov     eax, [rel g_cfg_linkh]
+    mov     [rel g_kargs + 56], eax
+    mov     eax, [rel g_cfg_linvh]
+    mov     [rel g_kargs + 64], eax
+    mov     eax, [rel g_cfg_linhd]
+    mov     [rel g_kargs + 72], eax
+    mov     rdi, [rel fn_deltanet]
+    mov     esi, [rel g_cfg_linvh]
+    mov     edx, 1
+    mov     ecx, 128
+    mov     r8d, 1
+    mov     r9d, 10
+    call    dispatch_kernel
+
+    ; rmsnorm_gated_sigmoid(g_d_attn_out, g_d_z, norm, g_d_attn_out)
+    mov     rax, [rel g_d_attn_out]
+    mov     [rel g_kargs + 0], rax
+    mov     rcx, [rel g_d_z]
+    mov     [rel g_kargs + 8], rcx
+    mov     rcx, [rel g_d_slab]
+    add     rcx, [r12 + LD_ATTN_A8]
+    mov     [rel g_kargs + 16], rcx
+    mov     [rel g_kargs + 24], rax
+    mov     eax, [rel g_cfg_linhd]
+    mov     [rel g_kargs + 32], eax
+    mov     eax, [rel g_cfg_rms_eps]
+    mov     [rel g_kargs + 40], eax
+    mov     rdi, [rel fn_rmsnorm_gated]
+    mov     esi, [rel g_cfg_linvh]
+    mov     edx, 1
+    mov     ecx, 128
+    mov     r8d, 1
+    mov     r9d, 6
+    call    dispatch_kernel
+
+    ; out_proj -> g_d_y
+    mov     rdi, [r12 + LD_ATTN_A2_WQ]
+    mov     rsi, [r12 + LD_ATTN_A2_WS]
+    mov     rdx, [rel g_d_attn_out]
+    mov     rcx, [rel g_d_y]
+    mov     r8d, [rel g_cfg_hidden]
+    mov     r9d, r15d
+    call    run_gemv_q4
+    jmp     .attn_inject
+
+.do_full_attn:
+    ; --- 3c-2. Full GQA Attention + Partial RoPE + Output Gate ---
+    mov     r14d, [rel g_cfg_nheads]
+    imul    r14d, [rel g_cfg_head_dim] ; q_dim
+    mov     r15d, [rel g_cfg_nkvh]
+    imul    r15d, [rel g_cfg_head_dim] ; kv_dim
+
+    ; q_proj [2*q_dim, hidden], k_proj [kv_dim, hidden], v_proj [kv_dim, hidden]
+    mov     rdi, [r12 + LD_ATTN_A0_WQ]
+    mov     rsi, [r12 + LD_ATTN_A0_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_qg]
+    lea     r8d, [r14d * 2]
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    mov     rdi, [r12 + LD_ATTN_A1_WQ]
+    mov     rsi, [r12 + LD_ATTN_A1_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_k]
+    mov     r8d, r15d
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    mov     rdi, [r12 + LD_ATTN_A2_WQ]
+    mov     rsi, [r12 + LD_ATTN_A2_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_v]
+    mov     r8d, r15d
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    ; QK-norm on K before RoPE
+    mov     rdi, [rel g_d_k]
+    mov     rsi, [r12 + LD_ATTN_A6]
+    mov     rdx, [rel g_d_k]
+    mov     ecx, [rel g_cfg_nkvh]
+    mov     r8d, [rel g_cfg_head_dim]
+    mov     r9d, 1
+    call    run_rmsnorm
+
+    ; rope_partial_kv_write splits qg -> q + gate, applies RoPE & writes KV cache
+    mov     rax, [rel g_d_qg]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_k]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_v]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, rbp
+    imul    rax, [rel g_kv_layer_stride]
+    mov     rcx, rax
+    add     rax, [rel g_d_k_caches]
+    add     rcx, [rel g_d_v_caches]
+    mov     [rel g_kargs + 24], rax
+    mov     [rel g_kargs + 32], rcx
+    mov     rax, [rel g_d_q]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_gate]
+    mov     [rel g_kargs + 48], rax
+    mov     rax, [rel g_d_pos]  ; device pointer to pos (graph-capture safe!)
+    mov     [rel g_kargs + 56], rax
+    mov     eax, [rel g_cfg_nheads]
+    mov     [rel g_kargs + 64], eax
+    mov     eax, [rel g_cfg_nkvh]
+    mov     [rel g_kargs + 72], eax
+    mov     eax, [rel g_cfg_head_dim]
+    mov     [rel g_kargs + 80], eax
+    mov     eax, [rel g_cfg_rope_dim]
+    mov     [rel g_kargs + 88], eax
+    mov     eax, [rel g_cfg_rope_theta]
+    mov     [rel g_kargs + 96], eax
+
+    mov     rdi, [rel fn_rope_kv]
+    mov     esi, [rel g_cfg_nheads]
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 13
+    call    dispatch_kernel
+
+    ; q_norm on g_d_q
+    mov     rdi, [rel g_d_q]
+    mov     rsi, [r12 + LD_ATTN_A5]
+    mov     rdx, [rel g_d_q]
+    mov     ecx, [rel g_cfg_nheads]
+    mov     r8d, [rel g_cfg_head_dim]
+    mov     r9d, 1
+    call    run_rmsnorm
+
+    ; gqa_attention_gated -> g_d_attn_out
+    mov     rax, [rel g_d_q]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_gate]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, rbp
+    imul    rax, [rel g_kv_layer_stride]
+    mov     rcx, rax
+    add     rax, [rel g_d_k_caches]
+    add     rcx, [rel g_d_v_caches]
+    mov     [rel g_kargs + 16], rax
+    mov     [rel g_kargs + 24], rcx
+    mov     rax, [rel g_d_attn_out]
+    mov     [rel g_kargs + 32], rax
+    mov     rax, [rel g_d_pos]  ; device pointer to pos (kernel adds 1 for seq_len)
+    mov     [rel g_kargs + 40], rax
+    mov     eax, [rel g_cfg_nheads]
+    mov     [rel g_kargs + 48], eax
+    mov     eax, [rel g_cfg_nkvh]
+    mov     [rel g_kargs + 56], eax
+    mov     eax, [rel g_cfg_head_dim]
+    mov     [rel g_kargs + 64], eax
+    mov     rdi, [rel fn_gqa]
+    mov     esi, [rel g_cfg_nheads]
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 9
+    call    dispatch_kernel
+
+    ; o_proj -> g_d_y
+    mov     rdi, [r12 + LD_ATTN_A3]
+    mov     rsi, [r12 + LD_ATTN_A4]
+    mov     rdx, [rel g_d_attn_out]
+    mov     rcx, [rel g_d_y]
+    mov     r8d, [rel g_cfg_hidden]
+    mov     r9d, r14d
+    call    run_gemv_q4
+
+.attn_inject:
+    call    run_hc_inject
+
+    ; --- 3d. MLP Hyper-Connection ---
+    mov     rdi, [r12 + LD_MHC_NORM]
+    mov     rsi, [r12 + LD_MHC_DOWN_WQ]
+    mov     rdx, [r12 + LD_MHC_DOWN_WS]
+    mov     rcx, [r12 + LD_MHC_UP_WQ]
+    mov     r8,  [r12 + LD_MHC_UP_WS]
+    mov     r9,  [r12 + LD_MHC_INJECT]
+    call    run_hc_mix
+
+    ; --- 3e. Sparse MoE (Router + Top-K + Batched dp4a Experts) ---
+    mov     rdi, [r12 + LD_MOE_ROUTER]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_router]
+    mov     ecx, [rel g_cfg_nexp]
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+
+    mov     rax, [rel g_d_router]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_exp_ids]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_exp_w]
+    mov     [rel g_kargs + 16], rax
+    mov     eax, [rel g_cfg_nexp]
+    mov     [rel g_kargs + 24], eax
+    mov     eax, [rel g_cfg_topk]
+    mov     [rel g_kargs + 32], eax
+    mov     rdi, [rel fn_moe_router]
+    mov     esi, 1
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 5
+    call    dispatch_kernel
+
+    ; Quantize g_d_x once -> g_d_xq/g_d_xmeta
+    mov     rdi, [rel g_d_x]
+    mov     rsi, [rel g_d_xq]
+    mov     rdx, [rel g_d_xmeta]
+    mov     ecx, [rel g_cfg_hidden]
+    shr     ecx, 5
+    call    run_quant_q8
+
+    ; Batched Top-K gate_up + SiLU -> g_d_moe_act
+    mov     rax, [rel g_d_slab]
+    mov     rcx, rax
+    add     rax, [r12 + LD_MOE_GATE_UP_WQ]
+    add     rcx, [r12 + LD_MOE_GATE_UP_WS]
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rcx
+    mov     rax, [rel g_d_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     rax, [rel g_d_exp_ids]
+    mov     [rel g_kargs + 32], rax
+    mov     rax, [rel g_d_moe_act]
+    mov     [rel g_kargs + 40], rax
+    mov     eax, [rel g_cfg_moe_inter]
+    mov     [rel g_kargs + 48], eax
+    mov     ecx, [rel g_cfg_hidden]
+    shr     ecx, 5
+    mov     [rel g_kargs + 56], ecx
+
+    mov     rdi, [rel fn_moe_gu]
+    lea     esi, [eax + 3]
+    shr     esi, 2
+    mov     edx, [rel g_cfg_topk]
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 8
+    call    dispatch_kernel
+
+    ; Quantize all top_k * moe_inter activations in 1 call
+    mov     rdi, [rel g_d_moe_act]
+    mov     rsi, [rel g_d_moe_xq]
+    mov     rdx, [rel g_d_moe_xmeta]
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, [rel g_cfg_moe_inter]
+    shr     ecx, 5
+    call    run_quant_q8
+
+    ; Batched Top-K down_proj weighted sum -> g_d_y
+    mov     rax, [rel g_d_slab]
+    mov     rcx, rax
+    add     rax, [r12 + LD_MOE_DOWN_WQ]
+    add     rcx, [r12 + LD_MOE_DOWN_WS]
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rcx
+    mov     rax, [rel g_d_moe_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_moe_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     rax, [rel g_d_exp_ids]
+    mov     [rel g_kargs + 32], rax
+    mov     rax, [rel g_d_exp_w]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_y]
+    mov     [rel g_kargs + 48], rax
+    mov     eax, [rel g_cfg_topk]
+    mov     [rel g_kargs + 56], eax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 64], eax
+    mov     ecx, [rel g_cfg_moe_inter]
+    shr     ecx, 5
+    mov     [rel g_kargs + 72], ecx
+
+    mov     rdi, [rel fn_moe_down]
+    lea     esi, [eax + 3]
+    shr     esi, 2
+    mov     edx, 1
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 10
+    call    dispatch_kernel
+
+    ; --- 3f. Shared Expert + Sigmoid Gate ---
+    mov     rdi, [r12 + LD_SH_GATE_UP_WQ]
+    mov     rsi, [r12 + LD_SH_GATE_UP_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_sh_gu]
+    mov     r8d, [rel g_cfg_sh_inter]
+    shl     r8d, 1
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    mov     rax, [rel g_d_sh_gu]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_sh_act]
+    mov     [rel g_kargs + 8], rax
+    mov     eax, [rel g_cfg_sh_inter]
+    mov     [rel g_kargs + 16], eax
+    mov     rdi, [rel fn_swiglu]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 3
+    call    dispatch_kernel
+
+    mov     rdi, [r12 + LD_SH_DOWN_WQ]
+    mov     rsi, [r12 + LD_SH_DOWN_WS]
+    mov     rdx, [rel g_d_sh_act]
+    mov     rcx, [rel g_d_sh_out]
+    mov     r8d, [rel g_cfg_hidden]
+    mov     r9d, [rel g_cfg_sh_inter]
+    call    run_gemv_q4
+
+    mov     rdi, [r12 + LD_SH_GATE_W]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_sh_glogit]
+    mov     ecx, 1
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+
+    mov     rax, [rel g_d_y]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_sh_out]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_sh_glogit]
+    mov     [rel g_kargs + 16], rax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 24], eax
+    mov     rdi, [rel fn_add_gated]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 4
+    call    dispatch_kernel
+
+    call    run_hc_inject
+
+    inc     ebp
+    jmp     .layer_lp
+
+.final_head:
+    cmp     dword [rsp + 0], 0
+    je      .rec_done
+
+    ; 4. Final hyper_connection_mixer -> g_d_x [hidden]
+    mov     rax, [rel g_model_base]
+    add     rax, [rax + Q4H_OFF_GPU_SLAB]
+    add     rax, [rel g_off_final_hc]
+    mov     r13, rax
+
+    mov     rdi, [r13 + FHC_NORM]
+    mov     rsi, [r13 + FHC_DOWN_WQ]
+    mov     rdx, [r13 + FHC_DOWN_WS]
+    mov     rcx, [r13 + FHC_UP_WQ]
+    mov     r8,  [r13 + FHC_UP_WS]
+    xor     r9d, r9d
+    call    run_hc_mix
+
+    ; 5. lm_head [vocab, hidden] -> g_d_logits
+    mov     rdi, [rel g_off_lm_wq]
+    mov     rsi, [rel g_off_lm_ws]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_logits]
+    mov     r8d, [rel g_cfg_vocab]
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+
+    ; 6. argmax_f32 -> g_d_out_tok
+    mov     rax, [rel g_d_logits]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_out_tok]
+    mov     [rel g_kargs + 8], rax
+    mov     eax, [rel g_cfg_vocab]
+    mov     [rel g_kargs + 16], eax
+    mov     rdi, [rel fn_argmax]
+    mov     esi, 1
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 3
+    call    dispatch_kernel
+
+.rec_done:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; uint32 qwen4_forward_token(uint32 token_id, uint32 pos, uint32 compute_logits)
+; Uploads embedding + PLE + pos, then executes the ENTIRE 40-layer Qwen4 pass
+; via ONE single cuGraphLaunch!
+; ----------------------------------------------------------------------------
+qwen4_forward_token:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16             ; 5*8 + 8 + 16 = 64 (16B aligned)
+    mov     [rsp + 0], edi      ; token_id
+    mov     [rsp + 4], esi      ; pos
+    mov     [rsp + 8], edx      ; compute_logits
+
+    ; 1. Host embed_tokens[token_id] (FP16 -> FP32, replicated hc_count times)
+    mov     eax, edi
+    mov     ecx, [rel g_cfg_hidden]
+    imul    rax, rcx
+    shl     rax, 1
+    add     rax, [rel g_embed_base]
+    mov     r12, rax
+    lea     r13, [rel g_host_h]
+    xor     r14d, r14d
+.emb_lp:
+    cmp     r14d, [rel g_cfg_hidden]
+    jge     .emb_rep
+    movzx   edi, word [r12 + r14 * 2]
+    call    fp16_to_f32_scalar
+    movss   [r13 + r14 * 4], xmm0
+    inc     r14d
+    jmp     .emb_lp
+
+.emb_rep:
+    mov     ebx, [rel g_cfg_hidden]
+    mov     r14d, 1
+.rep_s:
+    cmp     r14d, [rel g_cfg_hc]
+    jge     .emb_up
+    mov     eax, r14d
+    imul    eax, ebx
+    lea     rdi, [r13 + rax * 4]
+    xor     ecx, ecx
+.rep_c:
+    cmp     ecx, ebx
+    jge     .rep_next
+    mov     edx, [r13 + rcx * 4]
+    mov     [rdi + rcx * 4], edx
+    inc     ecx
+    jmp     .rep_c
+.rep_next:
+    inc     r14d
+    jmp     .rep_s
+
+.emb_up:
+    mov     rdi, [rel g_d_h]
+    lea     rsi, [rel g_host_h]
+    mov     edx, [rel g_cfg_hc_d]
+    shl     rdx, 2
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    ; 2. Host PLE n-gram lookup (async upload if .ple.bin loaded)
+    mov     edi, [rsp + 0]
+    call    host_lookup_ple
+
+    ; 3. Async upload 4-byte pos -> g_d_pos
+    mov     eax, [rsp + 4]
+    mov     [rel g_pos_host], eax
+    mov     rdi, [rel g_d_pos]
+    lea     rsi, [rel g_pos_host]
+    mov     edx, 4
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    ; 4. Single cuGraphLaunch for ALL layers!
+    mov     rdi, [rel g_graph_prefill]
+    cmp     dword [rsp + 8], 0
+    je      .do_launch
+    mov     rdi, [rel g_graph_decode]
+.do_launch:
+    mov     rsi, [rel g_stream]
+    call    cuda_graph_launch
+
+    ; 5. Download 4-byte next_token (only if compute_logits != 0) & sync stream
+    cmp     dword [rsp + 8], 0
+    je      .sync_only
+
+    lea     rdi, [rel g_out_tok_host]
+    mov     rsi, [rel g_d_out_tok]
+    mov     edx, 4
+    mov     rcx, [rel g_stream]
+    call    cuda_dtoh_async
+
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    mov     eax, [rel g_out_tok_host]
+    jmp     .fwd_ret
+
+.sync_only:
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    xor     eax, eax
+
+.fwd_ret:
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
