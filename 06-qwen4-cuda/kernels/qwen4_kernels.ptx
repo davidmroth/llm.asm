@@ -236,7 +236,7 @@ RNG_DONE:
 }
 
 // ----------------------------------------------------------------------------
-// 3. gemv_f32 -- Small FP32 GEMV (router, in_proj_a/b, block_inject_weight)
+// 3. gemv_f32 -- Vectorized 128-bit FP32 GEMV (K must be multiple of 4)
 //    gridDim = ((M + 3) / 4, 1, 1), blockDim = (32, 4, 1)
 // ----------------------------------------------------------------------------
 .visible .entry gemv_f32(
@@ -250,7 +250,7 @@ RNG_DONE:
     .reg .pred %p<3>;
     .reg .u32  %lane, %warp, %row, %m, %k, %col, %sptr;
     .reg .u64  %pw, %px, %py, %row_off, %off, %addr;
-    .reg .f32  %acc, %wv, %xv, %tmp;
+    .reg .f32  %acc, %w0, %w1, %w2, %w3, %x0, %x1, %x2, %x3, %tmp;
 
     ld.param.u64 %pw, [p_w];
     ld.param.u64 %px, [p_x];
@@ -269,7 +269,7 @@ RNG_DONE:
 
     mul.wide.u32 %row_off, %row, %k;
     mov.f32 %acc, 0f00000000;
-    mov.u32 %col, %lane;
+    shl.b32 %col, %lane, 2;     // col = lane * 4 (128-bit coalesced v4.f32)
 
 GF32_LP:
     setp.ge.u32 %p1, %col, %k;
@@ -278,14 +278,17 @@ GF32_LP:
     add.u64 %addr, %row_off, %off;
     shl.b64 %addr, %addr, 2;
     add.u64 %addr, %pw, %addr;
-    ld.global.nc.f32 %wv, [%addr];
+    ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%addr];
 
     shl.b64 %off, %off, 2;
     add.u64 %addr, %px, %off;
-    ld.global.nc.f32 %xv, [%addr];
+    ld.global.nc.v4.f32 {%x0, %x1, %x2, %x3}, [%addr];
 
-    fma.rn.f32 %acc, %wv, %xv, %acc;
-    add.u32 %col, %col, 32;
+    fma.rn.f32 %acc, %w0, %x0, %acc;
+    fma.rn.f32 %acc, %w1, %x1, %acc;
+    fma.rn.f32 %acc, %w2, %x2, %acc;
+    fma.rn.f32 %acc, %w3, %x3, %acc;
+    add.u32 %col, %col, 128;
     bra GF32_LP;
 
 GF32_END:
@@ -754,7 +757,7 @@ CV_DONE:
     shl.b64 %s_base, %s_base, 2;
     add.u64 %s_base, %pst, %s_base;
 
-    // Pass 1: S[i,j] *= decay; kv_mem = sum_i S[i,j] * k[i]
+    // Pass 1: kv_mem = sum_i S[i,j] * k[i] (read-only; decay applied in DN_P2_INIT)
     mov.f32 %kvmem, 0f00000000;
     mov.u32 %i, 0;
 DN_P1:
@@ -765,8 +768,6 @@ DN_P1:
     shl.b64 %off, %off, 2;
     add.u64 %addr, %s_base, %off;
     ld.global.f32 %sij, [%addr];
-    mul.rn.f32 %sij, %sij, %decay;
-    st.global.f32 [%addr], %sij;
 
     shl.b32 %idx, %i, 2;
     mov.u32 %sptr, sk;
@@ -777,11 +778,12 @@ DN_P1:
     bra DN_P1;
 
 DN_P2_INIT:
-    // delta = (v - kv_mem) * beta
+    // kv_mem *= decay; delta = (v - kv_mem) * beta
+    mul.rn.f32 %kvmem, %kvmem, %decay;
     sub.f32 %delta, %vv, %kvmem;
     mul.rn.f32 %delta, %delta, %beta;
 
-    // Pass 2: S[i,j] += k[i] * delta; out[j] = sum_i S[i,j] * q[i]
+    // Pass 2: S[i,j] = S[i,j] * decay + k[i] * delta (single write); out[j] = sum_i S[i,j] * q[i]
     mov.f32 %outj, 0f00000000;
     mov.u32 %i, 0;
 DN_P2:
@@ -792,6 +794,7 @@ DN_P2:
     shl.b64 %off, %off, 2;
     add.u64 %addr, %s_base, %off;
     ld.global.f32 %sij, [%addr];
+    mul.rn.f32 %sij, %sij, %decay;
 
     shl.b32 %idx, %i, 2;
     mov.u32 %sptr, sk;
@@ -1613,6 +1616,67 @@ MGU_DONE:
     @%p0 bra MD_DONE;
 
     mov.f32 %total, 0f00000000;
+
+    // Fast path for Qwen4-35B-A3B (nb == 16): pack 2 experts per warp (100% lane util)
+    setp.ne.u32 %p1, %nb, 16;
+    @%p1 bra MD_GEN_INIT;
+
+    and.b32 %blk, %lane, 15;    // sub-lane 0..15 == exact block index
+    shr.b32 %kslot, %lane, 4;   // half 0 -> experts 0,2,4,6; half 1 -> experts 1,3,5,7
+
+MD_FAST_LP:
+    setp.ge.u32 %p1, %kslot, %topk;
+    @%p1 bra MD_RED;
+
+    cvt.u64.u32 %off64, %kslot;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %pids, %off64; ld.global.u32 %eid, [%addr];
+    add.u64 %addr, %pew,  %off64; ld.global.f32 %ew,  [%addr];
+
+    mul.wide.u32 %row_blk, %eid, %hid;
+    cvt.u64.u32 %off64, %row;
+    add.u64 %row_blk, %row_blk, %off64;
+    shl.b64 %row_blk, %row_blk, 4;      // * 16 blocks/row
+    cvt.u64.u32 %off64, %blk;
+    add.u64 %blk_idx, %row_blk, %off64;
+
+    shl.b64 %off64, %blk_idx, 4;
+    add.u64 %addr, %wq_base, %off64;
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+    shl.b64 %off64, %blk_idx, 1;
+    add.u64 %addr, %ws_base, %off64;
+    ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %sw, %sh;
+
+    cvt.u64.u32 %off64, %kslot;
+    shl.b64 %off64, %off64, 4;          // kslot * 16
+    cvt.u64.u32 %blk_idx, %blk;
+    add.u64 %off64, %off64, %blk_idx;
+    shl.b64 %xqk_base, %off64, 5; add.u64 %addr, %xq_base, %xqk_base;
+    ld.global.nc.v4.u32 {%xq0, %xq1, %xq2, %xq3}, [%addr + 0];
+    ld.global.nc.v4.u32 {%xq4, %xq5, %xq6, %xq7}, [%addr + 16];
+    shl.b64 %xmk_base, %off64, 3; add.u64 %addr, %xm_base, %xmk_base;
+    ld.global.nc.v2.f32 {%sx, %xbias}, [%addr];
+
+    mov.s32 %idot, 0;
+    and.b32 %lo, %w0, 0x0f0f0f0f; dp4a.s32.s32 %idot, %lo, %xq0, %idot;
+    shr.b32 %hi, %w0, 4; and.b32 %hi, %hi, 0x0f0f0f0f; dp4a.s32.s32 %idot, %hi, %xq1, %idot;
+    and.b32 %lo, %w1, 0x0f0f0f0f; dp4a.s32.s32 %idot, %lo, %xq2, %idot;
+    shr.b32 %hi, %w1, 4; and.b32 %hi, %hi, 0x0f0f0f0f; dp4a.s32.s32 %idot, %hi, %xq3, %idot;
+    and.b32 %lo, %w2, 0x0f0f0f0f; dp4a.s32.s32 %idot, %lo, %xq4, %idot;
+    shr.b32 %hi, %w2, 4; and.b32 %hi, %hi, 0x0f0f0f0f; dp4a.s32.s32 %idot, %hi, %xq5, %idot;
+    and.b32 %lo, %w3, 0x0f0f0f0f; dp4a.s32.s32 %idot, %lo, %xq6, %idot;
+    shr.b32 %hi, %w3, 4; and.b32 %hi, %hi, 0x0f0f0f0f; dp4a.s32.s32 %idot, %hi, %xq7, %idot;
+
+    cvt.rn.f32.s32 %fdot, %idot;
+    fma.rn.f32 %fdot, %fdot, %sx, %xbias;
+    mul.rn.f32 %fdot, %fdot, %sw;
+    fma.rn.f32 %total, %fdot, %ew, %total;
+
+    add.u32 %kslot, %kslot, 2;
+    bra MD_FAST_LP;
+
+MD_GEN_INIT:
     mov.u32 %kslot, 0;
 
 MD_KLP:

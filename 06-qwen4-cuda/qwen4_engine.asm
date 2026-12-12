@@ -29,7 +29,9 @@ extern cuda_init_device
 extern cuda_load_ptx_mod_raw
 extern cuda_get_fn_raw
 extern cuda_alloc
+extern cuda_free
 extern cuda_memset_zero
+extern cuda_host_register
 extern cuda_htod
 extern cuda_dtoh
 extern cuda_htod_async
@@ -209,7 +211,6 @@ g_d_pos:            resq 1
 g_stream:           resq 1
 g_graph_decode:     resq 1
 g_graph_prefill:    resq 1
-g_pos_host:         resd 1
 
 ; Persistent layer states
 g_d_lin_cstates:    resq 1
@@ -220,13 +221,15 @@ g_lin_cstate_stride: resq 1
 g_lin_ssm_stride:   resq 1
 g_kv_layer_stride:  resq 1
 
-; Host scratch buffers (FP32 embed + PLE staging, max 8192 floats = 32 KB)
-alignb 64
-g_host_h:           resd 8192
-g_host_ple:         resd 2048
+; Host scratch buffers (pinned page-aligned DMA block: 11 * 4096 = 45056 B)
+alignb 4096
+g_host_h:           resd 8192       ; 32768 B
+g_host_ple:         resd 2048       ;  8192 B
+g_pos_host:         resd 1          ;     4 B
+g_out_tok_host:     resd 1          ;     4 B
+g_host_dma_pad:     resb 4088       ; pad to 45056 B
 g_prev_tok1:        resq 1
 g_prev_tok2:        resq 1
-g_out_tok_host:     resd 1
 g_statbuf:          resb STAT_SIZE
 
 ; Reusable kernel launch state
@@ -332,55 +335,55 @@ run_quant_q8:
 
 ; ----------------------------------------------------------------------------
 ; Helper: run_gemv_q4(rdi=wq_off, rsi=ws_off, rdx=d_x, rcx=d_y, r8d=M, r9d=K)
-; Quantizes d_x -> g_d_xq/g_d_xmeta, then runs gemv_q4_0_dp4a.
+; Quantizes d_x -> g_d_xq/g_d_xmeta, then falls through to run_gemv_q4_preq.
 ; ----------------------------------------------------------------------------
 run_gemv_q4:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    sub     rsp, 16
-    mov     rax, [rel g_d_slab]
-    lea     r12, [rax + rdi]    ; d_wq
-    lea     r13, [rax + rsi]    ; d_ws
-    mov     r14, rcx            ; d_y
-    mov     r15d, r8d           ; M
-    mov     ebx, r9d
-    shr     ebx, 5              ; nb = K / 32
-
+    push    rdi
+    push    rsi
+    push    rcx
+    push    r8
+    push    r9
     mov     rdi, rdx            ; d_x
     mov     rsi, [rel g_d_xq]
     mov     rdx, [rel g_d_xmeta]
-    mov     ecx, ebx
+    mov     ecx, r9d
+    shr     ecx, 5              ; nb = K / 32
     call    run_quant_q8
+    pop     r9
+    pop     r8
+    pop     rcx
+    pop     rsi
+    pop     rdi
 
-    mov     [rel g_kargs + 0], r12
-    mov     [rel g_kargs + 8], r13
+; ----------------------------------------------------------------------------
+; Helper: run_gemv_q4_preq(rdi=wq_off, rsi=ws_off, rcx=d_y, r8d=M, r9d=K)
+; Reuses existing g_d_xq/g_d_xmeta without re-quantizing d_x.
+; ----------------------------------------------------------------------------
+run_gemv_q4_preq:
+    mov     rax, [rel g_d_slab]
+    lea     r10, [rax + rdi]    ; d_wq
+    lea     r11, [rax + rsi]    ; d_ws
+
+    mov     [rel g_kargs + 0], r10
+    mov     [rel g_kargs + 8], r11
     mov     rax, [rel g_d_xq]
     mov     [rel g_kargs + 16], rax
     mov     rax, [rel g_d_xmeta]
     mov     [rel g_kargs + 24], rax
-    mov     [rel g_kargs + 32], r14
-    mov     [rel g_kargs + 40], r15d
-    mov     [rel g_kargs + 48], ebx
+    mov     [rel g_kargs + 32], rcx
+    mov     [rel g_kargs + 40], r8d
+    mov     eax, r9d
+    shr     eax, 5
+    mov     [rel g_kargs + 48], eax
 
     mov     rdi, [rel fn_gemv_dp4a]
-    lea     esi, [r15d + 3]
+    lea     esi, [r8d + 3]
     shr     esi, 2
     mov     edx, 1
     mov     ecx, 32
     mov     r8d, 4
     mov     r9d, 7
-    call    dispatch_kernel
-
-    add     rsp, 16
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
+    jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
 ; Helper: run_gemv_f32(rdi=w_off, rsi=d_x, rdx=d_y, ecx=M, r8d=K)
@@ -711,10 +714,14 @@ qwen4_init:
     call    sys_close
 .skip_ple:
 
-    ; 3. Init RTX 3090 GPU 0 & load both embedded PTX modules
+    ; 3. Init RTX 3090 GPU 0, pin host DMA staging block & load PTX modules
     lea     rdi, [rel g_q4_rt]
     xor     esi, esi
     call    cuda_init_device
+
+    lea     rdi, [rel g_host_h]
+    mov     rsi, 45056
+    call    cuda_host_register
 
     lea     rdi, [rel ptx_gemv_mod]
     call    cuda_load_ptx_mod_raw
@@ -1135,14 +1142,13 @@ record_qwen4_pass:
     mov     r9d, [rel g_cfg_hidden]
     call    run_gemv_q4
 
-    ; value_proj: d_ple_v = value_proj(d_ple_emb) [D, D]
+    ; value_proj: d_ple_v = value_proj(d_ple_emb) [D, D] (reuses quantized d_ple_emb)
     mov     rdi, [r13 + PLE_GPU_VAL_WQ]
     mov     rsi, [r13 + PLE_GPU_VAL_WS]
-    mov     rdx, [rel g_d_ple_emb]
     mov     rcx, [rel g_d_ple_v]
     mov     r8d, [rel g_cfg_hidden]
     mov     r9d, [rel g_cfg_hidden]
-    call    run_gemv_q4
+    call    run_gemv_q4_preq
 
     ; norm_key & norm_query
     mov     rdi, [rel g_d_ple_k]
@@ -1279,11 +1285,10 @@ record_qwen4_pass:
 
     mov     rdi, [r12 + LD_ATTN_A1_WQ]
     mov     rsi, [r12 + LD_ATTN_A1_WS]
-    mov     rdx, [rel g_d_x]
     mov     rcx, [rel g_d_z]
     mov     r8d, r15d
     mov     r9d, [rel g_cfg_hidden]
-    call    run_gemv_q4
+    call    run_gemv_q4_preq
 
     mov     rdi, [r12 + LD_ATTN_A3]
     mov     rsi, [rel g_d_x]
@@ -1406,19 +1411,17 @@ record_qwen4_pass:
 
     mov     rdi, [r12 + LD_ATTN_A1_WQ]
     mov     rsi, [r12 + LD_ATTN_A1_WS]
-    mov     rdx, [rel g_d_x]
     mov     rcx, [rel g_d_k]
     mov     r8d, r15d
     mov     r9d, [rel g_cfg_hidden]
-    call    run_gemv_q4
+    call    run_gemv_q4_preq
 
     mov     rdi, [r12 + LD_ATTN_A2_WQ]
     mov     rsi, [r12 + LD_ATTN_A2_WS]
-    mov     rdx, [rel g_d_x]
     mov     rcx, [rel g_d_v]
     mov     r8d, r15d
     mov     r9d, [rel g_cfg_hidden]
-    call    run_gemv_q4
+    call    run_gemv_q4_preq
 
     ; QK-norm on K before RoPE
     mov     rdi, [rel g_d_k]
@@ -1635,15 +1638,14 @@ record_qwen4_pass:
     mov     r9d, 10
     call    dispatch_kernel
 
-    ; --- 3f. Shared Expert + Sigmoid Gate ---
+    ; --- 3f. Shared Expert + Sigmoid Gate (reuses g_d_x quantized for moe_gate_up) ---
     mov     rdi, [r12 + LD_SH_GATE_UP_WQ]
     mov     rsi, [r12 + LD_SH_GATE_UP_WS]
-    mov     rdx, [rel g_d_x]
     mov     rcx, [rel g_d_sh_gu]
     mov     r8d, [rel g_cfg_sh_inter]
     shl     r8d, 1
     mov     r9d, [rel g_cfg_hidden]
-    call    run_gemv_q4
+    call    run_gemv_q4_preq
 
     mov     rax, [rel g_d_sh_gu]
     mov     [rel g_kargs + 0], rax

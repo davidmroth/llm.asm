@@ -24,6 +24,7 @@ extern cuModuleGetFunction
 extern cuMemAlloc_v2
 extern cuMemFree_v2
 extern cuMemsetD8_v2
+extern cuMemHostRegister_v2
 extern cuMemcpyHtoD_v2
 extern cuMemcpyDtoH_v2
 extern cuMemcpyHtoDAsync_v2
@@ -52,6 +53,7 @@ op_cuModuleGetFn:   db "cuModuleGetFunction", 0
 op_cuMemAlloc:      db "cuMemAlloc_v2", 0
 op_cuMemFree:       db "cuMemFree_v2", 0
 op_cuMemsetD8:      db "cuMemsetD8_v2", 0
+op_cuHostReg:       db "cuMemHostRegister_v2", 0
 op_cuMemcpyHtoD:    db "cuMemcpyHtoD_v2", 0
 op_cuMemcpyDtoH:    db "cuMemcpyDtoH_v2", 0
 op_cuMemcpyHtoDA:   db "cuMemcpyHtoDAsync_v2", 0
@@ -81,6 +83,7 @@ global cuda_load_ptx_kernel
 global cuda_alloc
 global cuda_free
 global cuda_memset_zero
+global cuda_host_register
 global cuda_htod
 global cuda_dtoh
 global cuda_htod_async
@@ -244,6 +247,20 @@ cuda_memset_zero:
     call    cuMemsetD8_v2 wrt ..plt
     mov     edi, eax
     lea     rsi, [rel op_cuMemsetD8]
+    call    cuda_check_or_die
+    add     rsp, 8
+    ret
+
+; ----------------------------------------------------------------------------
+; void cuda_host_register(void *ptr, uint64 bytes)
+; Pins host memory so cuMemcpyHtoDAsync/DtoHAsync uses direct DMA without staging.
+; ----------------------------------------------------------------------------
+cuda_host_register:
+    sub     rsp, 8
+    xor     edx, edx            ; Flags = 0
+    call    cuMemHostRegister_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_cuHostReg]
     call    cuda_check_or_die
     add     rsp, 8
     ret
