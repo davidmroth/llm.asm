@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""
+test_prefill_kernels.py — Numerical unit tests & RTX 3090 micro-benchmarks
+for Tensor-Core Q4_0 GEMM, grouped MoE TC kernels, and deltanet_prefill_chunk.
+"""
+
+import ctypes
+import math
+import os
+import numpy as np
+
+lib = ctypes.CDLL("libcuda.so.1")
+assert lib.cuInit(0) == 0
+dev = ctypes.c_int()
+assert lib.cuDeviceGet(ctypes.byref(dev), 0) == 0
+ctx = ctypes.c_void_p()
+assert lib.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
+
+
+def load_mod(rel_path: str):
+    p = os.path.join(os.path.dirname(__file__), rel_path)
+    raw = open(p, "rb").read() + b"\x00"
+    m = ctypes.c_void_p()
+    log = ctypes.create_string_buffer(8192)
+    opts = (ctypes.c_int * 2)(5, 6)
+    vals = (ctypes.c_void_p * 2)(ctypes.cast(log, ctypes.c_void_p), 8192)
+    rc = lib.cuModuleLoadDataEx(ctypes.byref(m), raw, 2, opts, vals)
+    assert rc == 0, f"JIT failed for {rel_path}: {rc}\n{log.value.decode()}"
+    return m
+
+
+def get_fn(m, name: str):
+    fn = ctypes.c_void_p()
+    assert lib.cuModuleGetFunction(ctypes.byref(fn), m, name.encode()) == 0
+    return fn
+
+
+def alloc_upload(arr: np.ndarray) -> ctypes.c_uint64:
+    arr = np.ascontiguousarray(arr)
+    d = ctypes.c_uint64()
+    assert lib.cuMemAlloc_v2(ctypes.byref(d), ctypes.c_size_t(arr.nbytes)) == 0
+    assert lib.cuMemcpyHtoD_v2(d, arr.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(arr.nbytes)) == 0
+    return d
+
+
+def alloc_empty(nbytes: int) -> ctypes.c_uint64:
+    d = ctypes.c_uint64()
+    assert lib.cuMemAlloc_v2(ctypes.byref(d), ctypes.c_size_t(nbytes)) == 0
+    return d
+
+
+def download(d: ctypes.c_uint64, shape, dtype=np.float32) -> np.ndarray:
+    out = np.empty(shape, dtype=dtype)
+    assert lib.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), d, ctypes.c_size_t(out.nbytes)) == 0
+    return out
+
+
+def free_dptr(*ptrs):
+    for p in ptrs:
+        assert lib.cuMemFree_v2(p) == 0
+
+
+def launch(fn, grid, block, args):
+    params = (ctypes.c_void_p * len(args))(*[ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in args])
+    rc = lib.cuLaunchKernel(
+        fn, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, None, params, None
+    )
+    assert rc == 0, f"cuLaunchKernel failed: {rc}"
+    assert lib.cuCtxSynchronize() == 0
+
+
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def silu(x):
+    return x * sigmoid(x)
+
+
+def quantize_q4_0_split(w: np.ndarray):
+    orig = w.shape
+    K = orig[-1]
+    M = int(np.prod(orig[:-1]))
+    nb = K // 32
+    blocks = w.reshape(M, nb, 32).astype(np.float32)
+    amax = np.max(np.abs(blocks), axis=2)
+    scale_f16 = np.where(amax > 0.0, amax / np.float32(7.0), np.float32(0.0)).astype(np.float16)
+    scale_eff = scale_f16.astype(np.float32)
+    inv_scale = np.where(scale_eff > 0.0, np.float32(1.0) / scale_eff, np.float32(0.0)).astype(np.float32)
+    q_signed = np.clip(np.rint(blocks * inv_scale[:, :, None]), -8, 7).astype(np.int16)
+    q_u4 = (q_signed + 8).astype(np.uint8).reshape(M, nb, 16, 2)
+    packed = (q_u4[:, :, :, 0] | (q_u4[:, :, :, 1] << 4)).astype(np.uint8)
+    deq = (q_signed.astype(np.float32) * scale_eff[:, :, None]).reshape(orig)
+    return packed.reshape(orig[:-1] + (K // 2,)), scale_f16.view(np.uint16).reshape(orig[:-1] + (nb,)), deq
+
+
+def quantize_q8_0_rowmajor_ref(x: np.ndarray) -> np.ndarray:
+    B, K = x.shape
+    nb = K // 32
+    blocks = x.reshape(B, nb, 32).astype(np.float32)
+    amax = np.max(np.abs(blocks), axis=2, keepdims=True)
+    sx = np.where(amax > 0.0, amax / np.float32(127.0), np.float32(0.0))
+    inv_sx = np.where(amax > 0.0, np.float32(127.0) / amax, np.float32(0.0))
+    q = np.rint(blocks * inv_sx).astype(np.int32)
+    return (q.astype(np.float32) * sx).reshape(B, K)
+
+
+mod_tc = load_mod(os.path.join("kernels", "gemm_q4_0_tc.ptx"))
+mod_q4 = load_mod(os.path.join("kernels", "qwen4_kernels.ptx"))
+mod_pf = load_mod(os.path.join("kernels", "qwen4_prefill.ptx"))
+rng = np.random.default_rng(2026)
+
+
+def test_gemm_q4_0_tc():
+    fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
+    fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
+
+    for B, M, K in [(256, 2048, 2048), (13, 512, 2048), (256, 8192, 2048)]:
+        nb = K // 32
+        x = (rng.standard_normal((B, K)) * 0.5).astype(np.float32)
+        w = (rng.standard_normal((M, K)) * 0.05).astype(np.float32)
+        wq, ws, w_deq = quantize_q4_0_split(w)
+        x_deq = quantize_q8_0_rowmajor_ref(x)
+        ref = x_deq @ w_deq.T
+
+        dx, dwq, dws = alloc_upload(x), alloc_upload(wq), alloc_upload(ws)
+        dxq, dxm, dy = alloc_empty(B * K), alloc_empty(B * nb * 8), alloc_empty(B * M * 4)
+
+        launch(fn_qr, (nb, B, 1), (32, 1, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb)])
+        launch(fn_gm, ((M + 63) // 64, (B + 31) // 32, 1), (32, 4, 1),
+               [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(nb)])
+
+        got = download(dy, (B, M))
+        free_dptr(dx, dwq, dws, dxq, dxm, dy)
+        err = float(np.max(np.abs(got - ref)))
+        assert err < 1e-3, f"gemm_q4_0_tc({B},{M},{K}) err={err}"
+        print(f"  [PASS] gemm_q4_0_tc ({B}x{M}x{K}) max_err={err:.2e}")
+
+
+def test_moe_grouped_tc():
+    B, nexp, topk, hid, inter = 256, 256, 8, 2048, 512
+    nb_h, nb_i = hid // 32, inter // 32
+    x = (rng.standard_normal((B, hid)) * 0.5).astype(np.float32)
+    exp_ids = np.array([rng.choice(nexp, size=topk, replace=False) for _ in range(B)], dtype=np.uint32)
+    exp_w = rng.uniform(0.05, 0.3, size=(B, topk)).astype(np.float32)
+    exp_w /= np.sum(exp_w, axis=1, keepdims=True)
+
+    w_gu = (rng.standard_normal((nexp, 2 * inter, hid)) * 0.04).astype(np.float32)
+    w_dn = (rng.standard_normal((nexp, hid, inter)) * 0.04).astype(np.float32)
+    gu_q, gu_s, gu_deq = quantize_q4_0_split(w_gu)
+    dn_q, dn_s, dn_deq = quantize_q4_0_split(w_dn)
+
+    # Exact Q4_0 x Q8_0 NumPy reference
+    x_deq = quantize_q8_0_rowmajor_ref(x)
+    ref = np.zeros((B, hid), dtype=np.float32)
+    for t in range(B):
+        for k in range(topk):
+            e = exp_ids[t, k]
+            w_t = exp_w[t, k]
+            g = gu_deq[e, :inter] @ x_deq[t]
+            u = gu_deq[e, inter:] @ x_deq[t]
+            act = silu(g) * u
+            act_q = quantize_q8_0_rowmajor_ref(act[None, :])[0]
+            ref[t] += w_t * (dn_deq[e] @ act_q)
+
+    dx = alloc_upload(x)
+    deids, dew = alloc_upload(exp_ids), alloc_upload(exp_w)
+    dguq, dgus = alloc_upload(gu_q), alloc_upload(gu_s)
+    ddnq, ddns = alloc_upload(dn_q), alloc_upload(dn_s)
+
+    dxq, dxm = alloc_empty(B * hid), alloc_empty(B * nb_h * 8)
+    doff = alloc_empty((nexp + 1) * 4)
+    dtok = alloc_empty(B * topk * 4)
+    dsw = alloc_empty(B * topk * 4)
+    dact = alloc_empty(B * topk * inter * 4)
+    daxq, daxm = alloc_empty(B * topk * inter), alloc_empty(B * topk * nb_i * 8)
+    dout = alloc_empty(B * hid * 4)
+    lib.cuMemsetD8_v2(dout, 0, B * hid * 4)
+
+    fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
+    fn_bk = get_fn(mod_tc, "moe_bucket_tokens")
+    fn_gu = get_fn(mod_tc, "moe_gate_up_grouped_tc")
+    fn_dn = get_fn(mod_tc, "moe_down_grouped_tc")
+
+    launch(fn_qr, (nb_h, B, 1), (32, 1, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb_h)])
+    launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp)])
+    launch(fn_gu, ((inter + 63) // 64, nexp, 1), (32, 4, 1), [
+        dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(nexp)
+    ])
+    launch(fn_qr, (nb_i, B * topk, 1), (32, 1, 1), [dact, daxq, daxm, ctypes.c_uint32(B * topk), ctypes.c_uint32(nb_i)])
+    launch(fn_dn, ((hid + 63) // 64, nexp, 1), (32, 4, 1), [
+        ddnq, ddns, daxq, daxm, doff, dtok, dsw, dout, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(nexp)
+    ])
+
+    got = download(dout, (B, hid))
+    free_dptr(dx, deids, dew, dguq, dgus, ddnq, ddns, dxq, dxm, doff, dtok, dsw, dact, daxq, daxm, dout)
+    err = float(np.max(np.abs(got - ref)))
+    assert err < 1e-3, f"moe_grouped_tc err={err}"
+    print(f"  [PASS] moe_grouped_tc (B={B}, 256E top-8) max_err={err:.2e}")
+
+
+def test_deltanet_prefill_chunk():
+    B, nkh, nvh, hd = 256, 16, 32, 128
+    kdim, vdim = nkh * hd, nvh * hd
+    qkv = (rng.standard_normal((B, 2 * kdim + vdim)) * 0.5).astype(np.float32)
+    a = (rng.standard_normal((B, nvh)) * 0.5).astype(np.float32)
+    b = (rng.standard_normal((B, nvh)) * 0.5).astype(np.float32)
+    alog = (rng.standard_normal(nvh) * 0.5).astype(np.float32)
+    dtbias = np.ones(nvh, dtype=np.float32)
+    init_state = (rng.standard_normal((nvh, hd, hd)) * 0.05).astype(np.float32)
+
+    state = init_state.copy()
+    ref_out = np.zeros((B, nvh, hd), dtype=np.float32)
+    for t in range(B):
+        qt = qkv[t, :kdim].reshape(nkh, hd)
+        kt = qkv[t, kdim : 2 * kdim].reshape(nkh, hd)
+        vt = qkv[t, 2 * kdim :].reshape(nvh, hd)
+        qt = qt / np.sqrt(np.sum(qt * qt, axis=-1, keepdims=True) + 1e-6) / math.sqrt(hd)
+        kt = kt / np.sqrt(np.sum(kt * kt, axis=-1, keepdims=True) + 1e-6)
+        q_rep = np.repeat(qt, nvh // nkh, axis=0)
+        k_rep = np.repeat(kt, nvh // nkh, axis=0)
+        beta = sigmoid(b[t])
+        decay = np.exp(-np.exp(alog) * np.log1p(np.exp(a[t] + dtbias)))
+        state = state * decay[:, None, None]
+        kv_mem = np.einsum("hij,hi->hj", state, k_rep)
+        delta = (vt - kv_mem) * beta[:, None]
+        state = state + np.einsum("hi,hj->hij", k_rep, delta)
+        ref_out[t] = np.einsum("hij,hi->hj", state, q_rep)
+
+    dqkv, da, db = alloc_upload(qkv), alloc_upload(a), alloc_upload(b)
+    dalog, ddt, dst = alloc_upload(alog), alloc_upload(dtbias), alloc_upload(init_state)
+    dout = alloc_empty(B * vdim * 4)
+
+    fn_dpc = get_fn(mod_q4, "deltanet_prefill_chunk")
+    launch(fn_dpc, (nvh, hd // 32, 1), (32, 4, 1), [
+        dqkv, da, db, dalog, ddt, dst, dout,
+        ctypes.c_uint32(B), ctypes.c_uint32(nkh), ctypes.c_uint32(nvh), ctypes.c_uint32(hd)
+    ])
+
+    got_out = download(dout, (B, nvh, hd))
+    got_st = download(dst, (nvh, hd, hd))
+    free_dptr(dqkv, da, db, dalog, ddt, dst, dout)
+    err_o = float(np.max(np.abs(got_out - ref_out)))
+    err_s = float(np.max(np.abs(got_st - state)))
+    assert err_o < 1e-4 and err_s < 1e-4, f"deltanet_prefill_chunk err_o={err_o}, err_s={err_s}"
+    print(f"  [PASS] deltanet_prefill_chunk (B={B}) max_err_out={err_o:.2e}, max_err_state={err_s:.2e}")
+
+
+def test_conv1d_silu_batched():
+    B, dim, ks, dil = 64, 512, 4, 3
+    slen = (ks - 1) * dil
+    x = rng.standard_normal((B, dim)).astype(np.float32)
+    st0 = rng.standard_normal((dim, slen)).astype(np.float32)
+    w = (rng.standard_normal((dim, ks)) * 0.2).astype(np.float32)
+
+    st = st0.copy()
+    ref = np.zeros((B, dim), dtype=np.float32)
+    for t in range(B):
+        acc = x[t] * w[:, ks - 1]
+        for tap in range(ks - 1):
+            acc += st[:, tap * dil] * w[:, tap]
+        ref[t] = silu(acc)
+        st[:, :-1] = st[:, 1:]
+        st[:, -1] = x[t]
+
+    dx, dst, dw, do = alloc_upload(x), alloc_upload(st0), alloc_upload(w), alloc_empty(x.nbytes)
+    launch(get_fn(mod_pf, "conv1d_silu_batched"), ((dim + 255) // 256, 1, 1), (256, 1, 1), [
+        dx, dst, dw, do, ctypes.c_uint32(B), ctypes.c_uint32(dim), ctypes.c_uint32(ks), ctypes.c_uint32(dil)
+    ])
+    got, got_st = download(do, (B, dim)), download(dst, (dim, slen))
+    free_dptr(dx, dst, dw, do)
+    err_o = float(np.max(np.abs(got - ref)))
+    err_s = float(np.max(np.abs(got_st - st)))
+    assert err_o < 1e-5 and err_s < 1e-5, f"conv1d_silu_batched err_o={err_o}, err_s={err_s}"
+    print(f"  [PASS] conv1d_silu_batched (B={B}, dil={dil}) err_o={err_o:.2e}, err_s={err_s:.2e}")
+
+
+def test_qsa_subbatch_and_gqa_batched():
+    sub_B, idx_nh, idx_hd, gbudget = 16, 4, 128, 512
+    start_pos = 2199  # crosses threshold: pos=2199 -> ngrp=550 > 512
+    max_seq = start_pos + sub_B
+    max_groups = (max_seq + 3) // 4
+
+    idx_q = rng.standard_normal((sub_B, idx_nh, idx_hd)).astype(np.float32)
+    k_cache = (rng.standard_normal((max_groups, idx_hd)) * 0.2).astype(np.float16)
+
+    dq, dkc = alloc_upload(idx_q), alloc_upload(k_cache)
+    dsc = alloc_empty(sub_B * max_groups * 4)
+    dtop = alloc_empty(sub_B * gbudget * 4)
+
+    launch(get_fn(mod_pf, "qsa_score_groups_subbatch"), (256, 1, 1), (256, 1, 1), [
+        dq, dkc, dsc, ctypes.c_uint32(start_pos), ctypes.c_uint32(sub_B),
+        ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(gbudget), ctypes.c_uint32(max_groups)
+    ])
+    launch(get_fn(mod_pf, "qsa_topk_groups_subbatch"), (sub_B, 1, 1), (256, 1, 1), [
+        dsc, dtop, ctypes.c_uint32(start_pos), ctypes.c_uint32(sub_B),
+        ctypes.c_uint32(gbudget), ctypes.c_uint32(max_groups)
+    ])
+
+    got_sc = download(dsc, (sub_B, max_groups))
+    got_top = download(dtop, (sub_B, gbudget), dtype=np.uint32)
+    free_dptr(dq, dkc, dsc)
+
+    dots = np.einsum("shd,gd->shg", idx_q, k_cache.astype(np.float32))
+    ref_sc = np.sum(np.maximum(dots, 0.0), axis=1) / math.sqrt(idx_hd)
+    for s in range(sub_B):
+        ng = (start_pos + s + 1) >> 2
+        assert np.max(np.abs(got_sc[s, :ng] - ref_sc[s, :ng])) < 1e-4
+        assert np.all(got_top[s] < ng) and len(np.unique(got_top[s])) == gbudget
+        assert np.array_equal(np.sort(got_sc[s, got_top[s]]), np.sort(got_sc[s, :ng])[-gbudget:])
+
+    # Test gqa_attention_q4_sparse_batched using those exact selected groups
+    nh, nkvh, hd = 16, 2, 256
+    q = rng.standard_normal((sub_B, nh, hd)).astype(np.float32)
+    gate = rng.standard_normal((sub_B, nh, hd)).astype(np.float32)
+    k_fp = rng.standard_normal((max_seq, nkvh, hd)).astype(np.float32)
+    v_fp = rng.standard_normal((max_seq, nkvh, hd)).astype(np.float32)
+    kq, ks, kdeq = quantize_q4_0_split(k_fp.reshape(max_seq * nkvh, hd))
+    vq, vs, vdeq = quantize_q4_0_split(v_fp.reshape(max_seq * nkvh, hd))
+    kdeq = kdeq.reshape(max_seq, nkvh, hd)
+    vdeq = vdeq.reshape(max_seq, nkvh, hd)
+
+    ref_out = np.zeros((sub_B, nh, hd), dtype=np.float32)
+    for s in range(sub_B):
+        seq_s = start_pos + s + 1
+        ng = seq_s >> 2
+        sel = np.concatenate([
+            (got_top[s, :, None] * 4 + np.arange(4, dtype=np.uint32)[None, :]).reshape(-1),
+            np.arange(ng * 4, seq_s, dtype=np.uint32),
+        ])
+        for h in range(nh):
+            kvh = h // (nh // nkvh)
+            sc = (kdeq[sel, kvh, :] @ q[s, h]) / math.sqrt(hd)
+            w = np.exp(sc - np.max(sc))
+            w /= np.sum(w)
+            ref_out[s, h] = (w @ vdeq[sel, kvh, :]) * sigmoid(gate[s, h])
+
+    dq_g, dg = alloc_upload(q), alloc_upload(gate)
+    dkq, dks, dvq, dvs = alloc_upload(kq), alloc_upload(ks), alloc_upload(vq), alloc_upload(vs)
+    do = alloc_empty(q.nbytes)
+    launch(get_fn(mod_pf, "gqa_attention_q4_sparse_batched"), (nkvh, sub_B, 1), (32, 8, 1), [
+        dq_g, dg, dkq, dks, dvq, dvs, dtop, do, ctypes.c_uint32(start_pos),
+        ctypes.c_uint32(sub_B), ctypes.c_uint32(nh), ctypes.c_uint32(nkvh),
+        ctypes.c_uint32(hd), ctypes.c_uint32(gbudget)
+    ])
+    got_out = download(do, (sub_B, nh, hd))
+    free_dptr(dtop, dq_g, dg, dkq, dks, dvq, dvs, do)
+    err = float(np.max(np.abs(got_out - ref_out)))
+    assert err < 1e-4, f"gqa_attention_q4_sparse_batched err={err}"
+    print(f"  [PASS] qsa_subbatch + gqa_batched (sub_B={sub_B}, pos={start_pos}) max_err={err:.2e}")
+
+
+def bench_prefill(B: int = 1024):
+    ev0, ev1 = ctypes.c_void_p(), ctypes.c_void_p()
+    lib.cuEventCreate(ctypes.byref(ev0), 0)
+    lib.cuEventCreate(ctypes.byref(ev1), 0)
+
+    def bench_call(fn, gx, gy, bx, by, args, setup=None, iters=20):
+        params = (ctypes.c_void_p * len(args))(*[ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in args])
+        for _ in range(5):
+            if setup:
+                setup()
+            lib.cuLaunchKernel(fn, gx, gy, 1, bx, by, 1, 0, None, params, None)
+        lib.cuCtxSynchronize()
+        lib.cuEventRecord(ev0, None)
+        for _ in range(iters):
+            if setup:
+                setup()
+            lib.cuLaunchKernel(fn, gx, gy, 1, bx, by, 1, 0, None, params, None)
+        lib.cuEventRecord(ev1, None)
+        lib.cuEventSynchronize(ev1)
+        ms = ctypes.c_float()
+        lib.cuEventElapsedTime(ctypes.byref(ms), ev0, ev1)
+        return ms.value / iters
+
+    fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
+    fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
+    fn_bk = get_fn(mod_tc, "moe_bucket_tokens")
+    fn_gu = get_fn(mod_tc, "moe_gate_up_grouped_tc")
+    fn_dn = get_fn(mod_tc, "moe_down_grouped_tc")
+    fn_dpc = get_fn(mod_q4, "deltanet_prefill_chunk")
+
+    # 1. Realistic Qwen4 Linear Layer GEMMs (M=8192,4096,2048; K=2048,4096) + MoE + DeltaNet
+    dx = alloc_empty(B * 8192 * 4)
+    dxq = alloc_empty(B * 8192)
+    dxm = alloc_empty(B * 256 * 8)
+    dwq = alloc_empty(256 * 1024 * 1024)
+    dws = alloc_empty(256 * 1024 * 64 * 2)
+    dy = alloc_empty(B * 8192 * 4)
+    lib.cuMemsetD8_v2(dx, 0, B * 8192 * 4)
+    lib.cuMemsetD8_v2(dwq, 0x88, 256 * 1024 * 1024)
+    lib.cuMemsetD8_v2(dws, 0x3C, 256 * 1024 * 64 * 2)
+    lib.cuMemsetD8_v2(dy, 0, B * 8192 * 4)
+
+    ms_in_qkv = bench_call(fn_gm, 8192 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(8192), ctypes.c_uint32(B), ctypes.c_uint32(64)])
+    ms_in_z   = bench_call(fn_gm, 4096 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(4096), ctypes.c_uint32(B), ctypes.c_uint32(64)])
+    ms_out_p  = bench_call(fn_gm, 2048 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(2048), ctypes.c_uint32(B), ctypes.c_uint32(128)])
+    ms_sh     = 2 * bench_call(fn_gm, 1024 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(1024), ctypes.c_uint32(B), ctypes.c_uint32(64)])
+    ms_hc     = (
+        bench_call(fn_gm, 256 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(256), ctypes.c_uint32(B), ctypes.c_uint32(256)])
+        + bench_call(fn_gm, 8192 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(8192), ctypes.c_uint32(B), ctypes.c_uint32(8)])
+    )
+    ms_q = bench_call(fn_qr, 64, B, 32, 1, [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(64)])
+
+    # 2. MoE grouped B=256
+    exp_ids = np.array([rng.choice(256, size=8, replace=False) for _ in range(B)], dtype=np.uint32)
+    exp_w = np.full((B, 8), 0.125, dtype=np.float32)
+    deids, dew = alloc_upload(exp_ids), alloc_upload(exp_w)
+    doff, dtok, dsw = alloc_empty(257 * 4), alloc_empty(B * 8 * 4), alloc_empty(B * 8 * 4)
+    dact, daxq, daxm = alloc_empty(B * 8 * 512 * 4), alloc_empty(B * 8 * 512), alloc_empty(B * 8 * 16 * 8)
+    launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
+    ms_bk = bench_call(fn_bk, 1, 1, 256, 1, [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
+    ms_mgu = bench_call(fn_gu, 512 // 64, 256, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(256)])
+    ms_mdn = bench_call(fn_dn, 2048 // 64, 256, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(256)])
+
+    # 3. DeltaNet chunk B=256
+    dqkv = alloc_upload(np.zeros((B, 8192), dtype=np.float32))
+    da = alloc_upload(np.zeros((B, 32), dtype=np.float32))
+    db = alloc_upload(np.zeros((B, 32), dtype=np.float32))
+    dalog = alloc_upload(np.zeros(32, dtype=np.float32))
+    ddt = alloc_upload(np.ones(32, dtype=np.float32))
+    dst = alloc_upload(np.zeros((32, 128, 128), dtype=np.float32))
+    dout = alloc_empty(B * 4096 * 4)
+    ms_dpc = bench_call(fn_dpc, 32, 4, 32, 4, [dqkv, da, db, dalog, ddt, dst, dout, ctypes.c_uint32(B), ctypes.c_uint32(16), ctypes.c_uint32(32), ctypes.c_uint32(128)])
+
+    per_layer_ms = ms_in_qkv + ms_in_z + ms_out_p + ms_sh + 2 * ms_hc + 4 * ms_q + ms_bk + ms_mgu + ms_mdn + 0.75 * ms_dpc
+    chunk_ms = 40 * per_layer_ms
+    tps = (B * 1000.0) / chunk_ms
+    print(f"\n=== RTX 3090 Prefill Kernel Micro-Benchmark (B={B} chunk) ===")
+    print(f"  GEMM 8192x2048   : {ms_in_qkv:.3f} ms  ({(B*8192*2048*2 / (ms_in_qkv*1e9)):.2f} TOPS eff)")
+    print(f"  GEMM 4096x2048   : {ms_in_z:.3f} ms")
+    print(f"  GEMM 2048x4096   : {ms_out_p:.3f} ms")
+    print(f"  2x HC Mixers     : {2*ms_hc:.3f} ms")
+    print(f"  MoE (bucket+GU+D): {ms_bk + ms_mgu + ms_mdn:.3f} ms (bk={ms_bk:.3f}, gu={ms_mgu:.3f}, dn={ms_mdn:.3f})")
+    print(f"  DeltaNet B={B}  : {ms_dpc:.3f} ms")
+    print(f"  ----------------------------------------------------")
+    print(f"  Est. 40L B={B}  : {chunk_ms:.2f} ms => {tps:.0f} tok/s (50K TTFT ~ {50000/tps:.1f}s)")
+
+    free_dptr(dx, dxq, dxm, dwq, dws, dy, deids, dew, doff, dtok, dsw, dact, daxq, daxm, dqkv, da, db, dalog, ddt, dst, dout)
+
+
+def test_gemm_f32_and_router_batched():
+    B, M, K = 19, 256, 2048
+    w = (rng.standard_normal((M, K)) * 0.1).astype(np.float32)
+    x = rng.standard_normal((B, K)).astype(np.float32)
+    ref = x @ w.T
+    dw, dx, dy = alloc_upload(w), alloc_upload(x), alloc_empty(B * M * 4)
+    launch(get_fn(mod_pf, "gemm_f32_batched"), ((M + 3) // 4, (B + 7) // 8, 1), (32, 4, 1), [
+        dw, dx, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(K)
+    ])
+    got = download(dy, (B, M))
+    err_g = float(np.max(np.abs(got - ref)))
+
+    topk = 8
+    dids = alloc_empty(B * topk * 4)
+    dew = alloc_empty(B * topk * 4)
+    launch(get_fn(mod_pf, "moe_router_topk_batched"), (B, 1, 1), (256, 1, 1), [
+        dy, dids, dew, ctypes.c_uint32(M), ctypes.c_uint32(topk)
+    ])
+    got_ids = download(dids, (B, topk), dtype=np.uint32)
+    got_w = download(dew, (B, topk))
+    free_dptr(dw, dx, dy, dids, dew)
+
+    ex = np.exp(ref - np.max(ref, axis=1, keepdims=True))
+    probs = ex / np.sum(ex, axis=1, keepdims=True)
+    max_w_err = 0.0
+    for b in range(B):
+        top_ref = np.argsort(-probs[b])[:topk]
+        assert np.array_equal(got_ids[b], top_ref), f"router ids mismatch row {b}: {got_ids[b]} vs {top_ref}"
+        w_ref = probs[b, top_ref] / np.sum(probs[b, top_ref])
+        max_w_err = max(max_w_err, float(np.max(np.abs(got_w[b] - w_ref))))
+    assert err_g < 1e-3 and max_w_err < 1e-5
+    print(f"  [PASS] gemm_f32_batched(B={B}) + moe_router_topk_batched err={err_g:.2e}, w_err={max_w_err:.2e}")
+
+
+if __name__ == "__main__":
+    print("=== Running Qwen4 Prefill Kernel Parity Tests on RTX 3090 ===")
+    test_gemm_q4_0_tc()
+    test_moe_grouped_tc()
+    test_deltanet_prefill_chunk()
+    test_conv1d_silu_batched()
+    test_qsa_subbatch_and_gqa_batched()
+    test_gemm_f32_and_router_batched()
+    print("=== ALL PREFILL KERNEL PARITY TESTS PASSED! ===")
+    bench_prefill(1024)

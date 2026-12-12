@@ -35,7 +35,7 @@ $(BUILD)/cuda_driver.o: cuda_driver.asm cuda_driver.inc $(SHARED)/constants.inc 
 $(BUILD)/bench_gemv.o: bench_gemv.asm cuda_driver.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/qwen4_engine.o: qwen4_engine.asm cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/qwen4_kernels.ptx | $(BUILD)
+$(BUILD)/qwen4_engine.o: qwen4_engine.asm cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/gemm_q4_0_tc.ptx kernels/qwen4_kernels.ptx kernels/qwen4_prefill.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/qwen4_main.o: qwen4_main.asm cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)

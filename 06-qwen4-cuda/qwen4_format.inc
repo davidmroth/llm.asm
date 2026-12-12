@@ -56,6 +56,11 @@
 %define Q4H_OFF_LM_HEAD_WS      168         ; u64 relative to GPU_SLAB: lm_head FP16 scales
 %define Q4H_OFF_PLE_GPU         176         ; u64 relative to GPU_SLAB: PLE GPU projection/conv/norm weights
 %define Q4H_FILE_SIZE           184         ; u64 total .asmbin file size
+%define Q4H_IDX_N_HEADS         192         ; u32 QSA indexer query heads (4)
+%define Q4H_IDX_KV_HEADS        196         ; u32 QSA indexer KV heads (1)
+%define Q4H_IDX_HEAD_DIM        200         ; u32 QSA indexer head_dim (128)
+%define Q4H_IDX_BUDGET          204         ; u32 QSA token budget (2048)
+%define Q4H_IDX_COMPRESS        208         ; u32 QSA compress ratio (4)
 
 ; --- Per-Layer Descriptor (256 bytes, all offsets relative to GPU_SLAB base) ---
 ; Every Q4_0 matrix stores (wq_off, ws_off) as a pair of u64 offsets.
@@ -81,7 +86,7 @@
 ;     A6 = A_log       [32]         (f32)
 ;     A7 = dt_bias     [32]         (f32)
 ;     A8 = norm        [128]        (f32, RMSNormGated)
-;   Full (GQA + QK-Norm + output gate):
+;   Full (GQA + QK-Norm + output gate + QSA Indexer):
 ;     A0 = q_proj      [8192, 2048] (q4)
 ;     A1 = k_proj      [512, 2048]  (q4)
 ;     A2 = v_proj      [512, 2048]  (q4)
@@ -89,6 +94,7 @@
 ;     A4 = o_proj_ws
 ;     A5 = q_norm      [256]        (f32)
 ;     A6 = k_norm      [256]        (f32)
+;     A7 = QSA_IDX_DESC rel offset (or 0 if absent)
 %define LD_ATTN_A0_WQ           56
 %define LD_ATTN_A0_WS           64
 %define LD_ATTN_A1_WQ           72
@@ -141,6 +147,13 @@
 %define FHC_UP_WQ               24          ; q4[8192, 256]
 %define FHC_UP_WS               32
 %define FHC_DESC_SIZE           40
+
+; --- QSA Sparse Indexer Descriptor (32 bytes, at GPU_SLAB + LD_ATTN_A7) ---
+%define QSA_IDX_QK_WQ           0           ; q4[640, 2048]
+%define QSA_IDX_QK_WS           8
+%define QSA_IDX_Q_LN            16          ; f32[128]
+%define QSA_IDX_K_LN            24          ; f32[128]
+%define QSA_IDX_DESC_SIZE       32
 
 ; --- Host-mmap PLE Table Header (512 bytes, separate file qwen4-ple.bin) ---
 %define PLEH_MAGIC              0           ; u32 "PLE4"

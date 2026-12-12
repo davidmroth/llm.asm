@@ -203,6 +203,11 @@ def export_synthetic(out_path: str):
     VOCAB = 512
     PLE_IDX = 1
     EOS_ID = 0
+    IDX_NH = 4
+    IDX_KVH = 1
+    IDX_HD = 64
+    IDX_BUDGET = 64
+    IDX_COMP = 4
 
     def randn(*shape, scale=0.02):
         return (rng.standard_normal(shape) * scale).astype(np.float32)
@@ -278,7 +283,11 @@ def export_synthetic(out_path: str):
                 a3, a4 = slab.write_q4(randn(D, N_HEADS * HEAD_DIM))
                 a5 = slab.write_f32(randn(HEAD_DIM))
                 a6 = slab.write_f32(randn(HEAD_DIM))
-                struct.pack_into("<QQQQQQQQQQ", ld, 56, a0_q, a0_s, a1_q, a1_s, a2_q, a2_s, a3, a4, a5, a6)
+                iqk_q, iqk_s = slab.write_q4(randn((IDX_NH + IDX_KVH) * IDX_HD, D))
+                iqln = slab.write_f32(randn(IDX_HD))
+                ikln = slab.write_f32(randn(IDX_HD))
+                a7 = slab.write_bytes(struct.pack("<QQQQ", iqk_q, iqk_s, iqln, ikln))
+                struct.pack_into("<QQQQQQQQQQQ", ld, 56, a0_q, a0_s, a1_q, a1_s, a2_q, a2_s, a3, a4, a5, a6, a7)
 
             # MLP HC
             mhc_norm = slab.write_f32(randn(HC_D))
@@ -327,7 +336,7 @@ def export_synthetic(out_path: str):
         # Patch header
         hdr = bytearray(Q4_HDR_SIZE)
         struct.pack_into(
-            "<4s24IffIQQQQQQQQQQ",
+            "<4s24IffIQQQQQQQQQQ5I",
             hdr,
             0,
             Q4_MAGIC, Q4_VERSION, D, HC, HC_LR, N_LAYERS, 4,
@@ -338,6 +347,7 @@ def export_synthetic(out_path: str):
             1e-6, 10000000.0, 0,
             off_tok, off_embed, off_gpu_slab, gpu_slab_bytes,
             off_layer_desc, off_final_hc, lm_q, lm_s, off_ple_gpu, file_size,
+            IDX_NH, IDX_KVH, IDX_HD, IDX_BUDGET, IDX_COMP,
         )
         f.seek(0)
         f.write(hdr)
@@ -345,11 +355,81 @@ def export_synthetic(out_path: str):
     print(f"Wrote synthetic Qwen4 .asmbin ({file_size / 1e6:.2f} MB, GPU slab {gpu_slab_bytes / 1e6:.2f} MB) + {ple_path}")
 
 
+def write_qsa_indexer_desc(slab: GpuSlabWriter, reader: SafetensorsReader, lp: str) -> int:
+    """Writes one layer's self_attn.indexer weights + QSA_IDX_DESC to slab; returns rel offset."""
+    iqk_q, iqk_s = slab.write_q4(reader.read_f32(f"{lp}.self_attn.indexer.index_qk_proj.weight"))
+    iqln = slab.write_f32(reader.read_f32(f"{lp}.self_attn.indexer.q_layernorm.weight"))
+    ikln = slab.write_f32(reader.read_f32(f"{lp}.self_attn.indexer.k_layernorm.weight"))
+    return slab.write_bytes(struct.pack("<QQQQ", iqk_q, iqk_s, iqln, ikln))
+
+
+def patch_indexer(model_dir: str, out_path: str):
+    """Fast in-place patch appending QSA indexer weights (~7.4 MB) to an existing .asmbin v3."""
+    t0 = time.time()
+    with open(os.path.join(model_dir, "config.json"), "r", encoding="utf-8") as f:
+        tc = json.load(f)["text_config"]
+    idx_nh = tc.get("indexer_n_heads", 4)
+    idx_kvh = tc.get("indexer_kv_heads", 1)
+    idx_hd = tc.get("indexer_head_dim", 128)
+    idx_budget = tc.get("indexer_budget", 2048)
+    idx_comp = tc.get("indexer_compress_ratio", 4)
+
+    reader = SafetensorsReader(model_dir)
+    with open(out_path, "r+b") as f:
+        hdr = bytearray(f.read(Q4_HDR_SIZE))
+        magic, version = struct.unpack_from("<4sI", hdr, 0)
+        assert magic == Q4_MAGIC and version == Q4_VERSION, "Invalid .asmbin v3 file"
+        n_layers = struct.unpack_from("<I", hdr, 20)[0]
+        off_gpu_slab, gpu_slab_bytes, off_layer_desc = struct.unpack_from("<QQQ", hdr, 128)
+
+        f.seek(off_layer_desc)
+        descs = [bytearray(f.read(LD_SIZE)) for _ in range(n_layers)]
+
+        already_patched = all(
+            struct.unpack_from("<Q", ld, 136)[0] != 0
+            for ld in descs
+            if struct.unpack_from("<I", ld, 0)[0] == 1
+        )
+        hdr_idx = struct.unpack_from("<5I", hdr, 192)
+        if already_patched and hdr_idx[2] == idx_hd:
+            print(f"QSA indexer already present in {out_path}; nothing to do.")
+            return
+
+        f.seek(off_gpu_slab + gpu_slab_bytes)
+        slab = GpuSlabWriter(f, off_gpu_slab)
+        patched_count = 0
+        for L, ld in enumerate(descs):
+            is_full = struct.unpack_from("<I", ld, 0)[0]
+            if is_full != 1:
+                continue
+            if struct.unpack_from("<Q", ld, 136)[0] == 0:
+                a7 = write_qsa_indexer_desc(slab, reader, f"model.language_model.layers.{L}")
+                struct.pack_into("<Q", ld, 136, a7)
+                patched_count += 1
+
+        new_slab_bytes = slab.total_bytes()
+        new_file_size = f.tell()
+
+        f.seek(off_layer_desc)
+        for ld in descs:
+            f.write(ld)
+
+        struct.pack_into("<Q", hdr, 136, new_slab_bytes)
+        struct.pack_into("<Q", hdr, 184, new_file_size)
+        struct.pack_into("<5I", hdr, 192, idx_nh, idx_kvh, idx_hd, idx_budget, idx_comp)
+        f.seek(0)
+        f.write(hdr)
+
+    added_mb = (new_slab_bytes - gpu_slab_bytes) / 1e6
+    print(f"Patched {patched_count} full-attn layers in {time.time() - t0:.2f}s (+{added_mb:.2f} MB -> {new_file_size / 1e9:.2f} GB)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Export Qwen4-35B-A3B to .asmbin v3 (Q4_0) + PLE table")
     ap.add_argument("--model-dir", help="Path to local HuggingFace Qwen4-35B-A3B directory")
     ap.add_argument("--out", required=True, help="Output .asmbin path")
     ap.add_argument("--synthetic", action="store_true", help="Generate tiny synthetic Qwen4 model for unit tests")
+    ap.add_argument("--patch-indexer", action="store_true", help="Patch QSA indexer weights into existing .asmbin v3")
     args = ap.parse_args()
 
     if args.synthetic:
@@ -358,6 +438,10 @@ def main():
 
     if not args.model_dir:
         ap.error("--model-dir is required unless --synthetic is set")
+
+    if args.patch_indexer:
+        patch_indexer(args.model_dir, args.out)
+        return
 
     t0 = time.time()
     cfg_path = os.path.join(args.model_dir, "config.json")
@@ -390,6 +474,11 @@ def main():
     EOS_ID = tc["eos_token_id"] if isinstance(tc["eos_token_id"], int) else tc["eos_token_id"][0]
     RMS_EPS = float(tc["rms_norm_eps"])
     ROPE_THETA = float(tc["rope_parameters"]["rope_theta"])
+    IDX_NH = tc.get("indexer_n_heads", 4)
+    IDX_KVH = tc.get("indexer_kv_heads", 1)
+    IDX_HD = tc.get("indexer_head_dim", 128)
+    IDX_BUDGET = tc.get("indexer_budget", 2048)
+    IDX_COMP = tc.get("indexer_compress_ratio", 4)
 
     reader = SafetensorsReader(args.model_dir)
 
@@ -475,7 +564,8 @@ def main():
                 a3, a4 = slab.write_q4(reader.read_f32(f"{lp}.self_attn.o_proj.weight"))
                 a5 = slab.write_f32(reader.read_f32(f"{lp}.self_attn.q_norm.weight"))
                 a6 = slab.write_f32(reader.read_f32(f"{lp}.self_attn.k_norm.weight"))
-                struct.pack_into("<QQQQQQQQQQ", ld, 56, a0_q, a0_s, a1_q, a1_s, a2_q, a2_s, a3, a4, a5, a6)
+                a7 = write_qsa_indexer_desc(slab, reader, lp)
+                struct.pack_into("<QQQQQQQQQQQ", ld, 56, a0_q, a0_s, a1_q, a1_s, a2_q, a2_s, a3, a4, a5, a6, a7)
 
             mhc_norm = slab.write_f32(reader.read_f32(f"{lp}.mlp_hyper_connection.hc_norm.weight"))
             mhc_dn_q, mhc_dn_s = slab.write_q4(reader.read_f32(f"{lp}.mlp_hyper_connection.input_mix_weight_down.weight"))
@@ -523,7 +613,7 @@ def main():
 
         hdr = bytearray(Q4_HDR_SIZE)
         struct.pack_into(
-            "<4s24IffIQQQQQQQQQQ",
+            "<4s24IffIQQQQQQQQQQ5I",
             hdr,
             0,
             Q4_MAGIC, Q4_VERSION, D, HC, HC_LR, N_LAYERS, FULL_INT,
@@ -534,6 +624,7 @@ def main():
             RMS_EPS, ROPE_THETA, 0,
             off_tok, off_embed, off_gpu_slab, gpu_slab_bytes,
             off_layer_desc, off_final_hc, lm_q, lm_s, off_ple_gpu, file_size,
+            IDX_NH, IDX_KVH, IDX_HD, IDX_BUDGET, IDX_COMP,
         )
         f.seek(0)
         f.write(hdr)

@@ -24,12 +24,14 @@ extern cuModuleGetFunction
 extern cuMemAlloc_v2
 extern cuMemFree_v2
 extern cuMemsetD8_v2
+extern cuMemsetD8Async
 extern cuMemHostRegister_v2
 extern cuMemcpyHtoD_v2
 extern cuMemcpyDtoH_v2
 extern cuMemcpyHtoDAsync_v2
 extern cuMemcpyDtoHAsync_v2
 extern cuLaunchKernel
+extern cuLaunchCooperativeKernel
 extern cuCtxSynchronize
 extern cuStreamCreate
 extern cuStreamSynchronize
@@ -53,12 +55,14 @@ op_cuModuleGetFn:   db "cuModuleGetFunction", 0
 op_cuMemAlloc:      db "cuMemAlloc_v2", 0
 op_cuMemFree:       db "cuMemFree_v2", 0
 op_cuMemsetD8:      db "cuMemsetD8_v2", 0
+op_cuMemsetD8A:     db "cuMemsetD8Async", 0
 op_cuHostReg:       db "cuMemHostRegister_v2", 0
 op_cuMemcpyHtoD:    db "cuMemcpyHtoD_v2", 0
 op_cuMemcpyDtoH:    db "cuMemcpyDtoH_v2", 0
 op_cuMemcpyHtoDA:   db "cuMemcpyHtoDAsync_v2", 0
 op_cuMemcpyDtoHA:   db "cuMemcpyDtoHAsync_v2", 0
 op_cuLaunchKernel:  db "cuLaunchKernel", 0
+op_cuLaunchCoop:    db "cuLaunchCooperativeKernel", 0
 op_cuCtxSync:       db "cuCtxSynchronize", 0
 op_cuStreamCreate:  db "cuStreamCreate", 0
 op_cuStreamSync:    db "cuStreamSynchronize", 0
@@ -83,12 +87,14 @@ global cuda_load_ptx_kernel
 global cuda_alloc
 global cuda_free
 global cuda_memset_zero
+global cuda_memset_zero_async
 global cuda_host_register
 global cuda_htod
 global cuda_dtoh
 global cuda_htod_async
 global cuda_dtoh_async
 global cuda_launch
+global cuda_launch_coop
 global cuda_sync
 global cuda_stream_create
 global cuda_stream_sync
@@ -247,6 +253,21 @@ cuda_memset_zero:
     call    cuMemsetD8_v2 wrt ..plt
     mov     edi, eax
     lea     rsi, [rel op_cuMemsetD8]
+    call    cuda_check_or_die
+    add     rsp, 8
+    ret
+
+; ----------------------------------------------------------------------------
+; void cuda_memset_zero_async(CUdeviceptr dptr, uint64 bytes, CUstream stream)
+; ----------------------------------------------------------------------------
+cuda_memset_zero_async:
+    sub     rsp, 8
+    mov     rcx, rdx            ; hStream
+    mov     rdx, rsi            ; N bytes
+    xor     esi, esi            ; uc = 0
+    call    cuMemsetD8Async wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_cuMemsetD8A]
     call    cuda_check_or_die
     add     rsp, 8
     ret
@@ -429,6 +450,40 @@ cuda_launch:
 
     mov     edi, eax
     lea     rsi, [rel op_cuLaunchKernel]
+    call    cuda_check_or_die
+
+    add     rsp, 48
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void cuda_launch_coop(CUfunction fn, const LaunchConfig *cfg)
+; Cooperative grid launch via cuLaunchCooperativeKernel (supports grid sync).
+; ----------------------------------------------------------------------------
+cuda_launch_coop:
+    push    rbx
+    mov     rbx, rsi            ; cfg
+    sub     rsp, 48             ; 4 stack args (32B) + 16B alignment
+
+    mov     eax, [rbx + LAUNCH_BLOCK_Z]
+    mov     [rsp + 0], rax
+    mov     eax, [rbx + LAUNCH_SHARED_BYTES]
+    mov     [rsp + 8], rax
+    mov     rax, [rbx + LAUNCH_STREAM]
+    mov     [rsp + 16], rax     ; hStream
+    mov     rax, [rbx + LAUNCH_PARAMS_PTR]
+    mov     [rsp + 24], rax     ; kernelParams
+
+    ; Register args 1..6 (rdi already holds fn)
+    mov     esi, [rbx + LAUNCH_GRID_X]
+    mov     edx, [rbx + LAUNCH_GRID_Y]
+    mov     ecx, [rbx + LAUNCH_GRID_Z]
+    mov     r8d, [rbx + LAUNCH_BLOCK_X]
+    mov     r9d, [rbx + LAUNCH_BLOCK_Y]
+    call    cuLaunchCooperativeKernel wrt ..plt
+
+    mov     edi, eax
+    lea     rsi, [rel op_cuLaunchCoop]
     call    cuda_check_or_die
 
     add     rsp, 48

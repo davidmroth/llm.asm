@@ -1,0 +1,1195 @@
+.version 7.5
+.target sm_86
+.address_size 64
+
+// ============================================================================
+// gemm_q4_0_tc.ptx -- Ampere sm_86 INT8 Tensor-Core Q4_0 x Q8_0 Kernels (v2)
+// Pure ASCII PTX (no nvcc, JIT-compiled by libcuda.so.1)
+// Optimizations:
+//   - K8 shared-memory staging with coalesced 128B (v4.u32) global weight loads
+//   - N=32 tiling (4x m16n8k32 weight reuse) for GEMM, MoE Gate/Up, and MoE Down
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. quantize_q8_0_rowmajor
+//    Quantizes X[B, nb * 32] (FP32) -> Xq[B, nb, 32] (row-major s8)
+//                                   + Xmeta[B, nb, 2] (f32 sx, xbias)
+//    gridDim = (nb, B, 1), blockDim = (32, 1, 1)
+// ----------------------------------------------------------------------------
+.visible .entry quantize_q8_0_rowmajor(
+    .param .u64 p_x,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta,
+    .param .u32 p_B,
+    .param .u32 p_nb
+)
+{
+    .reg .pred %p<3>;
+    .reg .u32  %lane, %blk, %tok, %B, %nb;
+    .reg .s32  %q, %qsum, %qtmp;
+    .reg .u64  %px, %pxq, %pxm, %blk_idx, %off64, %addr;
+    .reg .f32  %xf, %amax, %tmp, %sx, %inv_sx, %ax, %qsumf, %xbias;
+
+    ld.param.u64 %px,  [p_x];
+    ld.param.u64 %pxq, [p_xq];
+    ld.param.u64 %pxm, [p_xmeta];
+    ld.param.u32 %B,   [p_B];
+    ld.param.u32 %nb,  [p_nb];
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %blk,  %ctaid.x;
+    mov.u32 %tok,  %ctaid.y;
+
+    setp.ge.u32 %p0, %tok, %B;
+    @%p0 bra QR_DONE;
+
+    mul.wide.u32 %blk_idx, %tok, %nb;
+    cvt.u64.u32 %off64, %blk;
+    add.u64 %blk_idx, %blk_idx, %off64;
+
+    shl.b64 %off64, %blk_idx, 5;
+    cvt.u64.u32 %addr, %lane;
+    add.u64 %off64, %off64, %addr;
+    shl.b64 %addr, %off64, 2;
+    add.u64 %addr, %px, %addr;
+    ld.global.f32 %xf, [%addr];
+
+    abs.f32 %amax, %xf;
+    shfl.sync.bfly.b32 %tmp, %amax, 16, 31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 8,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 4,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 2,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    shfl.sync.bfly.b32 %tmp, %amax, 1,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+
+    div.rn.f32 %sx, %amax, 0f42FE0000;
+    setp.gt.f32 %p1, %amax, 0f00000000;
+    div.rn.f32 %inv_sx, 0f42FE0000, %amax;
+    selp.f32 %inv_sx, %inv_sx, 0f00000000, %p1;
+
+    mul.rn.f32 %ax, %xf, %inv_sx;
+    cvt.rni.s32.f32 %q, %ax;
+
+    add.u64 %addr, %pxq, %off64;
+    st.global.s8 [%addr], %q;
+
+    mov.s32 %qsum, %q;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 16, 31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 8,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 4,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 2,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+    shfl.sync.bfly.b32 %qtmp, %qsum, 1,  31, 0xffffffff; add.s32 %qsum, %qsum, %qtmp;
+
+    setp.ne.u32 %p2, %lane, 0;
+    @%p2 bra QR_DONE;
+
+    cvt.rn.f32.s32 %qsumf, %qsum;
+    mul.rn.f32 %xbias, %qsumf, %sx;
+    mul.rn.f32 %xbias, %xbias, 0fC1000000;
+
+    shl.b64 %off64, %blk_idx, 3;
+    add.u64 %addr, %pxm, %off64;
+    st.global.v2.f32 [%addr], {%sx, %xbias};
+
+QR_DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 2. gemm_q4_0_tc
+//    Computes Y[B, M] = X[B, K] * W_q4[M, K]^T via INT8 Tensor Cores (m16n8k32)
+//    Stages 8 K-blocks (K=256) per warp via coalesced v4.u32 into SMEM,
+//    and reuses weights across up to 4 N-subtiles (N=32 tokens).
+//    gridDim = ((M + 63) / 64, (B + 31) / 32, 1), blockDim = (32, 4, 1)
+// ----------------------------------------------------------------------------
+.visible .entry gemm_q4_0_tc(
+    .param .u64 p_wq,
+    .param .u64 p_ws,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta,
+    .param .u64 p_y,
+    .param .u32 p_m,
+    .param .u32 p_B,
+    .param .u32 p_nb
+)
+{
+    .shared .align 16 .u32 smem_wq[2048]; // 4 warps x 16 rows x 8 K-blks x 4 u32
+    .shared .align 16 .b16 smem_ws[512];  // 4 warps x 16 rows x 8 scales
+    .reg .pred %pr0, %pr1, %pb<4>, %pc<8>, %pns<4>, %plp, %pk, %prg;
+    .reg .u32  %lane, %warp, %gid, %tid4, %r_sub, %k_sub, %m_base, %n_base, %row0, %row1;
+    .reg .u32  %M, %B, %nb, %blk_base, %kb, %blk, %rg, %rloc, %rglob, %hw, %t0, %t1, %t2, %t3;
+    .reg .u32  %sptr_wq, %sptr_ws, %wwq_base, %wws_base, %off_s;
+    .reg .u32  %w0, %w1, %w2, %w3;
+    .reg .u32  %n_b0, %n_b1, %n_b2, %n_b3, %c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7;
+    .reg .b32  %a0, %a1, %a2, %a3, %b0, %b1;
+    .reg .s32  %d0, %d1, %d2, %d3, %z0, %z1, %z2, %z3;
+    .reg .u64  %wq_base, %ws_base, %xq_base, %xm_base, %y_base;
+    .reg .u64  %tb0, %tb1, %tb2, %tb3, %mc0, %mc1, %mc2, %mc3, %mc4, %mc5, %mc6, %mc7;
+    .reg .u64  %off64, %off_nb4, %addr;
+    .reg .b16  %sh;
+    .reg .f32  %sw0, %sw1, %sx0, %xb0, %sx1, %xb1, %fval;
+    .reg .f32  %acc<16>;
+
+    ld.param.u64 %wq_base, [p_wq];
+    ld.param.u64 %ws_base, [p_ws];
+    ld.param.u64 %xq_base, [p_xq];
+    ld.param.u64 %xm_base, [p_xmeta];
+    ld.param.u64 %y_base,  [p_y];
+    ld.param.u32 %M,       [p_m];
+    ld.param.u32 %B,       [p_B];
+    ld.param.u32 %nb,      [p_nb];
+
+    mov.u32 %lane,  %tid.x;
+    mov.u32 %warp,  %tid.y;
+    shr.b32 %gid,   %lane, 2;
+    and.b32 %tid4,  %lane, 3;
+    shr.b32 %r_sub, %lane, 3;
+    and.b32 %k_sub, %lane, 7;
+
+    mov.u32 %m_base, %ctaid.x;
+    shl.b32 %m_base, %m_base, 6;
+    shl.b32 %t0,     %warp, 4;
+    add.u32 %m_base, %m_base, %t0;
+
+    setp.ge.u32 %pr0, %m_base, %M;
+    @%pr0 bra GTC_DONE;
+
+    mov.u32 %n_base, %ctaid.y;
+    shl.b32 %n_base, %n_base, 5;
+    setp.ge.u32 %pns0, %n_base, %B;
+    @%pns0 bra GTC_DONE;
+
+    // Warp-uniform N-subtile active flags
+    add.u32 %t0, %n_base, 8;  setp.lt.u32 %pns1, %t0, %B;
+    add.u32 %t0, %n_base, 16; setp.lt.u32 %pns2, %t0, %B;
+    add.u32 %t0, %n_base, 24; setp.lt.u32 %pns3, %t0, %B;
+
+    add.u32 %row0, %m_base, %gid;
+    add.u32 %row1, %row0, 8;
+    setp.lt.u32 %pr0, %row0, %M;
+    setp.lt.u32 %pr1, %row1, %M;
+
+    shl.b32 %wwq_base, %warp, 11; // warp * 2048 bytes
+    shl.b32 %wws_base, %warp, 8;  // warp * 256 bytes
+
+    add.u32 %n_b0, %n_base, %gid;
+    add.u32 %n_b1, %n_b0, 8;
+    add.u32 %n_b2, %n_b0, 16;
+    add.u32 %n_b3, %n_b0, 24;
+    setp.lt.u32 %pb0, %n_b0, %B; setp.lt.u32 %pb1, %n_b1, %B;
+    setp.lt.u32 %pb2, %n_b2, %B; setp.lt.u32 %pb3, %n_b3, %B;
+
+    mul.wide.u32 %tb0, %n_b0, %nb; mul.wide.u32 %tb1, %n_b1, %nb;
+    mul.wide.u32 %tb2, %n_b2, %nb; mul.wide.u32 %tb3, %n_b3, %nb;
+
+    shl.b32 %t0, %tid4, 1;
+    add.u32 %c0, %n_base, %t0; add.u32 %c1, %c0, 1;
+    add.u32 %c2, %c0, 8;       add.u32 %c3, %c0, 9;
+    add.u32 %c4, %c0, 16;      add.u32 %c5, %c0, 17;
+    add.u32 %c6, %c0, 24;      add.u32 %c7, %c0, 25;
+
+    setp.lt.u32 %pc0, %c0, %B; setp.lt.u32 %pc1, %c1, %B;
+    setp.lt.u32 %pc2, %c2, %B; setp.lt.u32 %pc3, %c3, %B;
+    setp.lt.u32 %pc4, %c4, %B; setp.lt.u32 %pc5, %c5, %B;
+    setp.lt.u32 %pc6, %c6, %B; setp.lt.u32 %pc7, %c7, %B;
+
+    mul.wide.u32 %mc0, %c0, %nb; mul.wide.u32 %mc1, %c1, %nb;
+    mul.wide.u32 %mc2, %c2, %nb; mul.wide.u32 %mc3, %c3, %nb;
+    mul.wide.u32 %mc4, %c4, %nb; mul.wide.u32 %mc5, %c5, %nb;
+    mul.wide.u32 %mc6, %c6, %nb; mul.wide.u32 %mc7, %c7, %nb;
+
+    shl.b32 %t0, %tid4, 2;
+    cvt.u64.u32 %off_nb4, %t0;
+
+    mov.s32 %z0, 0; mov.s32 %z1, 0; mov.s32 %z2, 0; mov.s32 %z3, 0;
+    mov.f32 %acc0, 0f00000000;  mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;  mov.f32 %acc3, 0f00000000;
+    mov.f32 %acc4, 0f00000000;  mov.f32 %acc5, 0f00000000;
+    mov.f32 %acc6, 0f00000000;  mov.f32 %acc7, 0f00000000;
+    mov.f32 %acc8, 0f00000000;  mov.f32 %acc9, 0f00000000;
+    mov.f32 %acc10, 0f00000000; mov.f32 %acc11, 0f00000000;
+    mov.f32 %acc12, 0f00000000; mov.f32 %acc13, 0f00000000;
+    mov.f32 %acc14, 0f00000000; mov.f32 %acc15, 0f00000000;
+
+    mov.u32 %blk_base, 0;
+
+GTC_OUTER:
+    setp.ge.u32 %plp, %blk_base, %nb;
+    @%plp bra GTC_STORE;
+
+    // 1. Coalesced K8 global->shared load for 16 rows x 8 K-blocks
+    add.u32 %blk, %blk_base, %k_sub;
+    setp.lt.u32 %pk, %blk, %nb;
+    mov.u32 %rg, 0;
+GTC_STG_LP:
+    shl.b32 %t0, %rg, 2;
+    add.u32 %rloc, %t0, %r_sub;
+    add.u32 %rglob, %m_base, %rloc;
+    setp.lt.u32 %prg, %rglob, %M;
+    and.pred %prg, %prg, %pk;
+
+    mov.u32 %w0, 0; mov.u32 %w1, 0; mov.u32 %w2, 0; mov.u32 %w3, 0;
+    mov.b16 %sh, 0;
+    @!%prg bra GTC_STG_SMEM;
+    mul.wide.u32 %off64, %rglob, %nb;
+    cvt.u64.u32 %addr, %blk;
+    add.u64 %off64, %off64, %addr;
+    shl.b64 %addr, %off64, 4; add.u64 %addr, %wq_base, %addr;
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+    shl.b64 %addr, %off64, 1; add.u64 %addr, %ws_base, %addr;
+    ld.global.nc.b16 %sh, [%addr];
+
+GTC_STG_SMEM:
+    shl.b32 %t0, %rloc, 7;
+    shl.b32 %t1, %k_sub, 4;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_wq, smem_wq; add.u32 %sptr_wq, %sptr_wq, %off_s;
+    st.shared.v4.u32 [%sptr_wq], {%w0, %w1, %w2, %w3};
+
+    shl.b32 %t0, %rloc, 4;
+    shl.b32 %t1, %k_sub, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_ws; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    st.shared.b16 [%sptr_ws], %sh;
+
+    add.u32 %rg, %rg, 1;
+    setp.lt.u32 %prg, %rg, 4;
+    @%prg bra GTC_STG_LP;
+
+    bar.warp.sync 0xffffffff;
+
+    // 2. Inner loop over kb = 0..7 in shared memory
+    mov.u32 %kb, 0;
+GTC_KB:
+    add.u32 %blk, %blk_base, %kb;
+    setp.ge.u32 %pk, %blk, %nb;
+    @%pk bra GTC_OUTER_NEXT;
+
+    shl.b32 %t0, %gid, 4; shl.b32 %t1, %kb, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_ws; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    ld.shared.b16 %sh, [%sptr_ws + 0];   cvt.f32.f16 %sw0, %sh;
+    ld.shared.b16 %sh, [%sptr_ws + 128]; cvt.f32.f16 %sw1, %sh;
+
+    shl.b32 %t0, %gid, 7; shl.b32 %t1, %kb, 4; shl.b32 %t2, %tid4, 1;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1; add.u32 %off_s, %off_s, %t2;
+    mov.u32 %sptr_wq, smem_wq; add.u32 %sptr_wq, %sptr_wq, %off_s;
+
+    ld.shared.u16 %hw, [%sptr_wq + 0];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00;
+    shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a0, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a0, %a0, %t2;
+
+    ld.shared.u16 %hw, [%sptr_wq + 1024];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00;
+    shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a1, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a1, %a1, %t2;
+
+    ld.shared.u16 %hw, [%sptr_wq + 8];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00;
+    shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a2, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a2, %a2, %t2;
+
+    ld.shared.u16 %hw, [%sptr_wq + 1032];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00;
+    shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a3, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a3, %a3, %t2;
+
+    cvt.u64.u32 %off64, %blk;
+
+    // --- Subtile 0 ---
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb0 add.u64 %addr, %tb0, %off64; @%pb0 shl.b64 %addr, %addr, 5; @%pb0 add.u64 %addr, %addr, %xq_base; @%pb0 add.u64 %addr, %addr, %off_nb4;
+    @%pb0 ld.global.nc.u32 %b0, [%addr + 0]; @%pb0 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc0 add.u64 %addr, %mc0, %off64; @%pc0 shl.b64 %addr, %addr, 3; @%pc0 add.u64 %addr, %xm_base, %addr; @%pc0 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc1 add.u64 %addr, %mc1, %off64; @%pc1 shl.b64 %addr, %addr, 3; @%pc1 add.u64 %addr, %xm_base, %addr; @%pc1 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc0, %fval, %sw0, %acc0;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc1, %fval, %sw0, %acc1;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc2, %fval, %sw1, %acc2;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc3, %fval, %sw1, %acc3;
+
+    // --- Subtile 1 ---
+    @!%pns1 bra GTC_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb1 add.u64 %addr, %tb1, %off64; @%pb1 shl.b64 %addr, %addr, 5; @%pb1 add.u64 %addr, %addr, %xq_base; @%pb1 add.u64 %addr, %addr, %off_nb4;
+    @%pb1 ld.global.nc.u32 %b0, [%addr + 0]; @%pb1 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc2 add.u64 %addr, %mc2, %off64; @%pc2 shl.b64 %addr, %addr, 3; @%pc2 add.u64 %addr, %xm_base, %addr; @%pc2 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc3 add.u64 %addr, %mc3, %off64; @%pc3 shl.b64 %addr, %addr, 3; @%pc3 add.u64 %addr, %xm_base, %addr; @%pc3 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc4, %fval, %sw0, %acc4;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc5, %fval, %sw0, %acc5;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc6, %fval, %sw1, %acc6;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc7, %fval, %sw1, %acc7;
+
+    // --- Subtile 2 ---
+    @!%pns2 bra GTC_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb2 add.u64 %addr, %tb2, %off64; @%pb2 shl.b64 %addr, %addr, 5; @%pb2 add.u64 %addr, %addr, %xq_base; @%pb2 add.u64 %addr, %addr, %off_nb4;
+    @%pb2 ld.global.nc.u32 %b0, [%addr + 0]; @%pb2 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc4 add.u64 %addr, %mc4, %off64; @%pc4 shl.b64 %addr, %addr, 3; @%pc4 add.u64 %addr, %xm_base, %addr; @%pc4 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc5 add.u64 %addr, %mc5, %off64; @%pc5 shl.b64 %addr, %addr, 3; @%pc5 add.u64 %addr, %xm_base, %addr; @%pc5 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc8,  %fval, %sw0, %acc8;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc9,  %fval, %sw0, %acc9;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc10, %fval, %sw1, %acc10;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc11, %fval, %sw1, %acc11;
+
+    // --- Subtile 3 ---
+    @!%pns3 bra GTC_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb3 add.u64 %addr, %tb3, %off64; @%pb3 shl.b64 %addr, %addr, 5; @%pb3 add.u64 %addr, %addr, %xq_base; @%pb3 add.u64 %addr, %addr, %off_nb4;
+    @%pb3 ld.global.nc.u32 %b0, [%addr + 0]; @%pb3 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc6 add.u64 %addr, %mc6, %off64; @%pc6 shl.b64 %addr, %addr, 3; @%pc6 add.u64 %addr, %xm_base, %addr; @%pc6 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc7 add.u64 %addr, %mc7, %off64; @%pc7 shl.b64 %addr, %addr, 3; @%pc7 add.u64 %addr, %xm_base, %addr; @%pc7 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc12, %fval, %sw0, %acc12;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc13, %fval, %sw0, %acc13;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc14, %fval, %sw1, %acc14;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc15, %fval, %sw1, %acc15;
+
+GTC_KB_NEXT:
+    add.u32 %kb, %kb, 1;
+    setp.lt.u32 %pk, %kb, 8;
+    @%pk bra GTC_KB;
+
+GTC_OUTER_NEXT:
+    add.u32 %blk_base, %blk_base, 8;
+    bra GTC_OUTER;
+
+GTC_STORE:
+    @!%pr0 bra GTC_STR_R1;
+    @%pc0 mad.lo.u32 %t0, %c0, %M, %row0; @%pc0 cvt.u64.u32 %off64, %t0; @%pc0 shl.b64 %off64, %off64, 2; @%pc0 add.u64 %addr, %y_base, %off64; @%pc0 st.global.f32 [%addr], %acc0;
+    @%pc1 mad.lo.u32 %t0, %c1, %M, %row0; @%pc1 cvt.u64.u32 %off64, %t0; @%pc1 shl.b64 %off64, %off64, 2; @%pc1 add.u64 %addr, %y_base, %off64; @%pc1 st.global.f32 [%addr], %acc1;
+    @%pc2 mad.lo.u32 %t0, %c2, %M, %row0; @%pc2 cvt.u64.u32 %off64, %t0; @%pc2 shl.b64 %off64, %off64, 2; @%pc2 add.u64 %addr, %y_base, %off64; @%pc2 st.global.f32 [%addr], %acc4;
+    @%pc3 mad.lo.u32 %t0, %c3, %M, %row0; @%pc3 cvt.u64.u32 %off64, %t0; @%pc3 shl.b64 %off64, %off64, 2; @%pc3 add.u64 %addr, %y_base, %off64; @%pc3 st.global.f32 [%addr], %acc5;
+    @%pc4 mad.lo.u32 %t0, %c4, %M, %row0; @%pc4 cvt.u64.u32 %off64, %t0; @%pc4 shl.b64 %off64, %off64, 2; @%pc4 add.u64 %addr, %y_base, %off64; @%pc4 st.global.f32 [%addr], %acc8;
+    @%pc5 mad.lo.u32 %t0, %c5, %M, %row0; @%pc5 cvt.u64.u32 %off64, %t0; @%pc5 shl.b64 %off64, %off64, 2; @%pc5 add.u64 %addr, %y_base, %off64; @%pc5 st.global.f32 [%addr], %acc9;
+    @%pc6 mad.lo.u32 %t0, %c6, %M, %row0; @%pc6 cvt.u64.u32 %off64, %t0; @%pc6 shl.b64 %off64, %off64, 2; @%pc6 add.u64 %addr, %y_base, %off64; @%pc6 st.global.f32 [%addr], %acc12;
+    @%pc7 mad.lo.u32 %t0, %c7, %M, %row0; @%pc7 cvt.u64.u32 %off64, %t0; @%pc7 shl.b64 %off64, %off64, 2; @%pc7 add.u64 %addr, %y_base, %off64; @%pc7 st.global.f32 [%addr], %acc13;
+
+GTC_STR_R1:
+    @!%pr1 bra GTC_DONE;
+    @%pc0 mad.lo.u32 %t0, %c0, %M, %row1; @%pc0 cvt.u64.u32 %off64, %t0; @%pc0 shl.b64 %off64, %off64, 2; @%pc0 add.u64 %addr, %y_base, %off64; @%pc0 st.global.f32 [%addr], %acc2;
+    @%pc1 mad.lo.u32 %t0, %c1, %M, %row1; @%pc1 cvt.u64.u32 %off64, %t0; @%pc1 shl.b64 %off64, %off64, 2; @%pc1 add.u64 %addr, %y_base, %off64; @%pc1 st.global.f32 [%addr], %acc3;
+    @%pc2 mad.lo.u32 %t0, %c2, %M, %row1; @%pc2 cvt.u64.u32 %off64, %t0; @%pc2 shl.b64 %off64, %off64, 2; @%pc2 add.u64 %addr, %y_base, %off64; @%pc2 st.global.f32 [%addr], %acc6;
+    @%pc3 mad.lo.u32 %t0, %c3, %M, %row1; @%pc3 cvt.u64.u32 %off64, %t0; @%pc3 shl.b64 %off64, %off64, 2; @%pc3 add.u64 %addr, %y_base, %off64; @%pc3 st.global.f32 [%addr], %acc7;
+    @%pc4 mad.lo.u32 %t0, %c4, %M, %row1; @%pc4 cvt.u64.u32 %off64, %t0; @%pc4 shl.b64 %off64, %off64, 2; @%pc4 add.u64 %addr, %y_base, %off64; @%pc4 st.global.f32 [%addr], %acc10;
+    @%pc5 mad.lo.u32 %t0, %c5, %M, %row1; @%pc5 cvt.u64.u32 %off64, %t0; @%pc5 shl.b64 %off64, %off64, 2; @%pc5 add.u64 %addr, %y_base, %off64; @%pc5 st.global.f32 [%addr], %acc11;
+    @%pc6 mad.lo.u32 %t0, %c6, %M, %row1; @%pc6 cvt.u64.u32 %off64, %t0; @%pc6 shl.b64 %off64, %off64, 2; @%pc6 add.u64 %addr, %y_base, %off64; @%pc6 st.global.f32 [%addr], %acc14;
+    @%pc7 mad.lo.u32 %t0, %c7, %M, %row1; @%pc7 cvt.u64.u32 %off64, %t0; @%pc7 shl.b64 %off64, %off64, 2; @%pc7 add.u64 %addr, %y_base, %off64; @%pc7 st.global.f32 [%addr], %acc15;
+
+GTC_DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 3. moe_bucket_tokens
+//    Groups B * topk expert assignments by expert_id (0..nexp-1, nexp <= 256).
+//    gridDim = (1, 1, 1), blockDim = (256, 1, 1)
+// ----------------------------------------------------------------------------
+.visible .entry moe_bucket_tokens(
+    .param .u64 p_exp_ids,
+    .param .u64 p_exp_w,
+    .param .u64 p_offsets,
+    .param .u64 p_tok_idx,
+    .param .u64 p_sorted_w,
+    .param .u32 p_B,
+    .param .u32 p_topk,
+    .param .u32 p_nexp
+)
+{
+    .shared .u32 scount[256];
+    .shared .u32 soff[256];
+    .reg .pred %p<4>;
+    .reg .u32  %tx, %B, %topk, %nexp, %ntot, %i, %eid, %tok, %slot, %sum, %c, %z, %sptr, %idx;
+    .reg .u64  %pids, %pw, %poff, %ptok, %psw, %off64, %addr;
+    .reg .f32  %w;
+
+    ld.param.u64 %pids, [p_exp_ids];
+    ld.param.u64 %pw,   [p_exp_w];
+    ld.param.u64 %poff, [p_offsets];
+    ld.param.u64 %ptok, [p_tok_idx];
+    ld.param.u64 %psw,  [p_sorted_w];
+    ld.param.u32 %B,    [p_B];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.u32 %nexp, [p_nexp];
+
+    mov.u32 %tx, %tid.x;
+    mul.lo.u32 %ntot, %B, %topk;
+    mov.u32 %z, 0;
+
+    shl.b32 %idx, %tx, 2;
+    mov.u32 %sptr, scount; add.u32 %sptr, %sptr, %idx;
+    st.shared.u32 [%sptr], %z;
+    bar.sync 0;
+
+    mov.u32 %i, %tx;
+MB_CNT:
+    setp.ge.u32 %p0, %i, %ntot;
+    @%p0 bra MB_CNT_SYNC;
+    cvt.u64.u32 %off64, %i; shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %pids, %off64; ld.global.u32 %eid, [%addr];
+    shl.b32 %idx, %eid, 2;
+    mov.u32 %sptr, scount; add.u32 %sptr, %sptr, %idx;
+    atom.shared.add.u32 %slot, [%sptr], 1;
+    add.u32 %i, %i, 256;
+    bra MB_CNT;
+
+MB_CNT_SYNC:
+    bar.sync 0;
+
+    setp.ne.u32 %p1, %tx, 0;
+    @%p1 bra MB_SCAN_SYNC;
+
+    mov.u32 %sum, 0;
+    mov.u32 %i, 0;
+MB_SCAN:
+    setp.ge.u32 %p2, %i, %nexp;
+    @%p2 bra MB_SCAN_END;
+    shl.b32 %idx, %i, 2;
+    mov.u32 %sptr, scount; add.u32 %sptr, %sptr, %idx; ld.shared.u32 %c, [%sptr];
+    mov.u32 %sptr, soff;   add.u32 %sptr, %sptr, %idx; st.shared.u32 [%sptr], %sum;
+    cvt.u64.u32 %off64, %idx; add.u64 %addr, %poff, %off64; st.global.u32 [%addr], %sum;
+    add.u32 %sum, %sum, %c;
+    add.u32 %i, %i, 1;
+    bra MB_SCAN;
+
+MB_SCAN_END:
+    cvt.u64.u32 %off64, %nexp; shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %poff, %off64; st.global.u32 [%addr], %ntot;
+
+MB_SCAN_SYNC:
+    bar.sync 0;
+
+    mov.u32 %i, %tx;
+MB_SCAT:
+    setp.ge.u32 %p3, %i, %ntot;
+    @%p3 bra MB_DONE;
+    cvt.u64.u32 %off64, %i; shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %pids, %off64; ld.global.u32 %eid, [%addr];
+    add.u64 %addr, %pw,   %off64; ld.global.f32 %w,   [%addr];
+
+    div.u32 %tok, %i, %topk;
+    shl.b32 %idx, %eid, 2;
+    mov.u32 %sptr, soff; add.u32 %sptr, %sptr, %idx;
+    atom.shared.add.u32 %slot, [%sptr], 1;
+
+    cvt.u64.u32 %off64, %slot; shl.b64 %off64, %off64, 2;
+    add.u64 %addr, %ptok, %off64; st.global.u32 [%addr], %tok;
+    add.u64 %addr, %psw,  %off64; st.global.f32 [%addr], %w;
+
+    add.u32 %i, %i, 256;
+    bra MB_SCAT;
+
+MB_DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 4. moe_gate_up_grouped_tc
+//    Grouped Tensor-Core Q4_0 MoE gate+up + SiLU(gate)*up -> sorted out[ntot, inter]
+//    K8 coalesced SMEM staging (gate + up) + N=32 subtile reuse (pos += 32).
+//    gridDim = ((inter + 63) / 64, nexp, 1), blockDim = (32, 4, 1)
+// ----------------------------------------------------------------------------
+.visible .entry moe_gate_up_grouped_tc(
+    .param .u64 p_wq,
+    .param .u64 p_ws,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta,
+    .param .u64 p_offsets,
+    .param .u64 p_tok_idx,
+    .param .u64 p_out,
+    .param .u32 p_inter,
+    .param .u32 p_nb,
+    .param .u32 p_nexp
+)
+{
+    .shared .align 16 .u32 smem_wqg[2048];
+    .shared .align 16 .u32 smem_wqu[2048];
+    .shared .align 16 .b16 smem_wsg[512];
+    .shared .align 16 .b16 smem_wsu[512];
+    .reg .pred %pr0, %pr1, %p<6>, %pb<4>, %pc<8>, %pns<4>, %pk, %prg;
+    .reg .u32  %lane, %warp, %gid, %tid4, %r_sub, %k_sub, %eid, %start, %end, %pos, %inter, %nb, %nexp;
+    .reg .u32  %row, %row0, %row1, %blk_base, %kb, %blk, %rg, %rloc, %rglob, %hw, %t0, %t1, %t2, %t3;
+    .reg .u32  %wwq_base, %wws_base, %off_s, %sptr_wq, %sptr_ws, %w0, %w1, %w2, %w3;
+    .reg .u32  %tok_b0, %tok_b1, %tok_b2, %tok_b3;
+    .reg .u32  %slot0, %slot1, %slot2, %slot3, %slot4, %slot5, %slot6, %slot7;
+    .reg .u32  %tc0, %tc1, %tc2, %tc3, %tc4, %tc5, %tc6, %tc7;
+    .reg .b32  %ag0, %ag1, %ag2, %ag3, %au0, %au1, %au2, %au3, %b0, %b1;
+    .reg .s32  %d0, %d1, %d2, %d3, %z0, %z1, %z2, %z3;
+    .reg .u64  %wq_base, %ws_base, %xq_base, %xm_base, %poff, %ptok, %pout;
+    .reg .u64  %exp_rows, %tb0, %tb1, %tb2, %tb3, %mc0, %mc1, %mc2, %mc3, %mc4, %mc5, %mc6, %mc7;
+    .reg .u64  %off64, %off_nb4, %addr;
+    .reg .b16  %sh;
+    .reg .f32  %swg0, %swg1, %swu0, %swu1, %sx0, %xb0, %sx1, %xb1, %fval, %tmp, %sig;
+    .reg .f32  %g<16>, %u<16>;
+
+    ld.param.u64 %wq_base, [p_wq];
+    ld.param.u64 %ws_base, [p_ws];
+    ld.param.u64 %xq_base, [p_xq];
+    ld.param.u64 %xm_base, [p_xmeta];
+    ld.param.u64 %poff,    [p_offsets];
+    ld.param.u64 %ptok,    [p_tok_idx];
+    ld.param.u64 %pout,    [p_out];
+    ld.param.u32 %inter,   [p_inter];
+    ld.param.u32 %nb,      [p_nb];
+    ld.param.u32 %nexp,    [p_nexp];
+
+    mov.u32 %eid, %ctaid.y;
+    setp.ge.u32 %p0, %eid, %nexp;
+    @%p0 bra MGT_DONE;
+
+    cvt.u64.u32 %off64, %eid; shl.b64 %off64, %off64, 2; add.u64 %addr, %poff, %off64;
+    ld.global.nc.u32 %start, [%addr + 0];
+    ld.global.nc.u32 %end,   [%addr + 4];
+    setp.ge.u32 %p0, %start, %end;
+    @%p0 bra MGT_DONE;
+
+    mov.u32 %lane,  %tid.x;
+    mov.u32 %warp,  %tid.y;
+    shr.b32 %gid,   %lane, 2;
+    and.b32 %tid4,  %lane, 3;
+    shr.b32 %r_sub, %lane, 3;
+    and.b32 %k_sub, %lane, 7;
+
+    mov.u32 %row, %ctaid.x;
+    shl.b32 %row, %row, 6;
+    shl.b32 %t0,  %warp, 4;
+    add.u32 %row, %row, %t0;
+    setp.ge.u32 %p0, %row, %inter;
+    @%p0 bra MGT_DONE;
+
+    add.u32 %row0, %row, %gid;
+    add.u32 %row1, %row0, 8;
+    setp.lt.u32 %pr0, %row0, %inter;
+    setp.lt.u32 %pr1, %row1, %inter;
+
+    shl.b32 %wwq_base, %warp, 11;
+    shl.b32 %wws_base, %warp, 8;
+
+    shl.b32 %t0, %inter, 1;
+    mul.wide.u32 %exp_rows, %eid, %t0;
+
+    shl.b32 %t0, %tid4, 2;
+    cvt.u64.u32 %off_nb4, %t0;
+    mov.s32 %z0, 0; mov.s32 %z1, 0; mov.s32 %z2, 0; mov.s32 %z3, 0;
+    mov.u32 %pos, %start;
+
+MGT_TILE:
+    setp.ge.u32 %p1, %pos, %end;
+    @%p1 bra MGT_DONE;
+
+    add.u32 %t0, %pos, 8;  setp.lt.u32 %pns1, %t0, %end;
+    add.u32 %t0, %pos, 16; setp.lt.u32 %pns2, %t0, %end;
+    add.u32 %t0, %pos, 24; setp.lt.u32 %pns3, %t0, %end;
+
+    // Load B fragment token indices
+    add.u32 %t0, %pos, %gid;     setp.lt.u32 %pb0, %t0, %end;
+    mov.u32 %tok_b0, 0; @%pb0 cvt.u64.u32 %off64, %t0; @%pb0 shl.b64 %off64, %off64, 2; @%pb0 add.u64 %addr, %ptok, %off64; @%pb0 ld.global.nc.u32 %tok_b0, [%addr];
+    mul.wide.u32 %tb0, %tok_b0, %nb;
+
+    add.u32 %t0, %t0, 8;  setp.lt.u32 %pb1, %t0, %end;
+    mov.u32 %tok_b1, 0; @%pb1 cvt.u64.u32 %off64, %t0; @%pb1 shl.b64 %off64, %off64, 2; @%pb1 add.u64 %addr, %ptok, %off64; @%pb1 ld.global.nc.u32 %tok_b1, [%addr];
+    mul.wide.u32 %tb1, %tok_b1, %nb;
+
+    add.u32 %t0, %t0, 8;  setp.lt.u32 %pb2, %t0, %end;
+    mov.u32 %tok_b2, 0; @%pb2 cvt.u64.u32 %off64, %t0; @%pb2 shl.b64 %off64, %off64, 2; @%pb2 add.u64 %addr, %ptok, %off64; @%pb2 ld.global.nc.u32 %tok_b2, [%addr];
+    mul.wide.u32 %tb2, %tok_b2, %nb;
+
+    add.u32 %t0, %t0, 8;  setp.lt.u32 %pb3, %t0, %end;
+    mov.u32 %tok_b3, 0; @%pb3 cvt.u64.u32 %off64, %t0; @%pb3 shl.b64 %off64, %off64, 2; @%pb3 add.u64 %addr, %ptok, %off64; @%pb3 ld.global.nc.u32 %tok_b3, [%addr];
+    mul.wide.u32 %tb3, %tok_b3, %nb;
+
+    // Load C/meta token indices
+    shl.b32 %t0, %tid4, 1;
+    add.u32 %slot0, %pos, %t0; add.u32 %slot1, %slot0, 1;
+    add.u32 %slot2, %slot0, 8;  add.u32 %slot3, %slot0, 9;
+    add.u32 %slot4, %slot0, 16; add.u32 %slot5, %slot0, 17;
+    add.u32 %slot6, %slot0, 24; add.u32 %slot7, %slot0, 25;
+
+    setp.lt.u32 %pc0, %slot0, %end; setp.lt.u32 %pc1, %slot1, %end;
+    setp.lt.u32 %pc2, %slot2, %end; setp.lt.u32 %pc3, %slot3, %end;
+    setp.lt.u32 %pc4, %slot4, %end; setp.lt.u32 %pc5, %slot5, %end;
+    setp.lt.u32 %pc6, %slot6, %end; setp.lt.u32 %pc7, %slot7, %end;
+
+    mov.u32 %tc0, 0; mov.u32 %tc1, 0; mov.u32 %tc2, 0; mov.u32 %tc3, 0;
+    mov.u32 %tc4, 0; mov.u32 %tc5, 0; mov.u32 %tc6, 0; mov.u32 %tc7, 0;
+    @%pc0 cvt.u64.u32 %off64, %slot0; @%pc0 shl.b64 %off64, %off64, 2; @%pc0 add.u64 %addr, %ptok, %off64; @%pc0 ld.global.nc.u32 %tc0, [%addr];
+    @%pc1 cvt.u64.u32 %off64, %slot1; @%pc1 shl.b64 %off64, %off64, 2; @%pc1 add.u64 %addr, %ptok, %off64; @%pc1 ld.global.nc.u32 %tc1, [%addr];
+    @%pc2 cvt.u64.u32 %off64, %slot2; @%pc2 shl.b64 %off64, %off64, 2; @%pc2 add.u64 %addr, %ptok, %off64; @%pc2 ld.global.nc.u32 %tc2, [%addr];
+    @%pc3 cvt.u64.u32 %off64, %slot3; @%pc3 shl.b64 %off64, %off64, 2; @%pc3 add.u64 %addr, %ptok, %off64; @%pc3 ld.global.nc.u32 %tc3, [%addr];
+    @%pc4 cvt.u64.u32 %off64, %slot4; @%pc4 shl.b64 %off64, %off64, 2; @%pc4 add.u64 %addr, %ptok, %off64; @%pc4 ld.global.nc.u32 %tc4, [%addr];
+    @%pc5 cvt.u64.u32 %off64, %slot5; @%pc5 shl.b64 %off64, %off64, 2; @%pc5 add.u64 %addr, %ptok, %off64; @%pc5 ld.global.nc.u32 %tc5, [%addr];
+    @%pc6 cvt.u64.u32 %off64, %slot6; @%pc6 shl.b64 %off64, %off64, 2; @%pc6 add.u64 %addr, %ptok, %off64; @%pc6 ld.global.nc.u32 %tc6, [%addr];
+    @%pc7 cvt.u64.u32 %off64, %slot7; @%pc7 shl.b64 %off64, %off64, 2; @%pc7 add.u64 %addr, %ptok, %off64; @%pc7 ld.global.nc.u32 %tc7, [%addr];
+
+    mul.wide.u32 %mc0, %tc0, %nb; mul.wide.u32 %mc1, %tc1, %nb;
+    mul.wide.u32 %mc2, %tc2, %nb; mul.wide.u32 %mc3, %tc3, %nb;
+    mul.wide.u32 %mc4, %tc4, %nb; mul.wide.u32 %mc5, %tc5, %nb;
+    mul.wide.u32 %mc6, %tc6, %nb; mul.wide.u32 %mc7, %tc7, %nb;
+
+    mov.f32 %g0,  0f00000000; mov.f32 %g1,  0f00000000; mov.f32 %g2,  0f00000000; mov.f32 %g3,  0f00000000;
+    mov.f32 %g4,  0f00000000; mov.f32 %g5,  0f00000000; mov.f32 %g6,  0f00000000; mov.f32 %g7,  0f00000000;
+    mov.f32 %g8,  0f00000000; mov.f32 %g9,  0f00000000; mov.f32 %g10, 0f00000000; mov.f32 %g11, 0f00000000;
+    mov.f32 %g12, 0f00000000; mov.f32 %g13, 0f00000000; mov.f32 %g14, 0f00000000; mov.f32 %g15, 0f00000000;
+    mov.f32 %u0,  0f00000000; mov.f32 %u1,  0f00000000; mov.f32 %u2,  0f00000000; mov.f32 %u3,  0f00000000;
+    mov.f32 %u4,  0f00000000; mov.f32 %u5,  0f00000000; mov.f32 %u6,  0f00000000; mov.f32 %u7,  0f00000000;
+    mov.f32 %u8,  0f00000000; mov.f32 %u9,  0f00000000; mov.f32 %u10, 0f00000000; mov.f32 %u11, 0f00000000;
+    mov.f32 %u12, 0f00000000; mov.f32 %u13, 0f00000000; mov.f32 %u14, 0f00000000; mov.f32 %u15, 0f00000000;
+
+    mov.u32 %blk_base, 0;
+
+MGT_OUTER:
+    setp.ge.u32 %p3, %blk_base, %nb;
+    @%p3 bra MGT_STORE;
+
+    // 1. Coalesced K8 staging for gate and up weights
+    add.u32 %blk, %blk_base, %k_sub;
+    setp.lt.u32 %pk, %blk, %nb;
+    mov.u32 %rg, 0;
+MGT_STG_LP:
+    shl.b32 %t0, %rg, 2;
+    add.u32 %rloc, %t0, %r_sub;
+    add.u32 %rglob, %row, %rloc;
+    setp.lt.u32 %prg, %rglob, %inter;
+    and.pred %prg, %prg, %pk;
+
+    // Gate row
+    mov.u32 %w0, 0; mov.u32 %w1, 0; mov.u32 %w2, 0; mov.u32 %w3, 0; mov.b16 %sh, 0;
+    @!%prg bra MGT_STG_GS;
+    cvt.u64.u32 %off64, %rglob; add.u64 %off64, %exp_rows, %off64;
+    cvt.u64.u32 %addr, %nb; mul.lo.u64 %off64, %off64, %addr;
+    cvt.u64.u32 %addr, %blk; add.u64 %off64, %off64, %addr;
+    shl.b64 %addr, %off64, 4; add.u64 %addr, %wq_base, %addr;
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+    shl.b64 %addr, %off64, 1; add.u64 %addr, %ws_base, %addr;
+    ld.global.nc.b16 %sh, [%addr];
+MGT_STG_GS:
+    shl.b32 %t0, %rloc, 7; shl.b32 %t1, %k_sub, 4;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_wq, smem_wqg; add.u32 %sptr_wq, %sptr_wq, %off_s;
+    st.shared.v4.u32 [%sptr_wq], {%w0, %w1, %w2, %w3};
+
+    shl.b32 %t0, %rloc, 4; shl.b32 %t1, %k_sub, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_wsg; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    st.shared.b16 [%sptr_ws], %sh;
+
+    // Up row (rglob + inter)
+    mov.u32 %w0, 0; mov.u32 %w1, 0; mov.u32 %w2, 0; mov.u32 %w3, 0; mov.b16 %sh, 0;
+    @!%prg bra MGT_STG_US;
+    add.u32 %t0, %rglob, %inter;
+    cvt.u64.u32 %off64, %t0; add.u64 %off64, %exp_rows, %off64;
+    cvt.u64.u32 %addr, %nb; mul.lo.u64 %off64, %off64, %addr;
+    cvt.u64.u32 %addr, %blk; add.u64 %off64, %off64, %addr;
+    shl.b64 %addr, %off64, 4; add.u64 %addr, %wq_base, %addr;
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+    shl.b64 %addr, %off64, 1; add.u64 %addr, %ws_base, %addr;
+    ld.global.nc.b16 %sh, [%addr];
+MGT_STG_US:
+    shl.b32 %t0, %rloc, 7; shl.b32 %t1, %k_sub, 4;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_wq, smem_wqu; add.u32 %sptr_wq, %sptr_wq, %off_s;
+    st.shared.v4.u32 [%sptr_wq], {%w0, %w1, %w2, %w3};
+
+    shl.b32 %t0, %rloc, 4; shl.b32 %t1, %k_sub, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_wsu; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    st.shared.b16 [%sptr_ws], %sh;
+
+    add.u32 %rg, %rg, 1;
+    setp.lt.u32 %prg, %rg, 4;
+    @%prg bra MGT_STG_LP;
+
+    bar.warp.sync 0xffffffff;
+
+    // 2. Inner loop over kb = 0..7
+    mov.u32 %kb, 0;
+MGT_KB:
+    add.u32 %blk, %blk_base, %kb;
+    setp.ge.u32 %pk, %blk, %nb;
+    @%pk bra MGT_OUTER_NEXT;
+
+    shl.b32 %t0, %gid, 4; shl.b32 %t1, %kb, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_wsg; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    ld.shared.b16 %sh, [%sptr_ws + 0];   cvt.f32.f16 %swg0, %sh;
+    ld.shared.b16 %sh, [%sptr_ws + 128]; cvt.f32.f16 %swg1, %sh;
+    mov.u32 %sptr_ws, smem_wsu; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    ld.shared.b16 %sh, [%sptr_ws + 0];   cvt.f32.f16 %swu0, %sh;
+    ld.shared.b16 %sh, [%sptr_ws + 128]; cvt.f32.f16 %swu1, %sh;
+
+    shl.b32 %t0, %gid, 7; shl.b32 %t1, %kb, 4; shl.b32 %t2, %tid4, 1;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1; add.u32 %off_s, %off_s, %t2;
+
+    mov.u32 %sptr_wq, smem_wqg; add.u32 %sptr_wq, %sptr_wq, %off_s;
+    ld.shared.u16 %hw, [%sptr_wq + 0];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %ag0, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %ag0, %ag0, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 1024];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %ag1, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %ag1, %ag1, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 8];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %ag2, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %ag2, %ag2, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 1032];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %ag3, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %ag3, %ag3, %t2;
+
+    mov.u32 %sptr_wq, smem_wqu; add.u32 %sptr_wq, %sptr_wq, %off_s;
+    ld.shared.u16 %hw, [%sptr_wq + 0];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %au0, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %au0, %au0, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 1024];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %au1, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %au1, %au1, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 8];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %au2, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %au2, %au2, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 1032];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %au3, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %au3, %au3, %t2;
+
+    cvt.u64.u32 %off64, %blk;
+
+    // --- Subtile 0 ---
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb0 add.u64 %addr, %tb0, %off64; @%pb0 shl.b64 %addr, %addr, 5; @%pb0 add.u64 %addr, %addr, %xq_base; @%pb0 add.u64 %addr, %addr, %off_nb4;
+    @%pb0 ld.global.nc.u32 %b0, [%addr + 0]; @%pb0 ld.global.nc.u32 %b1, [%addr + 16];
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc0 add.u64 %addr, %mc0, %off64; @%pc0 shl.b64 %addr, %addr, 3; @%pc0 add.u64 %addr, %xm_base, %addr; @%pc0 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc1 add.u64 %addr, %mc1, %off64; @%pc1 shl.b64 %addr, %addr, 3; @%pc1 add.u64 %addr, %xm_base, %addr; @%pc1 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g0, %fval, %swg0, %g0;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g1, %fval, %swg0, %g1;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g2, %fval, %swg1, %g2;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g3, %fval, %swg1, %g3;
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%au0, %au1, %au2, %au3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u0, %fval, %swu0, %u0;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u1, %fval, %swu0, %u1;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u2, %fval, %swu1, %u2;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u3, %fval, %swu1, %u3;
+
+    // --- Subtile 1 ---
+    @!%pns1 bra MGT_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb1 add.u64 %addr, %tb1, %off64; @%pb1 shl.b64 %addr, %addr, 5; @%pb1 add.u64 %addr, %addr, %xq_base; @%pb1 add.u64 %addr, %addr, %off_nb4;
+    @%pb1 ld.global.nc.u32 %b0, [%addr + 0]; @%pb1 ld.global.nc.u32 %b1, [%addr + 16];
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc2 add.u64 %addr, %mc2, %off64; @%pc2 shl.b64 %addr, %addr, 3; @%pc2 add.u64 %addr, %xm_base, %addr; @%pc2 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc3 add.u64 %addr, %mc3, %off64; @%pc3 shl.b64 %addr, %addr, 3; @%pc3 add.u64 %addr, %xm_base, %addr; @%pc3 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g4, %fval, %swg0, %g4;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g5, %fval, %swg0, %g5;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g6, %fval, %swg1, %g6;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g7, %fval, %swg1, %g7;
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%au0, %au1, %au2, %au3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u4, %fval, %swu0, %u4;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u5, %fval, %swu0, %u5;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u6, %fval, %swu1, %u6;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u7, %fval, %swu1, %u7;
+
+    // --- Subtile 2 ---
+    @!%pns2 bra MGT_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb2 add.u64 %addr, %tb2, %off64; @%pb2 shl.b64 %addr, %addr, 5; @%pb2 add.u64 %addr, %addr, %xq_base; @%pb2 add.u64 %addr, %addr, %off_nb4;
+    @%pb2 ld.global.nc.u32 %b0, [%addr + 0]; @%pb2 ld.global.nc.u32 %b1, [%addr + 16];
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc4 add.u64 %addr, %mc4, %off64; @%pc4 shl.b64 %addr, %addr, 3; @%pc4 add.u64 %addr, %xm_base, %addr; @%pc4 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc5 add.u64 %addr, %mc5, %off64; @%pc5 shl.b64 %addr, %addr, 3; @%pc5 add.u64 %addr, %xm_base, %addr; @%pc5 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g8,  %fval, %swg0, %g8;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g9,  %fval, %swg0, %g9;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g10, %fval, %swg1, %g10;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g11, %fval, %swg1, %g11;
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%au0, %au1, %au2, %au3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u8,  %fval, %swu0, %u8;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u9,  %fval, %swu0, %u9;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u10, %fval, %swu1, %u10;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u11, %fval, %swu1, %u11;
+
+    // --- Subtile 3 ---
+    @!%pns3 bra MGT_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb3 add.u64 %addr, %tb3, %off64; @%pb3 shl.b64 %addr, %addr, 5; @%pb3 add.u64 %addr, %addr, %xq_base; @%pb3 add.u64 %addr, %addr, %off_nb4;
+    @%pb3 ld.global.nc.u32 %b0, [%addr + 0]; @%pb3 ld.global.nc.u32 %b1, [%addr + 16];
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc6 add.u64 %addr, %mc6, %off64; @%pc6 shl.b64 %addr, %addr, 3; @%pc6 add.u64 %addr, %xm_base, %addr; @%pc6 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc7 add.u64 %addr, %mc7, %off64; @%pc7 shl.b64 %addr, %addr, 3; @%pc7 add.u64 %addr, %xm_base, %addr; @%pc7 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g12, %fval, %swg0, %g12;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g13, %fval, %swg0, %g13;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g14, %fval, %swg1, %g14;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g15, %fval, %swg1, %g15;
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%au0, %au1, %au2, %au3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u12, %fval, %swu0, %u12;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u13, %fval, %swu0, %u13;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %u14, %fval, %swu1, %u14;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %u15, %fval, %swu1, %u15;
+
+MGT_KB_NEXT:
+    add.u32 %kb, %kb, 1;
+    setp.lt.u32 %pk, %kb, 8;
+    @%pk bra MGT_KB;
+
+MGT_OUTER_NEXT:
+    add.u32 %blk_base, %blk_base, 8;
+    bra MGT_OUTER;
+
+MGT_STORE:
+    @!%pr0 bra MGT_STR_R1;
+    @%pc0 mul.rn.f32 %tmp, %g0,  0fBFB8AA3B; @%pc0 ex2.approx.f32 %tmp, %tmp; @%pc0 add.f32 %tmp, %tmp, 0f3F800000; @%pc0 rcp.approx.f32 %sig, %tmp; @%pc0 mul.rn.f32 %g0,  %g0,  %sig; @%pc0 mul.rn.f32 %g0,  %g0,  %u0;
+    @%pc0 mad.lo.u32 %t0, %slot0, %inter, %row0; @%pc0 cvt.u64.u32 %off64, %t0; @%pc0 shl.b64 %off64, %off64, 2; @%pc0 add.u64 %addr, %pout, %off64; @%pc0 st.global.f32 [%addr], %g0;
+    @%pc1 mul.rn.f32 %tmp, %g1,  0fBFB8AA3B; @%pc1 ex2.approx.f32 %tmp, %tmp; @%pc1 add.f32 %tmp, %tmp, 0f3F800000; @%pc1 rcp.approx.f32 %sig, %tmp; @%pc1 mul.rn.f32 %g1,  %g1,  %sig; @%pc1 mul.rn.f32 %g1,  %g1,  %u1;
+    @%pc1 mad.lo.u32 %t0, %slot1, %inter, %row0; @%pc1 cvt.u64.u32 %off64, %t0; @%pc1 shl.b64 %off64, %off64, 2; @%pc1 add.u64 %addr, %pout, %off64; @%pc1 st.global.f32 [%addr], %g1;
+    @%pc2 mul.rn.f32 %tmp, %g4,  0fBFB8AA3B; @%pc2 ex2.approx.f32 %tmp, %tmp; @%pc2 add.f32 %tmp, %tmp, 0f3F800000; @%pc2 rcp.approx.f32 %sig, %tmp; @%pc2 mul.rn.f32 %g4,  %g4,  %sig; @%pc2 mul.rn.f32 %g4,  %g4,  %u4;
+    @%pc2 mad.lo.u32 %t0, %slot2, %inter, %row0; @%pc2 cvt.u64.u32 %off64, %t0; @%pc2 shl.b64 %off64, %off64, 2; @%pc2 add.u64 %addr, %pout, %off64; @%pc2 st.global.f32 [%addr], %g4;
+    @%pc3 mul.rn.f32 %tmp, %g5,  0fBFB8AA3B; @%pc3 ex2.approx.f32 %tmp, %tmp; @%pc3 add.f32 %tmp, %tmp, 0f3F800000; @%pc3 rcp.approx.f32 %sig, %tmp; @%pc3 mul.rn.f32 %g5,  %g5,  %sig; @%pc3 mul.rn.f32 %g5,  %g5,  %u5;
+    @%pc3 mad.lo.u32 %t0, %slot3, %inter, %row0; @%pc3 cvt.u64.u32 %off64, %t0; @%pc3 shl.b64 %off64, %off64, 2; @%pc3 add.u64 %addr, %pout, %off64; @%pc3 st.global.f32 [%addr], %g5;
+    @%pc4 mul.rn.f32 %tmp, %g8,  0fBFB8AA3B; @%pc4 ex2.approx.f32 %tmp, %tmp; @%pc4 add.f32 %tmp, %tmp, 0f3F800000; @%pc4 rcp.approx.f32 %sig, %tmp; @%pc4 mul.rn.f32 %g8,  %g8,  %sig; @%pc4 mul.rn.f32 %g8,  %g8,  %u8;
+    @%pc4 mad.lo.u32 %t0, %slot4, %inter, %row0; @%pc4 cvt.u64.u32 %off64, %t0; @%pc4 shl.b64 %off64, %off64, 2; @%pc4 add.u64 %addr, %pout, %off64; @%pc4 st.global.f32 [%addr], %g8;
+    @%pc5 mul.rn.f32 %tmp, %g9,  0fBFB8AA3B; @%pc5 ex2.approx.f32 %tmp, %tmp; @%pc5 add.f32 %tmp, %tmp, 0f3F800000; @%pc5 rcp.approx.f32 %sig, %tmp; @%pc5 mul.rn.f32 %g9,  %g9,  %sig; @%pc5 mul.rn.f32 %g9,  %g9,  %u9;
+    @%pc5 mad.lo.u32 %t0, %slot5, %inter, %row0; @%pc5 cvt.u64.u32 %off64, %t0; @%pc5 shl.b64 %off64, %off64, 2; @%pc5 add.u64 %addr, %pout, %off64; @%pc5 st.global.f32 [%addr], %g9;
+    @%pc6 mul.rn.f32 %tmp, %g12, 0fBFB8AA3B; @%pc6 ex2.approx.f32 %tmp, %tmp; @%pc6 add.f32 %tmp, %tmp, 0f3F800000; @%pc6 rcp.approx.f32 %sig, %tmp; @%pc6 mul.rn.f32 %g12, %g12, %sig; @%pc6 mul.rn.f32 %g12, %g12, %u12;
+    @%pc6 mad.lo.u32 %t0, %slot6, %inter, %row0; @%pc6 cvt.u64.u32 %off64, %t0; @%pc6 shl.b64 %off64, %off64, 2; @%pc6 add.u64 %addr, %pout, %off64; @%pc6 st.global.f32 [%addr], %g12;
+    @%pc7 mul.rn.f32 %tmp, %g13, 0fBFB8AA3B; @%pc7 ex2.approx.f32 %tmp, %tmp; @%pc7 add.f32 %tmp, %tmp, 0f3F800000; @%pc7 rcp.approx.f32 %sig, %tmp; @%pc7 mul.rn.f32 %g13, %g13, %sig; @%pc7 mul.rn.f32 %g13, %g13, %u13;
+    @%pc7 mad.lo.u32 %t0, %slot7, %inter, %row0; @%pc7 cvt.u64.u32 %off64, %t0; @%pc7 shl.b64 %off64, %off64, 2; @%pc7 add.u64 %addr, %pout, %off64; @%pc7 st.global.f32 [%addr], %g13;
+
+MGT_STR_R1:
+    @!%pr1 bra MGT_NEXT;
+    @%pc0 mul.rn.f32 %tmp, %g2,  0fBFB8AA3B; @%pc0 ex2.approx.f32 %tmp, %tmp; @%pc0 add.f32 %tmp, %tmp, 0f3F800000; @%pc0 rcp.approx.f32 %sig, %tmp; @%pc0 mul.rn.f32 %g2,  %g2,  %sig; @%pc0 mul.rn.f32 %g2,  %g2,  %u2;
+    @%pc0 mad.lo.u32 %t0, %slot0, %inter, %row1; @%pc0 cvt.u64.u32 %off64, %t0; @%pc0 shl.b64 %off64, %off64, 2; @%pc0 add.u64 %addr, %pout, %off64; @%pc0 st.global.f32 [%addr], %g2;
+    @%pc1 mul.rn.f32 %tmp, %g3,  0fBFB8AA3B; @%pc1 ex2.approx.f32 %tmp, %tmp; @%pc1 add.f32 %tmp, %tmp, 0f3F800000; @%pc1 rcp.approx.f32 %sig, %tmp; @%pc1 mul.rn.f32 %g3,  %g3,  %sig; @%pc1 mul.rn.f32 %g3,  %g3,  %u3;
+    @%pc1 mad.lo.u32 %t0, %slot1, %inter, %row1; @%pc1 cvt.u64.u32 %off64, %t0; @%pc1 shl.b64 %off64, %off64, 2; @%pc1 add.u64 %addr, %pout, %off64; @%pc1 st.global.f32 [%addr], %g3;
+    @%pc2 mul.rn.f32 %tmp, %g6,  0fBFB8AA3B; @%pc2 ex2.approx.f32 %tmp, %tmp; @%pc2 add.f32 %tmp, %tmp, 0f3F800000; @%pc2 rcp.approx.f32 %sig, %tmp; @%pc2 mul.rn.f32 %g6,  %g6,  %sig; @%pc2 mul.rn.f32 %g6,  %g6,  %u6;
+    @%pc2 mad.lo.u32 %t0, %slot2, %inter, %row1; @%pc2 cvt.u64.u32 %off64, %t0; @%pc2 shl.b64 %off64, %off64, 2; @%pc2 add.u64 %addr, %pout, %off64; @%pc2 st.global.f32 [%addr], %g6;
+    @%pc3 mul.rn.f32 %tmp, %g7,  0fBFB8AA3B; @%pc3 ex2.approx.f32 %tmp, %tmp; @%pc3 add.f32 %tmp, %tmp, 0f3F800000; @%pc3 rcp.approx.f32 %sig, %tmp; @%pc3 mul.rn.f32 %g7,  %g7,  %sig; @%pc3 mul.rn.f32 %g7,  %g7,  %u7;
+    @%pc3 mad.lo.u32 %t0, %slot3, %inter, %row1; @%pc3 cvt.u64.u32 %off64, %t0; @%pc3 shl.b64 %off64, %off64, 2; @%pc3 add.u64 %addr, %pout, %off64; @%pc3 st.global.f32 [%addr], %g7;
+    @%pc4 mul.rn.f32 %tmp, %g10, 0fBFB8AA3B; @%pc4 ex2.approx.f32 %tmp, %tmp; @%pc4 add.f32 %tmp, %tmp, 0f3F800000; @%pc4 rcp.approx.f32 %sig, %tmp; @%pc4 mul.rn.f32 %g10, %g10, %sig; @%pc4 mul.rn.f32 %g10, %g10, %u10;
+    @%pc4 mad.lo.u32 %t0, %slot4, %inter, %row1; @%pc4 cvt.u64.u32 %off64, %t0; @%pc4 shl.b64 %off64, %off64, 2; @%pc4 add.u64 %addr, %pout, %off64; @%pc4 st.global.f32 [%addr], %g10;
+    @%pc5 mul.rn.f32 %tmp, %g11, 0fBFB8AA3B; @%pc5 ex2.approx.f32 %tmp, %tmp; @%pc5 add.f32 %tmp, %tmp, 0f3F800000; @%pc5 rcp.approx.f32 %sig, %tmp; @%pc5 mul.rn.f32 %g11, %g11, %sig; @%pc5 mul.rn.f32 %g11, %g11, %u11;
+    @%pc5 mad.lo.u32 %t0, %slot5, %inter, %row1; @%pc5 cvt.u64.u32 %off64, %t0; @%pc5 shl.b64 %off64, %off64, 2; @%pc5 add.u64 %addr, %pout, %off64; @%pc5 st.global.f32 [%addr], %g11;
+    @%pc6 mul.rn.f32 %tmp, %g14, 0fBFB8AA3B; @%pc6 ex2.approx.f32 %tmp, %tmp; @%pc6 add.f32 %tmp, %tmp, 0f3F800000; @%pc6 rcp.approx.f32 %sig, %tmp; @%pc6 mul.rn.f32 %g14, %g14, %sig; @%pc6 mul.rn.f32 %g14, %g14, %u14;
+    @%pc6 mad.lo.u32 %t0, %slot6, %inter, %row1; @%pc6 cvt.u64.u32 %off64, %t0; @%pc6 shl.b64 %off64, %off64, 2; @%pc6 add.u64 %addr, %pout, %off64; @%pc6 st.global.f32 [%addr], %g14;
+    @%pc7 mul.rn.f32 %tmp, %g15, 0fBFB8AA3B; @%pc7 ex2.approx.f32 %tmp, %tmp; @%pc7 add.f32 %tmp, %tmp, 0f3F800000; @%pc7 rcp.approx.f32 %sig, %tmp; @%pc7 mul.rn.f32 %g15, %g15, %sig; @%pc7 mul.rn.f32 %g15, %g15, %u15;
+    @%pc7 mad.lo.u32 %t0, %slot7, %inter, %row1; @%pc7 cvt.u64.u32 %off64, %t0; @%pc7 shl.b64 %off64, %off64, 2; @%pc7 add.u64 %addr, %pout, %off64; @%pc7 st.global.f32 [%addr], %g15;
+
+MGT_NEXT:
+    add.u32 %pos, %pos, 32;
+    bra MGT_TILE;
+
+MGT_DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 5. moe_down_grouped_tc
+//    Grouped Tensor-Core Q4_0 MoE down_proj + weighted scatter-add -> out[B, hidden]
+//    K8 coalesced SMEM staging + N=32 tiling (pos += 32).
+//    gridDim = ((hidden + 63) / 64, nexp, 1), blockDim = (32, 4, 1)
+// ----------------------------------------------------------------------------
+.visible .entry moe_down_grouped_tc(
+    .param .u64 p_wq,
+    .param .u64 p_ws,
+    .param .u64 p_xq_sorted,
+    .param .u64 p_xm_sorted,
+    .param .u64 p_offsets,
+    .param .u64 p_tok_idx,
+    .param .u64 p_sorted_w,
+    .param .u64 p_out,
+    .param .u32 p_hidden,
+    .param .u32 p_nb,
+    .param .u32 p_nexp
+)
+{
+    .shared .align 16 .u32 smem_wq[2048];
+    .shared .align 16 .b16 smem_ws[512];
+    .reg .pred %pr0, %pr1, %p<4>, %pb<4>, %pc<8>, %pns<4>, %pk, %prg;
+    .reg .u32  %lane, %warp, %gid, %tid4, %r_sub, %k_sub, %eid, %start, %end, %pos, %hid, %nb, %nexp;
+    .reg .u32  %row, %row0, %row1, %blk_base, %kb, %blk, %rg, %rloc, %rglob, %hw, %t0, %t1, %t2, %t3;
+    .reg .u32  %wwq_base, %wws_base, %off_s, %sptr_wq, %sptr_ws, %w0, %w1, %w2, %w3;
+    .reg .u32  %sb0, %sb1, %sb2, %sb3;
+    .reg .u32  %slot0, %slot1, %slot2, %slot3, %slot4, %slot5, %slot6, %slot7, %tokv;
+    .reg .b32  %a0, %a1, %a2, %a3, %b0, %b1;
+    .reg .s32  %d0, %d1, %d2, %d3, %z0, %z1, %z2, %z3;
+    .reg .u64  %wq_base, %ws_base, %xq_base, %xm_base, %poff, %ptok, %psw, %pout;
+    .reg .u64  %exp_rows, %tb0, %tb1, %tb2, %tb3, %mc0, %mc1, %mc2, %mc3, %mc4, %mc5, %mc6, %mc7;
+    .reg .u64  %off64, %off_nb4, %addr;
+    .reg .b16  %sh;
+    .reg .f32  %sw0, %sw1, %sx0, %xb0, %sx1, %xb1, %fval, %wv, %acc<16>;
+
+    ld.param.u64 %wq_base, [p_wq];
+    ld.param.u64 %ws_base, [p_ws];
+    ld.param.u64 %xq_base, [p_xq_sorted];
+    ld.param.u64 %xm_base, [p_xm_sorted];
+    ld.param.u64 %poff,    [p_offsets];
+    ld.param.u64 %ptok,    [p_tok_idx];
+    ld.param.u64 %psw,     [p_sorted_w];
+    ld.param.u64 %pout,    [p_out];
+    ld.param.u32 %hid,     [p_hidden];
+    ld.param.u32 %nb,      [p_nb];
+    ld.param.u32 %nexp,    [p_nexp];
+
+    mov.u32 %eid, %ctaid.y;
+    setp.ge.u32 %p0, %eid, %nexp;
+    @%p0 bra MDT_DONE;
+
+    cvt.u64.u32 %off64, %eid; shl.b64 %off64, %off64, 2; add.u64 %addr, %poff, %off64;
+    ld.global.nc.u32 %start, [%addr + 0];
+    ld.global.nc.u32 %end,   [%addr + 4];
+    setp.ge.u32 %p0, %start, %end;
+    @%p0 bra MDT_DONE;
+
+    mov.u32 %lane,  %tid.x;
+    mov.u32 %warp,  %tid.y;
+    shr.b32 %gid,   %lane, 2;
+    and.b32 %tid4,  %lane, 3;
+    shr.b32 %r_sub, %lane, 3;
+    and.b32 %k_sub, %lane, 7;
+
+    mov.u32 %row, %ctaid.x;
+    shl.b32 %row, %row, 6;
+    shl.b32 %t0,  %warp, 4;
+    add.u32 %row, %row, %t0;
+    setp.ge.u32 %p0, %row, %hid;
+    @%p0 bra MDT_DONE;
+
+    add.u32 %row0, %row, %gid;
+    add.u32 %row1, %row0, 8;
+    setp.lt.u32 %pr0, %row0, %hid;
+    setp.lt.u32 %pr1, %row1, %hid;
+
+    shl.b32 %wwq_base, %warp, 11;
+    shl.b32 %wws_base, %warp, 8;
+    mul.wide.u32 %exp_rows, %eid, %hid;
+
+    shl.b32 %t0, %tid4, 2;
+    cvt.u64.u32 %off_nb4, %t0;
+    mov.s32 %z0, 0; mov.s32 %z1, 0; mov.s32 %z2, 0; mov.s32 %z3, 0;
+    mov.u32 %pos, %start;
+
+MDT_TILE:
+    setp.ge.u32 %p1, %pos, %end;
+    @%p1 bra MDT_DONE;
+
+    add.u32 %t0, %pos, 8;  setp.lt.u32 %pns1, %t0, %end;
+    add.u32 %t0, %pos, 16; setp.lt.u32 %pns2, %t0, %end;
+    add.u32 %t0, %pos, 24; setp.lt.u32 %pns3, %t0, %end;
+
+    add.u32 %sb0, %pos, %gid; setp.lt.u32 %pb0, %sb0, %end;
+    add.u32 %sb1, %sb0, 8;    setp.lt.u32 %pb1, %sb1, %end;
+    add.u32 %sb2, %sb0, 16;   setp.lt.u32 %pb2, %sb2, %end;
+    add.u32 %sb3, %sb0, 24;   setp.lt.u32 %pb3, %sb3, %end;
+    mul.wide.u32 %tb0, %sb0, %nb; mul.wide.u32 %tb1, %sb1, %nb;
+    mul.wide.u32 %tb2, %sb2, %nb; mul.wide.u32 %tb3, %sb3, %nb;
+
+    shl.b32 %t0, %tid4, 1;
+    add.u32 %slot0, %pos, %t0; add.u32 %slot1, %slot0, 1;
+    add.u32 %slot2, %slot0, 8;  add.u32 %slot3, %slot0, 9;
+    add.u32 %slot4, %slot0, 16; add.u32 %slot5, %slot0, 17;
+    add.u32 %slot6, %slot0, 24; add.u32 %slot7, %slot0, 25;
+
+    setp.lt.u32 %pc0, %slot0, %end; setp.lt.u32 %pc1, %slot1, %end;
+    setp.lt.u32 %pc2, %slot2, %end; setp.lt.u32 %pc3, %slot3, %end;
+    setp.lt.u32 %pc4, %slot4, %end; setp.lt.u32 %pc5, %slot5, %end;
+    setp.lt.u32 %pc6, %slot6, %end; setp.lt.u32 %pc7, %slot7, %end;
+
+    mul.wide.u32 %mc0, %slot0, %nb; mul.wide.u32 %mc1, %slot1, %nb;
+    mul.wide.u32 %mc2, %slot2, %nb; mul.wide.u32 %mc3, %slot3, %nb;
+    mul.wide.u32 %mc4, %slot4, %nb; mul.wide.u32 %mc5, %slot5, %nb;
+    mul.wide.u32 %mc6, %slot6, %nb; mul.wide.u32 %mc7, %slot7, %nb;
+
+    mov.f32 %acc0,  0f00000000; mov.f32 %acc1,  0f00000000; mov.f32 %acc2,  0f00000000; mov.f32 %acc3,  0f00000000;
+    mov.f32 %acc4,  0f00000000; mov.f32 %acc5,  0f00000000; mov.f32 %acc6,  0f00000000; mov.f32 %acc7,  0f00000000;
+    mov.f32 %acc8,  0f00000000; mov.f32 %acc9,  0f00000000; mov.f32 %acc10, 0f00000000; mov.f32 %acc11, 0f00000000;
+    mov.f32 %acc12, 0f00000000; mov.f32 %acc13, 0f00000000; mov.f32 %acc14, 0f00000000; mov.f32 %acc15, 0f00000000;
+
+    mov.u32 %blk_base, 0;
+
+MDT_OUTER:
+    setp.ge.u32 %p3, %blk_base, %nb;
+    @%p3 bra MDT_STORE;
+
+    add.u32 %blk, %blk_base, %k_sub;
+    setp.lt.u32 %pk, %blk, %nb;
+    mov.u32 %rg, 0;
+MDT_STG_LP:
+    shl.b32 %t0, %rg, 2; add.u32 %rloc, %t0, %r_sub;
+    add.u32 %rglob, %row, %rloc;
+    setp.lt.u32 %prg, %rglob, %hid;
+    and.pred %prg, %prg, %pk;
+
+    mov.u32 %w0, 0; mov.u32 %w1, 0; mov.u32 %w2, 0; mov.u32 %w3, 0; mov.b16 %sh, 0;
+    @!%prg bra MDT_STG_S;
+    cvt.u64.u32 %off64, %rglob; add.u64 %off64, %exp_rows, %off64;
+    cvt.u64.u32 %addr, %nb; mul.lo.u64 %off64, %off64, %addr;
+    cvt.u64.u32 %addr, %blk; add.u64 %off64, %off64, %addr;
+    shl.b64 %addr, %off64, 4; add.u64 %addr, %wq_base, %addr;
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
+    shl.b64 %addr, %off64, 1; add.u64 %addr, %ws_base, %addr;
+    ld.global.nc.b16 %sh, [%addr];
+MDT_STG_S:
+    shl.b32 %t0, %rloc, 7; shl.b32 %t1, %k_sub, 4;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_wq, smem_wq; add.u32 %sptr_wq, %sptr_wq, %off_s;
+    st.shared.v4.u32 [%sptr_wq], {%w0, %w1, %w2, %w3};
+
+    shl.b32 %t0, %rloc, 4; shl.b32 %t1, %k_sub, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_ws; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    st.shared.b16 [%sptr_ws], %sh;
+
+    add.u32 %rg, %rg, 1;
+    setp.lt.u32 %prg, %rg, 4;
+    @%prg bra MDT_STG_LP;
+
+    bar.warp.sync 0xffffffff;
+
+    mov.u32 %kb, 0;
+MDT_KB:
+    add.u32 %blk, %blk_base, %kb;
+    setp.ge.u32 %pk, %blk, %nb;
+    @%pk bra MDT_OUTER_NEXT;
+
+    shl.b32 %t0, %gid, 4; shl.b32 %t1, %kb, 1;
+    add.u32 %off_s, %wws_base, %t0; add.u32 %off_s, %off_s, %t1;
+    mov.u32 %sptr_ws, smem_ws; add.u32 %sptr_ws, %sptr_ws, %off_s;
+    ld.shared.b16 %sh, [%sptr_ws + 0];   cvt.f32.f16 %sw0, %sh;
+    ld.shared.b16 %sh, [%sptr_ws + 128]; cvt.f32.f16 %sw1, %sh;
+
+    shl.b32 %t0, %gid, 7; shl.b32 %t1, %kb, 4; shl.b32 %t2, %tid4, 1;
+    add.u32 %off_s, %wwq_base, %t0; add.u32 %off_s, %off_s, %t1; add.u32 %off_s, %off_s, %t2;
+    mov.u32 %sptr_wq, smem_wq; add.u32 %sptr_wq, %sptr_wq, %off_s;
+
+    ld.shared.u16 %hw, [%sptr_wq + 0];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a0, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a0, %a0, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 1024];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a1, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a1, %a1, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 8];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a2, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a2, %a2, %t2;
+    ld.shared.u16 %hw, [%sptr_wq + 1032];
+    and.b32 %t0, %hw, 0x000F; shl.b32 %t1, %hw, 4; and.b32 %t1, %t1, 0x0F00; shl.b32 %t2, %hw, 8; and.b32 %t2, %t2, 0x000F0000; shl.b32 %t3, %hw, 12; and.b32 %t3, %t3, 0x0F000000;
+    or.b32 %a3, %t0, %t1; or.b32 %t2, %t2, %t3; or.b32 %a3, %a3, %t2;
+
+    cvt.u64.u32 %off64, %blk;
+
+    // --- Subtile 0 ---
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb0 add.u64 %addr, %tb0, %off64; @%pb0 shl.b64 %addr, %addr, 5; @%pb0 add.u64 %addr, %addr, %xq_base; @%pb0 add.u64 %addr, %addr, %off_nb4;
+    @%pb0 ld.global.nc.u32 %b0, [%addr + 0]; @%pb0 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc0 add.u64 %addr, %mc0, %off64; @%pc0 shl.b64 %addr, %addr, 3; @%pc0 add.u64 %addr, %xm_base, %addr; @%pc0 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc1 add.u64 %addr, %mc1, %off64; @%pc1 shl.b64 %addr, %addr, 3; @%pc1 add.u64 %addr, %xm_base, %addr; @%pc1 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc0, %fval, %sw0, %acc0;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc1, %fval, %sw0, %acc1;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc2, %fval, %sw1, %acc2;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc3, %fval, %sw1, %acc3;
+
+    // --- Subtile 1 ---
+    @!%pns1 bra MDT_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb1 add.u64 %addr, %tb1, %off64; @%pb1 shl.b64 %addr, %addr, 5; @%pb1 add.u64 %addr, %addr, %xq_base; @%pb1 add.u64 %addr, %addr, %off_nb4;
+    @%pb1 ld.global.nc.u32 %b0, [%addr + 0]; @%pb1 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc2 add.u64 %addr, %mc2, %off64; @%pc2 shl.b64 %addr, %addr, 3; @%pc2 add.u64 %addr, %xm_base, %addr; @%pc2 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc3 add.u64 %addr, %mc3, %off64; @%pc3 shl.b64 %addr, %addr, 3; @%pc3 add.u64 %addr, %xm_base, %addr; @%pc3 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc4, %fval, %sw0, %acc4;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc5, %fval, %sw0, %acc5;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc6, %fval, %sw1, %acc6;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc7, %fval, %sw1, %acc7;
+
+    // --- Subtile 2 ---
+    @!%pns2 bra MDT_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb2 add.u64 %addr, %tb2, %off64; @%pb2 shl.b64 %addr, %addr, 5; @%pb2 add.u64 %addr, %addr, %xq_base; @%pb2 add.u64 %addr, %addr, %off_nb4;
+    @%pb2 ld.global.nc.u32 %b0, [%addr + 0]; @%pb2 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc4 add.u64 %addr, %mc4, %off64; @%pc4 shl.b64 %addr, %addr, 3; @%pc4 add.u64 %addr, %xm_base, %addr; @%pc4 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc5 add.u64 %addr, %mc5, %off64; @%pc5 shl.b64 %addr, %addr, 3; @%pc5 add.u64 %addr, %xm_base, %addr; @%pc5 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc8,  %fval, %sw0, %acc8;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc9,  %fval, %sw0, %acc9;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc10, %fval, %sw1, %acc10;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc11, %fval, %sw1, %acc11;
+
+    // --- Subtile 3 ---
+    @!%pns3 bra MDT_KB_NEXT;
+    mov.b32 %b0, 0; mov.b32 %b1, 0;
+    @%pb3 add.u64 %addr, %tb3, %off64; @%pb3 shl.b64 %addr, %addr, 5; @%pb3 add.u64 %addr, %addr, %xq_base; @%pb3 add.u64 %addr, %addr, %off_nb4;
+    @%pb3 ld.global.nc.u32 %b0, [%addr + 0]; @%pb3 ld.global.nc.u32 %b1, [%addr + 16];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
+    mov.f32 %sx0, 0f00000000; mov.f32 %xb0, 0f00000000; mov.f32 %sx1, 0f00000000; mov.f32 %xb1, 0f00000000;
+    @%pc6 add.u64 %addr, %mc6, %off64; @%pc6 shl.b64 %addr, %addr, 3; @%pc6 add.u64 %addr, %xm_base, %addr; @%pc6 ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
+    @%pc7 add.u64 %addr, %mc7, %off64; @%pc7 shl.b64 %addr, %addr, 3; @%pc7 add.u64 %addr, %xm_base, %addr; @%pc7 ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc12, %fval, %sw0, %acc12;
+    cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc13, %fval, %sw0, %acc13;
+    cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc14, %fval, %sw1, %acc14;
+    cvt.rn.f32.s32 %fval, %d3; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc15, %fval, %sw1, %acc15;
+
+MDT_KB_NEXT:
+    add.u32 %kb, %kb, 1;
+    setp.lt.u32 %pk, %kb, 8;
+    @%pk bra MDT_KB;
+
+MDT_OUTER_NEXT:
+    add.u32 %blk_base, %blk_base, 8;
+    bra MDT_OUTER;
+
+MDT_STORE:
+    // Helper macro-like inline scatter-add per slot (handles up to 8 slots across tid4)
+    @!%pc0 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot0; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc0, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc2, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc1 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot1; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc1, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc3, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc2 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot2; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc4, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc6, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc3 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot3; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc5, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc7, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc4 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot4; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc8,  %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc10, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc5 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot5; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc9,  %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc11, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc6 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot6; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc12, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc14, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+    @!%pc7 bra MDT_NEXT;
+    cvt.u64.u32 %off64, %slot7; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
+    @%pr0 mul.rn.f32 %fval, %acc13, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc15, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+
+MDT_NEXT:
+    add.u32 %pos, %pos, 32;
+    bra MDT_TILE;
+
+MDT_DONE:
+    ret;
+}

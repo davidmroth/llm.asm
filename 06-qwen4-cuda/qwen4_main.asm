@@ -36,21 +36,27 @@ extern tok_write_stdout
 
 extern qwen4_init
 extern qwen4_forward_token
+extern qwen4_prefill_chunk
 extern g_q4_rt
 extern g_cfg_hidden
 extern g_cfg_nlayers
 extern g_cfg_vocab
 extern g_cfg_eos
+extern g_cfg_max_seq
 
 section .rodata
 msg_banner:     db "=== llm.asm Qwen4-35B-A3B Pure NASM + sm_86 PTX Engine ===", 10, 0
-msg_usage:      db "Usage: qwen4-gpu -m <model.asmbin> [--ple <ple.bin>] [-p <prompt>] [--raw] [--think] [-n <tokens>]", 10, 0
+msg_usage:      db "Usage: qwen4-gpu -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [-p <prompt>] [--bench-prefill <N>] [--raw] [--think] [-n <tokens>]", 10, 0
 msg_gpu:        db "GPU 0       : ", 0
 msg_cfg:        db "Model       : layers=", 0
 msg_cfg2:       db " hidden=", 0
 msg_cfg3:       db " vocab=", 0
+msg_ctx:        db "Context     : ", 0
+msg_ctx_u:      db " tokens (Q4_0 KV + QSA sparse)", 10, 0
 msg_prefill:    db "Prefill     : ", 0
-msg_prefill_u:  db " prompt tokens", 10, 0
+msg_prefill_u:  db " prompt tokens (", 0
+msg_prefill_u2: db " tok/s, TTFT ", 0
+msg_prefill_u3: db " ms)", 10, 0
 msg_gen_hdr:    db "Generated token IDs: ", 0
 msg_sp:         db " ", 0
 msg_perf:       db 10, "Decode speed: ", 0
@@ -61,7 +67,10 @@ msg_nl:         db 10, 0
 
 flag_m:         db "-m", 0
 flag_ple:       db "--ple", 0
+flag_c:         db "-c", 0
+flag_ctx:       db "--ctx", 0
 flag_p:         db "-p", 0
+flag_bench_pre: db "--bench-prefill", 0
 flag_raw:       db "--raw", 0
 flag_think:     db "--think", 0
 flag_n:         db "-n", 0
@@ -74,10 +83,14 @@ section .bss
 g_model_path:   resq 1
 g_ple_path:     resq 1
 g_prompt_str:   resq 1
+g_max_seq:      resq 1
+g_bench_prefill: resq 1
 g_n_tokens:     resq 1
 g_raw_mode:     resq 1
 g_think_mode:   resq 1
+g_t0_ns:        resq 1
 g_prompt_toks:  resd MAX_PROMPT_TOKENS
+g_bp_chunk_toks: resd 1024
 
 section .text
 global _start
@@ -155,6 +168,7 @@ _start:
     and     rsp, -16
 
     mov     qword [rel g_n_tokens], 64
+    mov     qword [rel g_max_seq], 524288
     mov     r14, 1
 .arg_lp:
     cmp     r14, r12
@@ -174,10 +188,28 @@ _start:
     jnz     .opt_ple
 
     mov     rdi, rbx
+    lea     rsi, [rel flag_c]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_c
+
+    mov     rdi, rbx
+    lea     rsi, [rel flag_ctx]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_c
+
+    mov     rdi, rbx
     lea     rsi, [rel flag_p]
     call    str_eq
     test    eax, eax
     jnz     .opt_p
+
+    mov     rdi, rbx
+    lea     rsi, [rel flag_bench_pre]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_bench_pre
 
     mov     rdi, rbx
     lea     rsi, [rel flag_raw]
@@ -218,12 +250,32 @@ _start:
     inc     r14
     jmp     .arg_lp
 
+.opt_c:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rdi, [r13 + r14 * 8]
+    call    parse_u64
+    mov     [rel g_max_seq], rax
+    inc     r14
+    jmp     .arg_lp
+
 .opt_p:
     inc     r14
     cmp     r14, r12
     jge     .usage
     mov     rax, [r13 + r14 * 8]
     mov     [rel g_prompt_str], rax
+    inc     r14
+    jmp     .arg_lp
+
+.opt_bench_pre:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rdi, [r13 + r14 * 8]
+    call    parse_u64
+    mov     [rel g_bench_prefill], rax
     inc     r14
     jmp     .arg_lp
 
@@ -257,7 +309,7 @@ _start:
 
     mov     rdi, [rel g_model_path]
     mov     rsi, [rel g_ple_path]
-    mov     edx, 2048
+    mov     edx, [rel g_max_seq]
     call    qwen4_init
 
     mov     edi, 1
@@ -292,7 +344,19 @@ _start:
     lea     rsi, [rel msg_nl]
     call    write_cstr
 
-    ; Check if prompt was given
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_cfg_max_seq]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_u]
+    call    write_cstr
+
+    ; Check if --bench-prefill <N> or -p <prompt> was given
+    cmp     qword [rel g_bench_prefill], 0
+    jne     .bench_prefill_mode
     cmp     qword [rel g_prompt_str], 0
     je      .bench_mode
 
@@ -303,6 +367,100 @@ _start:
     call    build_qwen4_prompt
     mov     r12, rax            ; n_prompt
 
+    ; Prefill prompt tokens 0..n_prompt-2 in batched chunks <= 1024, then last token with logits!
+    call    sys_clock_ns
+    mov     [rel g_t0_ns], rax
+    xor     r14d, r14d          ; pos = 0
+    lea     r13, [rel g_prompt_toks]
+    lea     r15, [r12 - 1]      ; batch_limit = n_prompt - 1
+.prefill_lp:
+    cmp     r14, r15
+    jge     .prefill_last
+    mov     rax, r15
+    sub     rax, r14
+    cmp     rax, 1024
+    jle     .pf_chunk_ok
+    mov     rax, 1024
+.pf_chunk_ok:
+    mov     rbx, rax            ; chunk_len
+    lea     rdi, [r13 + r14 * 4]
+    mov     esi, r14d
+    mov     edx, ebx
+    call    qwen4_prefill_chunk
+    add     r14, rbx
+    jmp     .prefill_lp
+
+.prefill_last:
+    cmp     r14, r12
+    jge     .prefill_done
+    mov     edi, [r13 + r14 * 4]
+    mov     esi, r14d
+    mov     edx, 1
+    call    qwen4_forward_token
+    mov     ebx, eax
+    jmp     .prefill_done
+
+.bench_prefill_mode:
+    mov     r12, [rel g_bench_prefill]
+    call    sys_clock_ns
+    mov     [rel g_t0_ns], rax
+    xor     r14d, r14d
+    lea     r15, [r12 - 1]      ; batch_limit = N - 1
+.bp_lp:
+    cmp     r14, r15
+    jge     .bp_last
+    mov     rax, r15
+    sub     rax, r14
+    cmp     rax, 1024
+    jle     .bp_chunk_ok
+    mov     rax, 1024
+.bp_chunk_ok:
+    mov     rbx, rax            ; chunk_len
+    lea     r13, [rel g_bp_chunk_toks]
+    xor     r8d, r8d
+    mov     r9d, 1000
+.bp_fill:
+    cmp     r8, rbx
+    jge     .bp_call
+    lea     eax, [r14d + r8d]
+    xor     edx, edx
+    div     r9d
+    lea     eax, [edx + 100]
+    mov     [r13 + r8 * 4], eax
+    inc     r8
+    jmp     .bp_fill
+.bp_call:
+    mov     rdi, r13
+    mov     esi, r14d
+    mov     edx, ebx
+    call    qwen4_prefill_chunk
+    add     r14, rbx
+    jmp     .bp_lp
+
+.bp_last:
+    cmp     r14, r12
+    jge     .prefill_done
+    mov     eax, r14d
+    xor     edx, edx
+    mov     ecx, 1000
+    div     ecx
+    lea     edi, [edx + 100]
+    mov     esi, r14d
+    mov     edx, 1
+    call    qwen4_forward_token
+    mov     ebx, eax
+
+.prefill_done:
+    call    sys_clock_ns
+    sub     rax, [rel g_t0_ns]
+    cvtsi2sd xmm1, rax
+    cvtsi2sd xmm2, r12
+    mulsd   xmm2, [rel f64_1e9]
+    divsd   xmm2, xmm1          ; prefill tok/s
+    divsd   xmm1, [rel f64_1e6] ; TTFT ms
+    sub     rsp, 16
+    movsd   [rsp + 0], xmm2
+    movsd   [rsp + 8], xmm1
     mov     edi, 1
     lea     rsi, [rel msg_prefill]
     call    write_cstr
@@ -312,23 +470,19 @@ _start:
     mov     edi, 1
     lea     rsi, [rel msg_prefill_u]
     call    write_cstr
-
-    ; Prefill prompt tokens 0..n_prompt-1 (skip lm_head on all except last token!)
-    xor     r14d, r14d          ; pos = 0
-    lea     r13, [rel g_prompt_toks]
-.prefill_lp:
-    cmp     r14, r12
-    jge     .start_decode
-    mov     edi, [r13 + r14 * 4]
-    mov     esi, r14d
-    lea     rax, [r14 + 1]
-    xor     edx, edx
-    cmp     rax, r12
-    sete    dl                  ; compute_logits = (pos == n_prompt - 1)
-    call    qwen4_forward_token
-    mov     ebx, eax
-    inc     r14
-    jmp     .prefill_lp
+    mov     edi, 1
+    movsd   xmm0, [rsp + 0]
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_prefill_u2]
+    call    write_cstr
+    mov     edi, 1
+    movsd   xmm0, [rsp + 8]
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_prefill_u3]
+    call    write_cstr
+    add     rsp, 16
 
 .start_decode:
     call    sys_clock_ns
