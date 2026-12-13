@@ -244,7 +244,7 @@ RNGB_DONE:
     .param .u32 p_K
 )
 {
-    .reg .pred %p<2>, %pt<8>, %single;
+    .reg .pred %p<2>, %pt<8>, %single, %paired;
     .reg .u32  %lane, %warp, %row, %tok0, %tok, %M, %B, %K, %k;
     .reg .u64  %pw, %px, %py, %waddr, %xbase, %xaddr, %kbytes, %off, %addr, %ystr;
     .reg .f32  %w0, %w1, %w2, %w3, %x0, %x1, %x2, %x3, %tmp;
@@ -265,6 +265,18 @@ RNGB_DONE:
     mov.u32 %tok0, %ctaid.y;
     setp.le.u32 %single, %M, 4;
     @!%single shl.b32 %tok0, %tok0, 3;
+
+    // Router: two adjacent experts share four token loads. Keep the same
+    // grid and reduction order as the single-row, eight-token path.
+    setp.eq.u32 %paired, %M, 256;
+    setp.eq.and.u32 %paired, %K, 2048, %paired;
+    and.b32 %k, %B, 3;
+    setp.eq.and.u32 %paired, %k, 0, %paired;
+    @%paired and.b32 %k, %row, 128;
+    @%paired shr.u32 %k, %k, 5;
+    @%paired add.u32 %tok0, %tok0, %k;
+    @%paired and.b32 %row, %row, 127;
+    @%paired shl.b32 %row, %row, 1;
 
     setp.ge.u32 %p0, %row,  %M; @%p0 bra GFB_DONE;
     setp.ge.u32 %p0, %tok0, %B; @%p0 bra GFB_DONE;
@@ -289,6 +301,30 @@ RNGB_DONE:
     mov.f32 %a2, 0f00000000; mov.f32 %a3, 0f00000000;
     mov.f32 %a4, 0f00000000; mov.f32 %a5, 0f00000000;
     mov.f32 %a6, 0f00000000; mov.f32 %a7, 0f00000000;
+
+    @!%paired bra GFB_LP;
+    .reg .f32 %v<4>;
+GFB_PAIR:
+    ld.global.nc.v4.f32 {%w0,%w1,%w2,%w3}, [%waddr];
+    ld.global.nc.v4.f32 {%v0,%v1,%v2,%v3}, [%waddr+8192];
+    ld.global.nc.v4.f32 {%x0,%x1,%x2,%x3}, [%xbase];
+    fma.rn.f32 %a0,%w0,%x0,%a0; fma.rn.f32 %a0,%w1,%x1,%a0; fma.rn.f32 %a0,%w2,%x2,%a0; fma.rn.f32 %a0,%w3,%x3,%a0;
+    fma.rn.f32 %a1,%v0,%x0,%a1; fma.rn.f32 %a1,%v1,%x1,%a1; fma.rn.f32 %a1,%v2,%x2,%a1; fma.rn.f32 %a1,%v3,%x3,%a1;
+    ld.global.nc.v4.f32 {%x0,%x1,%x2,%x3}, [%xbase+8192];
+    fma.rn.f32 %a2,%w0,%x0,%a2; fma.rn.f32 %a2,%w1,%x1,%a2; fma.rn.f32 %a2,%w2,%x2,%a2; fma.rn.f32 %a2,%w3,%x3,%a2;
+    fma.rn.f32 %a3,%v0,%x0,%a3; fma.rn.f32 %a3,%v1,%x1,%a3; fma.rn.f32 %a3,%v2,%x2,%a3; fma.rn.f32 %a3,%v3,%x3,%a3;
+    ld.global.nc.v4.f32 {%x0,%x1,%x2,%x3}, [%xbase+16384];
+    fma.rn.f32 %a4,%w0,%x0,%a4; fma.rn.f32 %a4,%w1,%x1,%a4; fma.rn.f32 %a4,%w2,%x2,%a4; fma.rn.f32 %a4,%w3,%x3,%a4;
+    fma.rn.f32 %a5,%v0,%x0,%a5; fma.rn.f32 %a5,%v1,%x1,%a5; fma.rn.f32 %a5,%v2,%x2,%a5; fma.rn.f32 %a5,%v3,%x3,%a5;
+    ld.global.nc.v4.f32 {%x0,%x1,%x2,%x3}, [%xbase+24576];
+    fma.rn.f32 %a6,%w0,%x0,%a6; fma.rn.f32 %a6,%w1,%x1,%a6; fma.rn.f32 %a6,%w2,%x2,%a6; fma.rn.f32 %a6,%w3,%x3,%a6;
+    fma.rn.f32 %a7,%v0,%x0,%a7; fma.rn.f32 %a7,%v1,%x1,%a7; fma.rn.f32 %a7,%v2,%x2,%a7; fma.rn.f32 %a7,%v3,%x3,%a7;
+    add.u64 %waddr, %waddr, 512;
+    add.u64 %xbase, %xbase, 512;
+    add.u32 %k, %k, 128;
+    setp.lt.u32 %p1, %k, 2048;
+    @%p1 bra GFB_PAIR;
+    bra GFB_RED;
 
 GFB_LP:
     setp.ge.u32 %p1, %k, %K;
@@ -351,6 +387,11 @@ GFB_STORE:
 
     cvt.u64.u32 %ystr, %M; shl.b64 %ystr, %ystr, 2;
     mul.wide.u32 %addr, %tok0, %M; cvt.u64.u32 %off, %row; add.u64 %addr, %addr, %off; shl.b64 %addr, %addr, 2; add.u64 %addr, %py, %addr;
+    @%paired st.global.v2.f32 [%addr], {%a0,%a1};
+    @%paired st.global.v2.f32 [%addr+1024], {%a2,%a3};
+    @%paired st.global.v2.f32 [%addr+2048], {%a4,%a5};
+    @%paired st.global.v2.f32 [%addr+3072], {%a6,%a7};
+    @%paired bra GFB_DONE;
     @%pt0 st.global.f32 [%addr], %a0; add.u64 %addr, %addr, %ystr;
     @%single bra GFB_DONE;
     @%pt1 st.global.f32 [%addr], %a1; add.u64 %addr, %addr, %ystr;

@@ -586,6 +586,14 @@ def test_gemm_f32_and_router_batched():
     got = download(dy, (B, M))
     err_g = float(np.max(np.abs(got - ref)))
 
+    # Compare paired expert scores with the generic 19-token result.
+    for batch in (12, 16):
+        lib.cuMemsetD8_v2(dy, 0, batch * M * 4)
+        launch(get_fn(mod_pf, "gemm_f32_batched"), (M // 4, (batch + 7) // 8, 1), (32, 4, 1), [
+            dw, dx, dy, ctypes.c_uint32(M), ctypes.c_uint32(batch), ctypes.c_uint32(K)
+        ])
+        np.testing.assert_array_equal(download(dy, (batch, M)), got[:batch])
+
     topk = 8
     dids = alloc_empty(B * topk * 4)
     dew = alloc_empty(B * topk * 4)
