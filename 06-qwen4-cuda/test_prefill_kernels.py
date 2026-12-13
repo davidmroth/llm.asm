@@ -116,6 +116,32 @@ def alloc_blockmajor(rows, width):
     return alloc_empty(pitch * width), alloc_empty(pitch * (width // 32) * 8)
 
 
+def test_mixer_norm_outputs():
+    B, groups, dim = 35, 4, 2048
+    x = rng.standard_normal((B, groups, dim)).astype(np.float32)
+    x[0] = 0
+    dx, dw = alloc_upload(x), alloc_upload(x[1])
+    out = alloc_empty(x.nbytes)
+    dq, dm = alloc_blockmajor(B, groups * dim)
+    norm = get_fn(mod_pf, "rmsnorm_zero_centered_batched")
+    args = [dx, dw, out, ctypes.c_uint32(B), ctypes.c_uint32(groups),
+            ctypes.c_uint32(dim), ctypes.c_uint32(0), ctypes.c_float(1e-6)]
+    nb, pitch = groups * dim // 32, (B + 31) & ~31
+    launch(norm, (groups, B, 1), (256, 1, 1), args + [dq, dm])
+    values = download(out, x.shape)
+    packed = download(dq, (nb, pitch, 32), np.int8)[:, :B]
+    meta = download(dm, (nb, pitch, 2))[:, :B]
+    launch(norm, (groups, B, 1), (256, 1, 1), args + [ctypes.c_uint64(0)] * 2)
+    np.testing.assert_array_equal(values, download(out, x.shape))
+    launch(get_fn(mod_tc, "quantize_q8_0_blockmajor"), (nb // 4, B, 1), (32, 4, 1), [
+        out, dq, dm, ctypes.c_uint32(B), ctypes.c_uint32(nb), ctypes.c_float(0)
+    ])
+    np.testing.assert_array_equal(packed, download(dq, (nb, pitch, 32), np.int8)[:, :B])
+    np.testing.assert_array_equal(meta, download(dm, (nb, pitch, 2))[:, :B])
+    free_dptr(dx, dw, out, dq, dm)
+    print("  [PASS] mixer normalization outputs")
+
+
 def test_fused_mix_quantization():
     B, width = 35, 256
     x = rng.standard_normal((B, width)).astype(np.float32)
@@ -177,7 +203,7 @@ def test_moe_grouped_tc(hid=2048, inter=512, workers=8):
     nb_h, nb_i = hid // 32, inter // 32
     x = (rng.standard_normal((B, hid)) * 0.5).astype(np.float32)
     exp_ids = np.array([rng.choice(nexp, size=topk, replace=False) for _ in range(B)], dtype=np.uint32)
-    # Force one expert to span multiple passes of the eight-worker schedule.
+    # Force a busy expert, including a second pass with eight workers.
     exp_ids[~(exp_ids == 0).any(axis=1), 0] = 0
     exp_w = rng.uniform(0.05, 0.3, size=(B, topk)).astype(np.float32)
     exp_w /= np.sum(exp_w, axis=1, keepdims=True)
@@ -819,9 +845,12 @@ if __name__ == "__main__":
     print("=== Running Qwen4 Prefill Kernel Parity Tests on RTX 3090 ===")
     test_gemm_q4_0_tc()
     test_fused_mix_quantization()
+    test_mixer_norm_outputs()
     test_moe_grouped_tc()
     # Partial groups of four scales in both expert calculations.
     test_moe_grouped_tc(hid=288, inter=96, workers=16)
+    # Only a subset of warps has output rows, but all must supply input blocks.
+    test_moe_grouped_tc(hid=160, inter=160, workers=1)
     test_deltanet_prefill_chunk()
     test_conv1d_silu_batched()
     test_qsa_subbatch_and_gqa_batched()

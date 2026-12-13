@@ -10,6 +10,7 @@
 // ----------------------------------------------------------------------------
 // 1. rmsnorm_zero_centered_batched
 //    x[B, ngrp, dim] -> out[B, ngrp, dim]
+//    Optional Q8 outputs require dim divisible by 32 and B padded to 32.
 //    gridDim = (ngrp, B, 1), blockDim = (256, 1, 1)
 // ----------------------------------------------------------------------------
 .visible .entry rmsnorm_zero_centered_batched(
@@ -20,7 +21,9 @@
     .param .u32 p_ngrp,
     .param .u32 p_dim,
     .param .u32 p_w_shared,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta
 )
 {
     .shared .f32 smem[8];
@@ -95,6 +98,17 @@ RNB_RED:
     bar.sync 0;
 
     ld.shared.f32 %inv_rms, [smem];
+    .reg .u64 %xq, %xm;
+    .reg .pred %plain, %zero, %leader;
+    .reg .u32 %pitch, %block, %index, %bits;
+    .reg .s32 %q, %qsum;
+    .reg .f32 %amax, %sx, %inv, %bias;
+    ld.param.u64 %xq, [p_xq];
+    ld.param.u64 %xm, [p_xmeta];
+    setp.eq.u64 %plain, %xq, 0;
+    setp.eq.u32 %leader, %lane, 0;
+    add.u32 %pitch, %B, 31;
+    and.b32 %pitch, %pitch, 0xffffffe0;
     mov.u32 %i, %tx;
 RNB_OUT:
     setp.ge.u32 %p0, %i, %dim;
@@ -116,6 +130,33 @@ RNB_OUT:
     mul.rn.f32 %val, %val, %wval;
     add.u64 %addr, %pout, %off;
     st.global.f32 [%addr], %val;
+    @%plain bra RNB_NEXT;
+
+    // Mixer groups span whole warps. Keep the FP32 result for stream mixing
+    // and emit the projection's block-major Q8 input from the same registers.
+    abs.f32 %amax, %val;
+    mov.b32 %bits, %amax;
+    redux.sync.max.u32 %bits, %bits, 0xffffffff;
+    mov.b32 %amax, %bits;
+    div.rn.f32 %sx, %amax, 0f42FE0000;
+    div.rn.f32 %inv, 0f42FE0000, %amax;
+    setp.eq.f32 %zero, %amax, 0f00000000;
+    @%zero mov.f32 %inv, 0f00000000;
+    mul.rn.f32 %tmp, %val, %inv;
+    cvt.rni.s32.f32 %q, %tmp;
+    redux.sync.add.s32 %qsum, %q, 0xffffffff;
+    mad.lo.u32 %block, %grp, %dim, %i;
+    shr.u32 %block, %block, 5;
+    mad.lo.u32 %index, %block, %pitch, %tok;
+    mad.lo.u32 %bits, %index, 32, %lane;
+    mad.wide.u32 %addr, %bits, 1, %xq;
+    st.global.s8 [%addr], %q;
+    cvt.rn.f32.s32 %bias, %qsum;
+    mul.rn.f32 %bias, %bias, %sx;
+    mul.rn.f32 %bias, %bias, 0fC1000000;
+    mad.wide.u32 %addr, %index, 8, %xm;
+    @%leader st.global.v2.f32 [%addr], {%sx, %bias};
+RNB_NEXT:
     add.u32 %i, %i, 256;
     bra RNB_OUT;
 
@@ -4994,12 +5035,10 @@ DWYR_LD_KD:
     @%p2 shl.b64 %off, %off, 1; @%p2 add.u64 %addr, %pKd, %off;
     @%p2 ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%addr];
 
-    mul.lo.u32 %sidx, %d0, 40; add.u32 %sidx, %sidx, %t; shl.b32 %sidx, %sidx, 1;
+    // Keep Kd in token order. Transpose 8x8 fragments at load time.
+    mad.lo.u32 %sidx, %t, 136, %d0; shl.b32 %sidx, %sidx, 1;
     mov.u32 %tmp_u, sA_h; add.u32 %sptr, %tmp_u, %sidx;
-    mov.b32 {%h0, %h1}, %v0; st.shared.b16 [%sptr + 0],   %h0; st.shared.b16 [%sptr + 80],  %h1;
-    mov.b32 {%h2, %h3}, %v1; st.shared.b16 [%sptr + 160], %h2; st.shared.b16 [%sptr + 240], %h3;
-    mov.b32 {%h4, %h5}, %v2; st.shared.b16 [%sptr + 320], %h4; st.shared.b16 [%sptr + 400], %h5;
-    mov.b32 {%h6, %h7}, %v3; st.shared.b16 [%sptr + 480], %h6; st.shared.b16 [%sptr + 560], %h7;
+    st.shared.v4.u32 [%sptr], {%v0,%v1,%v2,%v3};
     add.u32 %i, %i, 128;
     bra DWYR_LD_KD;
 
@@ -5030,17 +5069,24 @@ DWYR_UP_LP:
     mul.rn.f32 %c1_0, %c1_0, %gend; mul.rn.f32 %c1_1, %c1_1, %gend;
     mul.rn.f32 %c1_2, %c1_2, %gend; mul.rn.f32 %c1_3, %c1_3, %gend;
 
-    shl.b32 %tmp_u, %tid2, 1;
-    mul.lo.u32 %sidx, %r, 40; add.u32 %sidx, %sidx, %tmp_u; shl.b32 %sidx, %sidx, 1;
+    and.b32 %sidx, %tx, 7;
+    and.b32 %tmp_u, %tx, 16;
+    shr.u32 %tmp_u, %tmp_u, 1;
+    add.u32 %sidx, %sidx, %tmp_u;
+    and.b32 %tmp_u, %tx, 8;
+    add.u32 %tmp_u, %tmp_u, %M0;
+    mad.lo.u32 %tmp_u, %i, 32, %tmp_u;
+    mad.lo.u32 %sidx, %sidx, 136, %tmp_u;
+    shl.b32 %sidx, %sidx, 1;
     mov.u32 %tmp_u, sA_h; add.u32 %aptr, %tmp_u, %sidx;
 
-    ld.shared.u32 %a0, [%aptr + 0];   ld.shared.u32 %a1, [%aptr + 640]; ld.shared.u32 %a2, [%aptr + 16]; ld.shared.u32 %a3, [%aptr + 656];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%a0,%a1,%a2,%a3}, [%aptr];
     ld.shared.u32 %b0, [%bptr + 0];   ld.shared.u32 %b1, [%bptr + 16];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0_0, %c0_1, %c0_2, %c0_3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0_0, %c0_1, %c0_2, %c0_3};
     ld.shared.u32 %b0, [%bptr + 640]; ld.shared.u32 %b1, [%bptr + 656];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c1_0, %c1_1, %c1_2, %c1_3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c1_0, %c1_1, %c1_2, %c1_3};
 
-    ld.shared.u32 %a0, [%aptr + 32];  ld.shared.u32 %a1, [%aptr + 672]; ld.shared.u32 %a2, [%aptr + 48]; ld.shared.u32 %a3, [%aptr + 688];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%a0,%a1,%a2,%a3}, [%aptr+4352];
     ld.shared.u32 %b0, [%bptr + 32];  ld.shared.u32 %b1, [%bptr + 48];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0_0, %c0_1, %c0_2, %c0_3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0_0, %c0_1, %c0_2, %c0_3};
     ld.shared.u32 %b0, [%bptr + 672]; ld.shared.u32 %b1, [%bptr + 688];

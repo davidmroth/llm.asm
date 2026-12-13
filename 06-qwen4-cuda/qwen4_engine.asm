@@ -949,6 +949,17 @@ run_gemm_f32_b:
 ; Helper: run_rmsnorm_b(rdi=d_x, rsi=w_off, rdx=d_out, ecx=ngrp, r8d=dim, r9d=w_shared)
 ; ----------------------------------------------------------------------------
 run_rmsnorm_b:
+    xor     r10d, r10d
+    xor     r11d, r11d
+    jmp     run_rmsnorm_outputs
+run_rmsnorm_mix:
+    test    r8d, 31
+    jnz     run_rmsnorm_b
+    mov     r10, [rel g_d_pf_xq]
+    mov     r11, [rel g_d_pf_xmeta]
+run_rmsnorm_outputs:
+    mov     [rel g_kargs + 64], r10
+    mov     [rel g_kargs + 72], r11
     mov     rax, [rel g_d_slab]
     add     rax, rsi
     mov     [rel g_kargs + 0], rdi
@@ -967,7 +978,7 @@ run_rmsnorm_b:
     ; edx already holds B
     mov     ecx, 256
     mov     r8d, 1
-    mov     r9d, 8
+    mov     r9d, 10
     jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
@@ -994,17 +1005,23 @@ run_hc_mix_b:
     mov     ecx, [rel g_cfg_hc]
     mov     r8d, [rel g_cfg_hidden]
     xor     r9d, r9d
-    call    run_rmsnorm_b
+    call    run_rmsnorm_mix
 
     mark mix_normalize
     ; 2. g_d_pf_hc_lr = down_proj(g_d_pf_hnorm) [B, hc_lr]
     mov     rdi, r12
     mov     rsi, r13
-    mov     rdx, [rel g_d_pf_hnorm]
     mov     rcx, [rel g_d_pf_hc_lr]
     mov     r8d, [rel g_cfg_hc_lr]
     mov     r9d, [rel g_cfg_hc_d]
+    test    dword [rel g_cfg_hidden], 31
+    jnz     .separate_quant
+    call    run_gemm_q4_tc_preq
+    jmp     .down_ready
+.separate_quant:
+    mov     rdx, [rel g_d_pf_hnorm]
     call    run_gemm_q4_tc
+.down_ready:
 
     mark mix_down
     ; 3. Apply SiLU while converting the low-rank output, without a round trip.
@@ -3800,7 +3817,8 @@ pf_run_moe_and_shared:
 ; Processes chunk_len (1..PF_MAX_B) prompt tokens in parallel with Tensor Core
 ; Q4_0 x Q8_0 GEMM, chunked DeltaNet, and Q4_0 GQA + QSA indexing.
 ; Updates KV caches, DeltaNet SSM/conv states, PLE conv state, and PLE history.
-; Does NOT compute logits; invoke qwen4_forward_token for the final prompt token.
+; Queues layer work. qwen4_forward_token computes final logits and waits
+; for all preceding chunks on the same stream.
 ; ----------------------------------------------------------------------------
 qwen4_prefill_chunk:
     test    edx, edx
@@ -3888,6 +3906,10 @@ qwen4_prefill_chunk:
     call    cuda_htod_async
 
 .start_layers:
+    ; Release the pinned inputs before the CPU stages the next chunk.
+    ; Layer work stays queued on the same stream as the next upload and decode.
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
     mark upload
     ; 2. Batched 40-layer forward pass
     xor     ebp, ebp            ; L = 0
@@ -4242,10 +4264,10 @@ qwen4_prefill_chunk:
     jmp     .layer_lp
 
 .finish:
-    mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
     cmp     byte [rel pf_active], 0
     je      .pf_return
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
     call    pf_report
 .pf_return:
 

@@ -645,18 +645,16 @@ MB_DONE:
 {
     .shared .align 16 .u32 smem_wqg[2048];
     .shared .align 16 .u32 smem_wqu[2048];
-    .reg .pred %pr0, %pr1, %p<6>, %pb<4>, %pc<8>, %pns<4>, %pk, %prg;
+    .reg .pred %pr0, %pr1, %p<6>, %pc<8>, %pns<4>, %pk, %prg;
     .reg .u32  %lane, %warp, %gid, %tid4, %r_sub, %k_sub, %eid, %start, %end, %pos, %inter, %nb, %nexp;
     .reg .u32  %row, %row0, %row1, %blk_base, %kb, %blk, %rg, %rloc, %rglob, %hw, %t0, %t1, %t2, %t3;
     .reg .u32  %wwq_base, %off_s, %sptr_wq, %tile_stride;
-    .reg .u32  %tok_b0, %tok_b1, %tok_b2, %tok_b3;
     .reg .u32  %slot0, %slot1, %slot2, %slot3, %slot4, %slot5, %slot6, %slot7;
-    .reg .u32  %tc0, %tc1, %tc2, %tc3, %tc4, %tc5, %tc6, %tc7;
     .reg .b32  %ag0, %ag1, %ag2, %ag3, %au0, %au1, %au2, %au3, %b0, %b1;
     .reg .s32  %d0, %d1, %d2, %d3, %z0, %z1, %z2, %z3;
     .reg .u64  %wq_base, %ws_base, %xq_base, %xm_base, %poff, %ptok, %pout;
-    .reg .u64  %exp_rows, %xblock, %mblock;
-    .reg .u64  %off64, %off_nb4, %addr;
+    .reg .u64  %exp_rows;
+    .reg .u64  %off64, %addr;
     .reg .b16  %sh;
     .reg .f32  %swg0, %swg1, %swu0, %swu1, %sx0, %xb0, %sx1, %xb1, %fval, %tmp, %sig;
     .reg .f32  %g<16>, %u<16>;
@@ -702,8 +700,6 @@ MB_DONE:
     shl.b32 %row, %row, 6;
     shl.b32 %t0,  %warp, 4;
     add.u32 %row, %row, %t0;
-    setp.ge.u32 %p0, %row, %inter;
-    @%p0 bra MGT_DONE;
 
     add.u32 %row0, %row, %gid;
     add.u32 %row1, %row0, 8;
@@ -715,9 +711,6 @@ MB_DONE:
     shl.b32 %t0, %inter, 1;
     mul.wide.u32 %exp_rows, %eid, %t0;
 
-    shl.b32 %t0, %tid4, 2;
-    cvt.u64.u32 %off_nb4, %t0;
-    add.u64 %xq_base, %xq_base, %off_nb4;
     mov.s32 %z0, 0; mov.s32 %z1, 0; mov.s32 %z2, 0; mov.s32 %z3, 0;
     mov.u32 %pos, %start;
 
@@ -729,20 +722,15 @@ MGT_TILE:
     add.u32 %t0, %pos, 16; setp.lt.u32 %pns2, %t0, %end;
     add.u32 %t0, %pos, 24; setp.lt.u32 %pns3, %t0, %end;
 
-    // Load B fragment token indices
-    add.u32 %t0, %pos, %gid;     setp.lt.u32 %pb0, %t0, %end;
-    mov.u32 %tok_b0, 0; @%pb0 cvt.u64.u32 %off64, %t0; @%pb0 shl.b64 %off64, %off64, 2; @%pb0 add.u64 %addr, %ptok, %off64; @%pb0 ld.global.nc.u32 %tok_b0, [%addr];
-
-    add.u32 %t0, %t0, 8;  setp.lt.u32 %pb1, %t0, %end;
-    mov.u32 %tok_b1, 0; @%pb1 cvt.u64.u32 %off64, %t0; @%pb1 shl.b64 %off64, %off64, 2; @%pb1 add.u64 %addr, %ptok, %off64; @%pb1 ld.global.nc.u32 %tok_b1, [%addr];
-
-    add.u32 %t0, %t0, 8;  setp.lt.u32 %pb2, %t0, %end;
-    mov.u32 %tok_b2, 0; @%pb2 cvt.u64.u32 %off64, %t0; @%pb2 shl.b64 %off64, %off64, 2; @%pb2 add.u64 %addr, %ptok, %off64; @%pb2 ld.global.nc.u32 %tok_b2, [%addr];
-
-    add.u32 %t0, %t0, 8;  setp.lt.u32 %pb3, %t0, %end;
-    mov.u32 %tok_b3, 0; @%pb3 cvt.u64.u32 %off64, %t0; @%pb3 shl.b64 %off64, %off64, 2; @%pb3 add.u64 %addr, %ptok, %off64; @%pb3 ld.global.nc.u32 %tok_b3, [%addr];
-
-    // Load C/meta token indices
+    // Two banks of four blocks, each with 32 x (32 Q8 + 8 metadata bytes).
+    // Even warps with no output rows must fill their input block.
+    .shared .align 16 .b8 sxdata[10240];
+    .reg .u32 %src, %dst, %bank, %data, %scale;
+    add.u32 %t0, %pos, %lane;
+    setp.lt.u32 %p0, %t0, %end;
+    mad.wide.u32 %addr, %t0, 4, %ptok;
+    mov.u32 %src, 0;
+    @%p0 ld.global.nc.u32 %src, [%addr];
     shl.b32 %t0, %tid4, 1;
     add.u32 %slot0, %pos, %t0; add.u32 %slot1, %slot0, 1;
     add.u32 %slot2, %slot0, 8;  add.u32 %slot3, %slot0, 9;
@@ -753,17 +741,6 @@ MGT_TILE:
     setp.lt.u32 %pc2, %slot2, %end; setp.lt.u32 %pc3, %slot3, %end;
     setp.lt.u32 %pc4, %slot4, %end; setp.lt.u32 %pc5, %slot5, %end;
     setp.lt.u32 %pc6, %slot6, %end; setp.lt.u32 %pc7, %slot7, %end;
-
-    mov.u32 %tc0, 0; mov.u32 %tc1, 0; mov.u32 %tc2, 0; mov.u32 %tc3, 0;
-    mov.u32 %tc4, 0; mov.u32 %tc5, 0; mov.u32 %tc6, 0; mov.u32 %tc7, 0;
-    @%pc0 cvt.u64.u32 %off64, %slot0; @%pc0 shl.b64 %off64, %off64, 2; @%pc0 add.u64 %addr, %ptok, %off64; @%pc0 ld.global.nc.u32 %tc0, [%addr];
-    @%pc1 cvt.u64.u32 %off64, %slot1; @%pc1 shl.b64 %off64, %off64, 2; @%pc1 add.u64 %addr, %ptok, %off64; @%pc1 ld.global.nc.u32 %tc1, [%addr];
-    @%pc2 cvt.u64.u32 %off64, %slot2; @%pc2 shl.b64 %off64, %off64, 2; @%pc2 add.u64 %addr, %ptok, %off64; @%pc2 ld.global.nc.u32 %tc2, [%addr];
-    @%pc3 cvt.u64.u32 %off64, %slot3; @%pc3 shl.b64 %off64, %off64, 2; @%pc3 add.u64 %addr, %ptok, %off64; @%pc3 ld.global.nc.u32 %tc3, [%addr];
-    @%pc4 cvt.u64.u32 %off64, %slot4; @%pc4 shl.b64 %off64, %off64, 2; @%pc4 add.u64 %addr, %ptok, %off64; @%pc4 ld.global.nc.u32 %tc4, [%addr];
-    @%pc5 cvt.u64.u32 %off64, %slot5; @%pc5 shl.b64 %off64, %off64, 2; @%pc5 add.u64 %addr, %ptok, %off64; @%pc5 ld.global.nc.u32 %tc5, [%addr];
-    @%pc6 cvt.u64.u32 %off64, %slot6; @%pc6 shl.b64 %off64, %off64, 2; @%pc6 add.u64 %addr, %ptok, %off64; @%pc6 ld.global.nc.u32 %tc6, [%addr];
-    @%pc7 cvt.u64.u32 %off64, %slot7; @%pc7 shl.b64 %off64, %off64, 2; @%pc7 add.u64 %addr, %ptok, %off64; @%pc7 ld.global.nc.u32 %tc7, [%addr];
 
 
     mov.f32 %g0,  0f00000000; mov.f32 %g1,  0f00000000; mov.f32 %g2,  0f00000000; mov.f32 %g3,  0f00000000;
@@ -822,6 +799,20 @@ MGT_COPY:
     add.u32 %rloc, %rloc, 8;
     setp.lt.u32 %prg, %rloc, 16;
     @%prg bra MGT_COPY;
+    add.u32 %blk, %next_blk, %warp;
+    setp.lt.u32 %pk, %blk, %nb;
+    mad.lo.u32 %t0, %blk, %rows, %src;
+    mad.wide.u32 %addr, %t0, 32, %xq_base;
+    mov.u32 %dst, sxdata;
+    shr.u32 %bank, %write_bank, 12;
+    mad.lo.u32 %dst, %bank, 5120, %dst;
+    mad.lo.u32 %dst, %warp, 1280, %dst;
+    mad.lo.u32 %data, %lane, 32, %dst;
+    @%pk cp.async.cg.shared.global [%data], [%addr], 16;
+    @%pk cp.async.cg.shared.global [%data+16], [%addr+16], 16;
+    mad.wide.u32 %addr, %t0, 8, %xm_base;
+    mad.lo.u32 %scale, %lane, 8, %dst;
+    @%pk cp.async.ca.shared.global [%scale+1024], [%addr], 8;
     cp.async.commit_group;
     xor.b32 %write_bank, %write_bank, 4096;
     add.u32 %next_blk, %next_blk, 4;
@@ -834,7 +825,7 @@ MGT_DRAIN:
     cp.async.wait_group 0;
     xor.b32 %read_bank, %write_bank, 4096;
 MGT_COMPUTE:
-    bar.warp.sync 0xffffffff;
+    bar.sync 0;
     // Each group of four lanes loads one scale per lane, then broadcasts
     // the current block's scale to all four during the inner loop.
     .reg .f32 %gate_lo, %gate_hi, %up_lo, %up_hi;
@@ -914,16 +905,17 @@ MGT_KB:
     prmt.b32 %au3, %hw, %t0, 0x5140;
     and.b32 %au3, %au3, 0x0f0f0f0f;
 
-    // Share the block bases across all four groups of scattered token reads.
-    mul.lo.u32 %t0, %blk, %rows;
-    mad.wide.u32 %xblock, %t0, 32, %xq_base;
-    mad.wide.u32 %mblock, %t0, 8, %xm_base;
+    mov.u32 %dst, sxdata;
+    shr.u32 %bank, %read_bank, 12;
+    mad.lo.u32 %dst, %bank, 5120, %dst;
+    mad.lo.u32 %dst, %kb, 1280, %dst;
+    mad.lo.u32 %data, %gid, 32, %dst;
+    mad.lo.u32 %data, %tid4, 4, %data;
+    mad.lo.u32 %scale, %tid4, 16, %dst;
 
     // --- Subtile 0 ---
-    mad.wide.u32 %addr, %tok_b0, 32, %xblock;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
-    mad.wide.u32 %addr, %tc0, 8, %mblock; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    mad.wide.u32 %addr, %tc1, 8, %mblock; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.u32 %b0, [%data+0]; ld.shared.u32 %b1, [%data+16];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1024];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g0, %fval, %swg0, %g0;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g1, %fval, %swg0, %g1;
@@ -937,10 +929,8 @@ MGT_KB:
 
     // --- Subtile 1 ---
     @!%pns1 bra MGT_KB_NEXT;
-    mad.wide.u32 %addr, %tok_b1, 32, %xblock;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
-    mad.wide.u32 %addr, %tc2, 8, %mblock; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    mad.wide.u32 %addr, %tc3, 8, %mblock; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.u32 %b0, [%data+256]; ld.shared.u32 %b1, [%data+272];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1088];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g4, %fval, %swg0, %g4;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g5, %fval, %swg0, %g5;
@@ -954,10 +944,8 @@ MGT_KB:
 
     // --- Subtile 2 ---
     @!%pns2 bra MGT_KB_NEXT;
-    mad.wide.u32 %addr, %tok_b2, 32, %xblock;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
-    mad.wide.u32 %addr, %tc4, 8, %mblock; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    mad.wide.u32 %addr, %tc5, 8, %mblock; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.u32 %b0, [%data+512]; ld.shared.u32 %b1, [%data+528];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1152];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g8,  %fval, %swg0, %g8;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g9,  %fval, %swg0, %g9;
@@ -971,10 +959,8 @@ MGT_KB:
 
     // --- Subtile 3 ---
     @!%pns3 bra MGT_KB_NEXT;
-    mad.wide.u32 %addr, %tok_b3, 32, %xblock;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
-    mad.wide.u32 %addr, %tc6, 8, %mblock; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    mad.wide.u32 %addr, %tc7, 8, %mblock; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.u32 %b0, [%data+768]; ld.shared.u32 %b1, [%data+784];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1216];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%ag0, %ag1, %ag2, %ag3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %g12, %fval, %swg0, %g12;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %g13, %fval, %swg0, %g13;
@@ -992,7 +978,7 @@ MGT_KB_NEXT:
     @%pk bra MGT_KB;
 
 MGT_OUTER_NEXT:
-    bar.warp.sync 0xffffffff;
+    bar.sync 0;
     add.u32 %blk_base, %blk_base, 4;
     setp.lt.u32 %pk, %blk_base, %nb;
     @%pk bra MGT_OUTER;
@@ -1065,17 +1051,16 @@ MGT_DONE:
 )
 {
     .shared .align 16 .u32 smem_wq[2048];
-    .reg .pred %pr0, %pr1, %p<4>, %pb<4>, %pc<8>, %pns<4>, %pk, %prg;
+    .reg .pred %pr0, %pr1, %p<4>, %pc<8>, %pns<4>, %pk, %prg;
     .reg .u32  %lane, %warp, %gid, %tid4, %r_sub, %k_sub, %eid, %start, %end, %pos, %hid, %nb, %nexp;
     .reg .u32  %row, %row0, %row1, %blk_base, %kb, %blk, %rg, %rloc, %rglob, %hw, %t0, %t1, %t2, %t3;
     .reg .u32  %wwq_base, %off_s, %sptr_wq, %tile_stride;
-    .reg .u32  %sb0, %sb1, %sb2, %sb3;
     .reg .u32  %slot0, %slot1, %slot2, %slot3, %slot4, %slot5, %slot6, %slot7, %tokv;
     .reg .b32  %a0, %a1, %a2, %a3, %b0, %b1;
     .reg .s32  %d0, %d1, %d2, %d3, %z0, %z1, %z2, %z3;
     .reg .u64  %wq_base, %ws_base, %xq_base, %xm_base, %poff, %ptok, %psw, %pout;
-    .reg .u64  %exp_rows, %tb0, %tb1, %tb2, %tb3, %mc0, %mc1, %mc2, %mc3, %mc4, %mc5, %mc6, %mc7;
-    .reg .u64  %off64, %off_nb4, %addr;
+    .reg .u64  %exp_rows;
+    .reg .u64  %off64, %addr;
     .reg .b16  %sh;
     .reg .f32  %sw0, %sw1, %sx0, %xb0, %sx1, %xb1, %fval, %wv, %acc<16>;
 
@@ -1120,8 +1105,6 @@ MGT_DONE:
     shl.b32 %row, %row, 6;
     shl.b32 %t0,  %warp, 4;
     add.u32 %row, %row, %t0;
-    setp.ge.u32 %p0, %row, %hid;
-    @%p0 bra MDT_DONE;
 
     add.u32 %row0, %row, %gid;
     add.u32 %row1, %row0, 8;
@@ -1131,8 +1114,6 @@ MGT_DONE:
     shl.b32 %wwq_base, %warp, 10;
     mul.wide.u32 %exp_rows, %eid, %hid;
 
-    shl.b32 %t0, %tid4, 2;
-    cvt.u64.u32 %off_nb4, %t0;
     mov.s32 %z0, 0; mov.s32 %z1, 0; mov.s32 %z2, 0; mov.s32 %z3, 0;
     mov.u32 %pos, %start;
 
@@ -1144,12 +1125,12 @@ MDT_TILE:
     add.u32 %t0, %pos, 16; setp.lt.u32 %pns2, %t0, %end;
     add.u32 %t0, %pos, 24; setp.lt.u32 %pns3, %t0, %end;
 
-    add.u32 %sb0, %pos, %gid; setp.lt.u32 %pb0, %sb0, %end;
-    add.u32 %sb1, %sb0, 8;    setp.lt.u32 %pb1, %sb1, %end;
-    add.u32 %sb2, %sb0, 16;   setp.lt.u32 %pb2, %sb2, %end;
-    add.u32 %sb3, %sb0, 24;   setp.lt.u32 %pb3, %sb3, %end;
-    cvt.u64.u32 %tb0, %sb0; cvt.u64.u32 %tb1, %sb1;
-    cvt.u64.u32 %tb2, %sb2; cvt.u64.u32 %tb3, %sb3;
+    // Same two-bank layout as gate/up, but the inputs are already sorted.
+    .shared .align 16 .b8 sxdata[10240];
+    .reg .u32 %src, %dst, %bank, %data, %scale;
+    add.u32 %src, %pos, %lane;
+    setp.ge.u32 %p0, %src, %end;
+    @%p0 mov.u32 %src, 0;
 
     shl.b32 %t0, %tid4, 1;
     add.u32 %slot0, %pos, %t0; add.u32 %slot1, %slot0, 1;
@@ -1162,29 +1143,11 @@ MDT_TILE:
     setp.lt.u32 %pc4, %slot4, %end; setp.lt.u32 %pc5, %slot5, %end;
     setp.lt.u32 %pc6, %slot6, %end; setp.lt.u32 %pc7, %slot7, %end;
 
-    cvt.u64.u32 %mc0, %slot0; cvt.u64.u32 %mc1, %slot1;
-    cvt.u64.u32 %mc2, %slot2; cvt.u64.u32 %mc3, %slot3;
-    cvt.u64.u32 %mc4, %slot4; cvt.u64.u32 %mc5, %slot5;
-    cvt.u64.u32 %mc6, %slot6; cvt.u64.u32 %mc7, %slot7;
-
     mov.f32 %acc0,  0f00000000; mov.f32 %acc1,  0f00000000; mov.f32 %acc2,  0f00000000; mov.f32 %acc3,  0f00000000;
     mov.f32 %acc4,  0f00000000; mov.f32 %acc5,  0f00000000; mov.f32 %acc6,  0f00000000; mov.f32 %acc7,  0f00000000;
     mov.f32 %acc8,  0f00000000; mov.f32 %acc9,  0f00000000; mov.f32 %acc10, 0f00000000; mov.f32 %acc11, 0f00000000;
     mov.f32 %acc12, 0f00000000; mov.f32 %acc13, 0f00000000; mov.f32 %acc14, 0f00000000; mov.f32 %acc15, 0f00000000;
 
-    // Redirect inactive lanes to row zero; stores remain masked.
-    @!%pb0 mov.u64 %tb0, 0;
-    @!%pb1 mov.u64 %tb1, 0;
-    @!%pb2 mov.u64 %tb2, 0;
-    @!%pb3 mov.u64 %tb3, 0;
-    @!%pc0 mov.u64 %mc0, 0;
-    @!%pc1 mov.u64 %mc1, 0;
-    @!%pc2 mov.u64 %mc2, 0;
-    @!%pc3 mov.u64 %mc3, 0;
-    @!%pc4 mov.u64 %mc4, 0;
-    @!%pc5 mov.u64 %mc5, 0;
-    @!%pc6 mov.u64 %mc6, 0;
-    @!%pc7 mov.u64 %mc7, 0;
     // Each lane queues two 16-byte copies per matrix. Scale loads
     // and address arithmetic run while the next four blocks arrive.
     mov.u32 %blk_base, 0;
@@ -1221,6 +1184,20 @@ MDT_COPY:
     add.u32 %rloc, %rloc, 8;
     setp.lt.u32 %prg, %rloc, 16;
     @%prg bra MDT_COPY;
+    add.u32 %blk, %next_blk, %warp;
+    setp.lt.u32 %pk, %blk, %nb;
+    mad.lo.u32 %t0, %blk, %rows, %src;
+    mad.wide.u32 %addr, %t0, 32, %xq_base;
+    mov.u32 %dst, sxdata;
+    shr.u32 %bank, %write_bank, 12;
+    mad.lo.u32 %dst, %bank, 5120, %dst;
+    mad.lo.u32 %dst, %warp, 1280, %dst;
+    mad.lo.u32 %data, %lane, 32, %dst;
+    @%pk cp.async.cg.shared.global [%data], [%addr], 16;
+    @%pk cp.async.cg.shared.global [%data+16], [%addr+16], 16;
+    mad.wide.u32 %addr, %t0, 8, %xm_base;
+    mad.lo.u32 %scale, %lane, 8, %dst;
+    @%pk cp.async.ca.shared.global [%scale+1024], [%addr], 8;
     cp.async.commit_group;
     xor.b32 %write_bank, %write_bank, 4096;
     add.u32 %next_blk, %next_blk, 4;
@@ -1233,7 +1210,7 @@ MDT_DRAIN:
     cp.async.wait_group 0;
     xor.b32 %read_bank, %write_bank, 4096;
 MDT_COMPUTE:
-    bar.warp.sync 0xffffffff;
+    bar.sync 0;
     mov.u32 %kb, 0;
 MDT_KB:
     add.u32 %blk, %blk_base, %kb;
@@ -1276,14 +1253,18 @@ MDT_KB:
     prmt.b32 %a3, %hw, %t0, 0x5140;
     and.b32 %a3, %a3, 0x0f0f0f0f;
 
-    mul.wide.u32 %off64, %blk, %rows;
+    mov.u32 %dst, sxdata;
+    shr.u32 %bank, %read_bank, 12;
+    mad.lo.u32 %dst, %bank, 5120, %dst;
+    mad.lo.u32 %dst, %kb, 1280, %dst;
+    mad.lo.u32 %data, %gid, 32, %dst;
+    mad.lo.u32 %data, %tid4, 4, %data;
+    mad.lo.u32 %scale, %tid4, 16, %dst;
 
     // --- Subtile 0 ---
-    add.u64 %addr, %tb0, %off64; shl.b64 %addr, %addr, 5; add.u64 %addr, %addr, %xq_base; add.u64 %addr, %addr, %off_nb4;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
+    ld.shared.u32 %b0, [%data+0]; ld.shared.u32 %b1, [%data+16];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
-    add.u64 %addr, %mc0, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    add.u64 %addr, %mc1, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1024];
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc0, %fval, %sw0, %acc0;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc1, %fval, %sw0, %acc1;
     cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc2, %fval, %sw1, %acc2;
@@ -1291,11 +1272,9 @@ MDT_KB:
 
     // --- Subtile 1 ---
     @!%pns1 bra MDT_KB_NEXT;
-    add.u64 %addr, %tb1, %off64; shl.b64 %addr, %addr, 5; add.u64 %addr, %addr, %xq_base; add.u64 %addr, %addr, %off_nb4;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
+    ld.shared.u32 %b0, [%data+256]; ld.shared.u32 %b1, [%data+272];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
-    add.u64 %addr, %mc2, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    add.u64 %addr, %mc3, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1088];
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc4, %fval, %sw0, %acc4;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc5, %fval, %sw0, %acc5;
     cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc6, %fval, %sw1, %acc6;
@@ -1303,11 +1282,9 @@ MDT_KB:
 
     // --- Subtile 2 ---
     @!%pns2 bra MDT_KB_NEXT;
-    add.u64 %addr, %tb2, %off64; shl.b64 %addr, %addr, 5; add.u64 %addr, %addr, %xq_base; add.u64 %addr, %addr, %off_nb4;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
+    ld.shared.u32 %b0, [%data+512]; ld.shared.u32 %b1, [%data+528];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
-    add.u64 %addr, %mc4, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    add.u64 %addr, %mc5, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1152];
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc8,  %fval, %sw0, %acc8;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc9,  %fval, %sw0, %acc9;
     cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc10, %fval, %sw1, %acc10;
@@ -1315,11 +1292,9 @@ MDT_KB:
 
     // --- Subtile 3 ---
     @!%pns3 bra MDT_KB_NEXT;
-    add.u64 %addr, %tb3, %off64; shl.b64 %addr, %addr, 5; add.u64 %addr, %addr, %xq_base; add.u64 %addr, %addr, %off_nb4;
-    ld.global.nc.u32 %b0, [%addr + 0]; ld.global.nc.u32 %b1, [%addr + 16];
+    ld.shared.u32 %b0, [%data+768]; ld.shared.u32 %b1, [%data+784];
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z0, %z1, %z2, %z3};
-    add.u64 %addr, %mc6, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx0, %xb0}, [%addr];
-    add.u64 %addr, %mc7, %off64; shl.b64 %addr, %addr, 3; add.u64 %addr, %xm_base, %addr; ld.global.nc.v2.f32 {%sx1, %xb1}, [%addr];
+    ld.shared.v4.f32 {%sx0,%xb0,%sx1,%xb1}, [%scale+1216];
     cvt.rn.f32.s32 %fval, %d0; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc12, %fval, %sw0, %acc12;
     cvt.rn.f32.s32 %fval, %d1; fma.rn.f32 %fval, %fval, %sx1, %xb1; fma.rn.f32 %acc13, %fval, %sw0, %acc13;
     cvt.rn.f32.s32 %fval, %d2; fma.rn.f32 %fval, %fval, %sx0, %xb0; fma.rn.f32 %acc14, %fval, %sw1, %acc14;
@@ -1331,7 +1306,7 @@ MDT_KB_NEXT:
     @%pk bra MDT_KB;
 
 MDT_OUTER_NEXT:
-    bar.warp.sync 0xffffffff;
+    bar.sync 0;
     add.u32 %blk_base, %blk_base, 4;
     setp.lt.u32 %pk, %blk_base, %nb;
     @%pk bra MDT_OUTER;
