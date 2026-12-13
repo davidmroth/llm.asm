@@ -101,6 +101,7 @@ kn_gqa_reduce:      db "gqa_q4_splitk_reduce", 0
 
 kn_quant_q8_bm:     db "quantize_q8_0_blockmajor", 0
 kn_gemm_q4_tc:      db "gemm_q4_0_tc", 0
+kn_hc_up_mix_b:       db "hc_up_mix_q4", 0
 kn_gemm_q4_narrow:  db "gemm_q4_0_narrow", 0
 kn_moe_bucket:      db "moe_bucket_tokens", 0
 kn_moe_gu_tc:       db "moe_gate_up_grouped_tc", 0
@@ -109,10 +110,10 @@ kn_moe_dn_tc:       db "moe_down_grouped_tc", 0
 kn_rmsnorm_b:       db "rmsnorm_zero_centered_batched", 0
 kn_rmsnorm_g_b:     db "rmsnorm_gated_sigmoid_batched", 0
 kn_gemm_f32_b:      db "gemm_f32_batched", 0
+kn_router_quad:     db "router_scores_quad", 0
 kn_hc_mix_b:        db "hc_mix_streams_batched", 0
 kn_hc_inj_b:        db "hc_inject_streams_batched", 0
 kn_swiglu_b:        db "swiglu_vec_batched", 0
-kn_add_gated_b:     db "add_gated_vec_batched", 0
 kn_ple_gate_b:      db "ple_gate_step_batched", 0
 kn_conv1d_b:        db "conv1d_silu_batched", 0
 kn_moe_rtr_b:       db "moe_router_topk_batched", 0
@@ -186,6 +187,7 @@ fn_gqa_reduce:      resq 1
 
 fn_quant_q8_bm:     resq 1
 fn_gemm_q4_tc:      resq 1
+fn_hc_up_mix_b:       resq 1
 fn_gemm_q4_narrow:  resq 1
 fn_moe_bucket:      resq 1
 fn_moe_gu_tc:       resq 1
@@ -194,10 +196,10 @@ fn_moe_dn_tc:       resq 1
 fn_rmsnorm_b:       resq 1
 fn_rmsnorm_g_b:     resq 1
 fn_gemm_f32_b:      resq 1
+fn_router_quad:     resq 1
 fn_hc_mix_b:        resq 1
 fn_hc_inj_b:        resq 1
 fn_swiglu_b:        resq 1
-fn_add_gated_b:     resq 1
 fn_ple_gate_b:      resq 1
 fn_conv1d_b:        resq 1
 fn_moe_rtr_b:       resq 1
@@ -358,7 +360,6 @@ g_host_pf_ple:      resq 1
 pf_scratch_begin:
 g_d_pf_h:           resq 1
 g_d_pf_hnorm:       resq 1
-g_d_pf_hc_up:       resq 1
 g_d_pf_hc_lr:       resq 1
 g_d_pf_hc_inj:      resq 1
 g_d_pf_x:           resq 1
@@ -377,7 +378,7 @@ g_d_pf_ple_emb:     resq 1
 g_d_pf_router:      resq 1
 g_d_pf_exp_ids:     resq 1
 g_d_pf_exp_w:       resq 1
-g_d_pf_moe_offsets: resq 1
+g_d_pf_moe_tasks: resq 1
 g_d_pf_moe_tok_idx: resq 1
 g_d_pf_moe_sorted_w: resq 1
 g_d_pf_sh_act:      resq 1
@@ -389,7 +390,8 @@ g_d_pf_idx_scores:  resq 1
 g_d_pf_idx_topk:    resq 1
 pf_scratch_end:
 
-; Disjoint phase aliases into qkv / qkv_conv / z / attn_out / hc_up / hnorm
+; Disjoint phase aliases into qkv / qkv_conv / z / attn_out / hnorm
+g_d_pf_hc_up:       resq 1
 g_d_pf_qg:          resq 1
 g_d_pf_q:           resq 1
 g_d_pf_gate:        resq 1
@@ -921,6 +923,11 @@ run_gemm_q4_tc_preq:
 ; Helper: run_gemm_f32_b(rdi=w_off, rsi=d_x, rdx=d_y, ecx=M, r8d=K)
 ; ----------------------------------------------------------------------------
 run_gemm_f32_b:
+    xor     r10d, r10d
+    xor     r11d, r11d
+run_gemm_f32_pair_b:
+    mov     [rel g_kargs + 48], r10
+    mov     [rel g_kargs + 56], r11
     mov     rax, [rel g_d_slab]
     add     rax, rdi
     mov     [rel g_kargs + 0], rax
@@ -934,6 +941,11 @@ run_gemm_f32_b:
     mov     rdi, [rel fn_gemm_f32_b]
     lea     esi, [ecx + 3]
     shr     esi, 2
+    test    r10, r10
+    jz      .ordinary
+    shr     edx, 2
+    jmp     .launch
+.ordinary:
     ; Narrow projections need more independent blocks to fill the GPU.
     cmp     ecx, 4
     jbe     .launch
@@ -942,7 +954,7 @@ run_gemm_f32_b:
 .launch:
     mov     ecx, 32
     mov     r8d, 4
-    mov     r9d, 6
+    mov     r9d, 8
     jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
@@ -1034,6 +1046,39 @@ run_hc_mix_b:
     mov     eax, [rel g_cfg_inv_hc]
     call    run_quant_q8_mix
 
+    ; Keep all four streams on chip for full tiles of the native model.
+    cmp     dword [rel g_cfg_hc_lr], 256
+    jne     .split_mix
+    cmp     dword [rel g_cfg_hidden], 2048
+    jne     .split_mix
+    cmp     dword [rel g_cfg_hc], 4
+    jne     .split_mix
+    mov     edx, [rel g_pf_B]
+    test    edx, 31
+    jnz     .split_mix
+    mov     rax, [rel g_d_slab]
+    lea     rcx, [rax + r14]
+    mov     [rel g_kargs], rcx
+    add     rax, r15
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_pf_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_pf_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     rax, [rel g_d_pf_x]
+    mov     [rel g_kargs + 32], rax
+    mov     [rel g_kargs + 40], edx
+    mov     rax, [rel g_d_pf_hnorm]
+    mov     [rel g_kargs + 48], rax
+    mov     rdi, [rel fn_hc_up_mix_b]
+    mov     esi, 128
+    shr     edx, 5
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 7
+    call    dispatch_kernel
+    jmp     .mixed
+.split_mix:
     ; 4. g_d_pf_hc_up = up_proj(g_d_pf_hc_lr) [B, hc_d]
     mov     rdi, r14
     mov     rsi, r15
@@ -1064,6 +1109,7 @@ run_hc_mix_b:
     mov     r9d, 6
     call    dispatch_kernel
 
+.mixed:
     mark mix_streams
     ; 6. If inj_off != 0: g_d_pf_hc_inj = gemm_f32_batched(inj_w, hnorm)
     test    rbx, rbx
@@ -1088,6 +1134,11 @@ run_hc_mix_b:
 ; Helper: run_hc_inject_b(void)
 ; ----------------------------------------------------------------------------
 run_hc_inject_b:
+    xor     eax, eax
+run_hc_inject_shared_b:
+    mov     [rel g_kargs + 48], rax
+    mov     rax, [rel g_d_pf_sh_glogit]
+    mov     [rel g_kargs + 56], rax
     mov     rax, [rel g_d_pf_h]
     mov     [rel g_kargs + 0], rax
     mov     rax, [rel g_d_pf_y]
@@ -1105,7 +1156,7 @@ run_hc_inject_b:
     shr     esi, 8
     mov     ecx, 256
     mov     r8d, 1
-    mov     r9d, 6
+    mov     r9d, 8
     jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
@@ -1381,6 +1432,7 @@ qwen4_init:
     mov     r15, rax
     LOAD_Q4_FN kn_quant_q8_bm,   fn_quant_q8_bm
     LOAD_Q4_FN kn_gemm_q4_tc,    fn_gemm_q4_tc
+    LOAD_Q4_FN kn_hc_up_mix_b,     fn_hc_up_mix_b
     LOAD_Q4_FN kn_gemm_q4_narrow, fn_gemm_q4_narrow
     LOAD_Q4_FN kn_moe_bucket,    fn_moe_bucket
     LOAD_Q4_FN kn_moe_gu_tc,     fn_moe_gu_tc
@@ -1393,10 +1445,10 @@ qwen4_init:
     LOAD_Q4_FN kn_rmsnorm_b,     fn_rmsnorm_b
     LOAD_Q4_FN kn_rmsnorm_g_b,   fn_rmsnorm_g_b
     LOAD_Q4_FN kn_gemm_f32_b,    fn_gemm_f32_b
+    LOAD_Q4_FN kn_router_quad,   fn_router_quad
     LOAD_Q4_FN kn_hc_mix_b,      fn_hc_mix_b
     LOAD_Q4_FN kn_hc_inj_b,      fn_hc_inj_b
     LOAD_Q4_FN kn_swiglu_b,      fn_swiglu_b
-    LOAD_Q4_FN kn_add_gated_b,   fn_add_gated_b
     LOAD_Q4_FN kn_ple_gate_b,    fn_ple_gate_b
     LOAD_Q4_FN kn_conv1d_b,      fn_conv1d_b
     LOAD_Q4_FN kn_moe_rtr_b,     fn_moe_rtr_b
@@ -1678,7 +1730,6 @@ qwen4_init:
     imul    r12, rax, PF_UNIT * 4
     PF_SIZE r12, g_d_pf_h
     PF_SIZE r12, g_d_pf_hnorm
-    PF_SIZE r12, g_d_pf_hc_up
 
     mov     eax, [rel g_cfg_hidden]
     imul    r13, rax, PF_UNIT * 4
@@ -1810,10 +1861,14 @@ qwen4_init:
 
     mov     eax, [rel g_cfg_nexp]
     inc     eax
-    shl     rax, 2
+    ; One header, one partial tile per expert and all complete tiles.
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, PF_UNIT / 32
+    add     eax, ecx
+    shl     rax, 4
     add     rax, 4095
     and     rax, -4096
-    PF_SIZE rax, g_d_pf_moe_offsets
+    PF_SIZE rax, g_d_pf_moe_tasks
 
     mov     eax, [rel g_cfg_sh_inter]
     imul    rax, PF_UNIT * 4
@@ -1916,6 +1971,10 @@ qwen4_init:
 
     ; Bind disjoint phase aliases
     mov     rax, [rel g_d_pf_qkv]
+    ; PLE consumes the raw key before normalizing the query. Mixing
+    ; finishes before attention or expert processing needs this storage.
+    mov     [rel g_d_pf_hc_up], rax
+    mov     [rel g_d_pf_ple_qn], rax
     mov     [rel g_d_pf_qg], rax
     mov     [rel g_d_pf_moe_act], rax
     mov     [rel g_d_pf_ple_k], rax
@@ -1934,8 +1993,6 @@ qwen4_init:
 
     mov     rax, [rel g_d_pf_attn_out]
     mov     [rel g_d_pf_sh_gu], rax
-    mov     rax, [rel g_d_pf_hc_up]
-    mov     [rel g_d_pf_ple_qn], rax
     mov     rax, [rel g_d_pf_hnorm]
     mov     [rel g_d_pf_ple_gated], rax
 
@@ -3579,15 +3636,12 @@ pf_run_qsa_indexer:
 ; Helper: pf_run_moe_and_shared(rdi=layer_desc)
 ; Executes batched router -> bucketed Tensor Core MoE -> shared expert -> inject.
 ; ----------------------------------------------------------------------------
-; Larger chunks put more tokens into each expert's queue.
+; Sum of ceil(count / 32) is bounded by total / 32 + nexp.
 %macro PF_EXPERT_GRID 0
-    cmp     dword [rel g_pf_B], 256
-    jb      %%ready
-    shl     edx, 3
-    cmp     dword [rel g_pf_B], 4096
-    jb      %%ready
-    shl     edx, 1
-%%ready:
+    mov     ecx, [rel g_pf_B]
+    imul    ecx, [rel g_cfg_topk]
+    shr     ecx, 5
+    add     edx, ecx
 %endmacro
 
 pf_run_moe_and_shared:
@@ -3599,8 +3653,28 @@ pf_run_moe_and_shared:
     mov     rdx, [rel g_d_pf_router]
     mov     ecx, [rel g_cfg_nexp]
     mov     r8d, [rel g_cfg_hidden]
+    cmp     ecx, 256
+    jne     .generic_scores
+    cmp     r8d, 2048
+    jne     .generic_scores
+    test    dword [rel g_pf_B], 15
+    jnz     .generic_scores
+    add     rdi, [rel g_d_slab]
+    mov     [rel g_kargs], rdi
+    mov     [rel g_kargs + 8], rsi
+    mov     [rel g_kargs + 16], rdx
+    mov     rdi, [rel fn_router_quad]
+    mov     esi, 16
+    mov     edx, [rel g_pf_B]
+    shr     edx, 4
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 3
+    call    dispatch_kernel
+    jmp     .scores_ready
+.generic_scores:
     call    run_gemm_f32_b
-
+.scores_ready:
     ; moe_router_topk_batched(logits, ids, weights, nexp, topk) -- 5 params, grid.x = B
     mov     rax, [rel g_d_pf_router]
     mov     [rel g_kargs + 0], rax
@@ -3620,12 +3694,12 @@ pf_run_moe_and_shared:
     mov     r9d, 5
     call    dispatch_kernel
 
-    ; moe_bucket_tokens(exp_ids, exp_w, offsets, tok_idx, sorted_w, B, topk, nexp)
+    ; moe_bucket_tokens(exp_ids, exp_w, tasks, tok_idx, sorted_w, B, topk, nexp)
     mov     rax, [rel g_d_pf_exp_ids]
     mov     [rel g_kargs + 0], rax
     mov     rax, [rel g_d_pf_exp_w]
     mov     [rel g_kargs + 8], rax
-    mov     rax, [rel g_d_pf_moe_offsets]
+    mov     rax, [rel g_d_pf_moe_tasks]
     mov     [rel g_kargs + 16], rax
     mov     rax, [rel g_d_pf_moe_tok_idx]
     mov     [rel g_kargs + 24], rax
@@ -3667,7 +3741,7 @@ pf_run_moe_and_shared:
     mov     [rel g_kargs + 16], rax
     mov     rax, [rel g_d_pf_xmeta]
     mov     [rel g_kargs + 24], rax
-    mov     rax, [rel g_d_pf_moe_offsets]
+    mov     rax, [rel g_d_pf_moe_tasks]
     mov     [rel g_kargs + 32], rax
     mov     rax, [rel g_d_pf_moe_tok_idx]
     mov     [rel g_kargs + 40], rax
@@ -3679,16 +3753,15 @@ pf_run_moe_and_shared:
     shr     ecx, 5
     mov     [rel g_kargs + 64], ecx
     mov     edx, [rel g_cfg_nexp]
-    mov     [rel g_kargs + 72], edx
     mov     ecx, [rel g_pf_B]
-    mov     [rel g_kargs + 80], ecx
+    mov     [rel g_kargs + 72], ecx
     mov     rdi, [rel fn_moe_gu_tc]
     lea     esi, [eax + 63]
     shr     esi, 6
     PF_EXPERT_GRID
     mov     ecx, 32
     mov     r8d, 4
-    mov     r9d, 11
+    mov     r9d, 10
     call    dispatch_kernel
 
     mark expert_gate_up
@@ -3722,7 +3795,7 @@ pf_run_moe_and_shared:
     mov     [rel g_kargs + 16], rax
     mov     rax, [rel g_d_pf_moe_xmeta]
     mov     [rel g_kargs + 24], rax
-    mov     rax, [rel g_d_pf_moe_offsets]
+    mov     rax, [rel g_d_pf_moe_tasks]
     mov     [rel g_kargs + 32], rax
     mov     rax, [rel g_d_pf_moe_tok_idx]
     mov     [rel g_kargs + 40], rax
@@ -3736,17 +3809,16 @@ pf_run_moe_and_shared:
     shr     ecx, 5
     mov     [rel g_kargs + 72], ecx
     mov     edx, [rel g_cfg_nexp]
-    mov     [rel g_kargs + 80], edx
     mov     ecx, [rel g_pf_B]
     imul    ecx, [rel g_cfg_topk]
-    mov     [rel g_kargs + 88], ecx
+    mov     [rel g_kargs + 80], ecx
     mov     rdi, [rel fn_moe_dn_tc]
     lea     esi, [eax + 63]
     shr     esi, 6
     PF_EXPERT_GRID
     mov     ecx, 32
     mov     r8d, 4
-    mov     r9d, 12
+    mov     r9d, 11
     call    dispatch_kernel
 
     mark expert_down
@@ -3790,25 +3862,8 @@ pf_run_moe_and_shared:
     mov     r8d, [rel g_cfg_hidden]
     call    run_gemm_f32_b
 
-    mov     rax, [rel g_d_pf_y]
-    mov     [rel g_kargs + 0], rax
     mov     rax, [rel g_d_pf_sh_out]
-    mov     [rel g_kargs + 8], rax
-    mov     rax, [rel g_d_pf_sh_glogit]
-    mov     [rel g_kargs + 16], rax
-    mov     edx, [rel g_pf_B]
-    mov     [rel g_kargs + 24], edx
-    mov     eax, [rel g_cfg_hidden]
-    mov     [rel g_kargs + 32], eax
-    mov     rdi, [rel fn_add_gated_b]
-    lea     esi, [eax + 255]
-    shr     esi, 8
-    mov     ecx, 256
-    mov     r8d, 1
-    mov     r9d, 5
-    call    dispatch_kernel
-
-    call    run_hc_inject_b
+    call    run_hc_inject_shared_b
     pop     r12
     ret
 
@@ -3974,6 +4029,18 @@ qwen4_prefill_chunk:
     mov     rdx, [rel g_d_pf_a]
     mov     ecx, [rel g_cfg_linvh]
     mov     r8d, [rel g_cfg_hidden]
+    cmp     ecx, 32
+    jne     .separate_controls
+    cmp     r8d, 2048
+    jne     .separate_controls
+    test    dword [rel g_pf_B], 3
+    jnz     .separate_controls
+    mov     r10, [rel g_d_slab]
+    add     r10, [r12 + LD_ATTN_A4]
+    mov     r11, [rel g_d_pf_b]
+    call    run_gemm_f32_pair_b
+    jmp     .controls_done
+.separate_controls:
     call    run_gemm_f32_b
 
     mov     rdi, [r12 + LD_ATTN_A4]
@@ -3984,6 +4051,7 @@ qwen4_prefill_chunk:
     call    run_gemm_f32_b
 
     ; conv1d_silu_batched(qkv, cstate, w, qkv_conv, B, qkv_dim, convk, 1)
+.controls_done:
     mark linear_gates
     mov     rax, [rel g_d_pf_qkv]
     mov     [rel g_kargs + 0], rax
@@ -4018,7 +4086,7 @@ qwen4_prefill_chunk:
     call    pf_run_deltanet_chunks
     mark linear_attention
 
-    ; rmsnorm_gated_sigmoid_batched(attn_out, z, norm, attn_out, B, linvh, linhd, eps)
+    ; Whole warps can pack the gated output directly for the projection.
     mov     rax, [rel g_d_pf_attn_out]
     mov     [rel g_kargs + 0], rax
     mov     rcx, [rel g_d_pf_z]
@@ -4035,11 +4103,17 @@ qwen4_prefill_chunk:
     mov     [rel g_kargs + 48], eax
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 56], eax
+    xor     eax, eax
+    test    dword [rel g_cfg_linhd], 31
+    cmovz   rax, [rel g_d_pf_xq]
+    mov     [rel g_kargs + 64], rax
+    mov     rax, [rel g_d_pf_xmeta]
+    mov     [rel g_kargs + 72], rax
     mov     rdi, [rel fn_rmsnorm_g_b]
     ; esi = linvh, edx = B
     mov     ecx, 128
     mov     r8d, 1
-    mov     r9d, 8
+    mov     r9d, 10
     call    dispatch_kernel
 
     mov     rdi, [r12 + LD_ATTN_A2_WQ]
@@ -4048,7 +4122,13 @@ qwen4_prefill_chunk:
     mov     rcx, [rel g_d_pf_y]
     mov     r8d, [rel g_cfg_hidden]
     mov     r9d, r15d
+    test    dword [rel g_cfg_linhd], 31
+    jnz     .pack_separately
+    call    run_gemm_q4_tc_preq
+    jmp     .linear_projected
+.pack_separately:
     call    run_gemm_q4_tc
+.linear_projected:
     inc     qword [rsp + 8]     ; lin_idx++
     jmp     .attn_inject
 

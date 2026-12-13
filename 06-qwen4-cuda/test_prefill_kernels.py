@@ -116,8 +116,8 @@ def alloc_blockmajor(rows, width):
     return alloc_empty(pitch * width), alloc_empty(pitch * (width // 32) * 8)
 
 
-def test_mixer_norm_outputs():
-    B, groups, dim = 35, 4, 2048
+def test_mixer_norm_outputs(gated=False):
+    B, groups, dim = (35, 32, 128) if gated else (35, 4, 2048)
     x = rng.standard_normal((B, groups, dim)).astype(np.float32)
     x[0] = 0
     dx, dw = alloc_upload(x), alloc_upload(x[1])
@@ -126,20 +126,45 @@ def test_mixer_norm_outputs():
     norm = get_fn(mod_pf, "rmsnorm_zero_centered_batched")
     args = [dx, dw, out, ctypes.c_uint32(B), ctypes.c_uint32(groups),
             ctypes.c_uint32(dim), ctypes.c_uint32(0), ctypes.c_float(1e-6)]
+    if gated:
+        norm = get_fn(mod_pf, "rmsnorm_gated_sigmoid_batched")
+        args = [dx, dx, dw, out, ctypes.c_uint32(B), ctypes.c_uint32(groups),
+                ctypes.c_uint32(dim), ctypes.c_float(1e-6)]
+    threads = (128 if gated else 256, 1, 1)
     nb, pitch = groups * dim // 32, (B + 31) & ~31
-    launch(norm, (groups, B, 1), (256, 1, 1), args + [dq, dm])
-    values = download(out, x.shape)
+    launch(norm, (groups, B, 1), threads, args + [dq, dm])
+    if not gated:
+        values = download(out, x.shape)
     packed = download(dq, (nb, pitch, 32), np.int8)[:, :B]
     meta = download(dm, (nb, pitch, 2))[:, :B]
-    launch(norm, (groups, B, 1), (256, 1, 1), args + [ctypes.c_uint64(0)] * 2)
-    np.testing.assert_array_equal(values, download(out, x.shape))
+    launch(norm, (groups, B, 1), threads, args + [ctypes.c_uint64(0)] * 2)
+    if not gated:
+        np.testing.assert_array_equal(values, download(out, x.shape))
     launch(get_fn(mod_tc, "quantize_q8_0_blockmajor"), (nb // 4, B, 1), (32, 4, 1), [
         out, dq, dm, ctypes.c_uint32(B), ctypes.c_uint32(nb), ctypes.c_float(0)
     ])
     np.testing.assert_array_equal(packed, download(dq, (nb, pitch, 32), np.int8)[:, :B])
     np.testing.assert_array_equal(meta, download(dm, (nb, pitch, 2))[:, :B])
     free_dptr(dx, dw, out, dq, dm)
-    print("  [PASS] mixer normalization outputs")
+    print(f"  [PASS] normalization outputs (gated={gated})")
+
+
+def test_shared_injection():
+    B, groups, dim = 5, 4, 259
+    h, y, inj, shared, gate = [alloc_upload(rng.standard_normal(shape).astype(np.float32))
+                               for shape in [(B, groups, dim), (B, dim), (B, groups), (B, dim), (B,)]]
+    original = download(h, (B, groups, dim))
+    reference = alloc_upload(original)
+    grid, threads = (2, B, 1), (256, 1, 1)
+    sizes = [ctypes.c_uint32(n) for n in (B, groups, dim)]
+    inject = get_fn(mod_pf, "hc_inject_streams_batched")
+    launch(inject, grid, threads, [h, y, inj, *sizes, shared, gate])
+    launch(get_fn(mod_pf, "add_gated_vec_batched"), grid, threads,
+           [y, shared, gate, sizes[0], sizes[2]])
+    launch(inject, grid, threads, [reference, y, inj, *sizes, ctypes.c_uint64(0), gate])
+    np.testing.assert_array_equal(download(h, original.shape), download(reference, original.shape))
+    free_dptr(h, y, inj, shared, gate, reference)
+    print("  [PASS] shared expert injection")
 
 
 def test_fused_mix_quantization():
@@ -156,6 +181,14 @@ def test_fused_mix_quantization():
         ])
         return download(dq, (8, 64, 32), np.int8)[:, :B], download(dm, (8, 64, 2))[:, :B]
 
+    packed, _ = convert(0)
+    blocks = x.reshape(B, 8, 32)
+    peak = np.max(np.abs(blocks), axis=-1, keepdims=True)
+    inv = np.divide(127, peak, out=np.zeros_like(peak), where=peak > 0)
+    q = np.rint(blocks * inv).astype(np.int8).reshape(B, 8, 4, 8)
+    expected = q[..., [0, 2, 4, 6, 1, 3, 5, 7]].reshape(B, 8, 32)
+    np.testing.assert_array_equal(packed, expected.transpose(1, 0, 2))
+
     fused = convert(0.25)
     launch(get_fn(mod_pf, "hc_silu_scale_batched"), (B, 1, 1), (256, 1, 1), [
         dx, ctypes.c_uint32(B), ctypes.c_uint32(width), ctypes.c_float(0.25)
@@ -171,7 +204,7 @@ def test_gemm_q4_0_tc():
     fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
 
     for B, M, K in [(256, 2048, 2048), (13, 512, 2048), (256, 8192, 2048),
-                    (109, 67, 288), (35, 256, 128), (56, 256, 8192)]:
+                    (109, 67, 288), (35, 256, 128), (56, 256, 8192), (96, 8192, 256)]:
         nb = K // 32
         x = (rng.standard_normal((B, K)) * 0.5).astype(np.float32)
         w = (rng.standard_normal((M, K)) * 0.05).astype(np.float32)
@@ -188,6 +221,18 @@ def test_gemm_q4_0_tc():
         launch(fn_gm, ((M + 63) // 64, (B + 31) // 32, 1), (32, 4, 1), args)
 
         got = download(dy, (B, M))
+        if M == 8192 and K == 256:
+            norm = alloc_upload(rng.standard_normal((B, M)).astype(np.float32))
+            out = alloc_empty(B * 2048 * 4)
+            launch(get_fn(mod_pf, "hc_mix_streams_batched"), (8, B, 1), (256, 1, 1), [
+                norm, dy, out, ctypes.c_uint32(B), ctypes.c_uint32(4), ctypes.c_uint32(2048)
+            ])
+            expected = download(out, (B, 2048))
+            lib.cuMemsetD8_v2(out, 0, expected.nbytes)
+            launch(get_fn(mod_tc, "hc_up_mix_q4"), (128, B // 32, 1), (32, 4, 1),
+                   [dwq, dws, dxq, dxm, out, ctypes.c_uint32(B), norm])
+            np.testing.assert_array_equal(download(out, expected.shape), expected)
+            free_dptr(norm, out)
         if M == 256 and B % 8 == 0 and nb % 2 == 0:
             lib.cuMemsetD8_v2(dy, 0, B * M * 4)
             launch(get_fn(mod_tc, "gemm_q4_0_narrow"), (M // 64, B // 8, 1), (32, 4, 1), args)
@@ -198,12 +243,38 @@ def test_gemm_q4_0_tc():
         print(f"  [PASS] gemm_q4_0_tc ({B}x{M}x{K}) max_err={err:.2e}")
 
 
-def test_moe_grouped_tc(hid=2048, inter=512, workers=8):
+def test_expert_schedule():
+    # Idle experts, exact boundaries and one queue beyond the old 16 workers.
+    counts = [0, 1, 31, 32, 33, 0, 1025, 64]
+    ids = np.repeat(np.arange(len(counts), dtype=np.uint32), counts)
+    total = len(ids)
+    d_ids = alloc_upload(ids)
+    d_weights = alloc_upload(np.ones(total, dtype=np.float32))
+    tasks = alloc_empty((1 + len(counts) + total // 32) * 16)
+    tokens, weights = alloc_empty(total * 4), alloc_empty(total * 4)
+    launch(get_fn(mod_tc, "moe_bucket_tokens"), (1, 1, 1), (256, 1, 1), [
+        d_ids, d_weights, tasks, tokens, weights, ctypes.c_uint32(total),
+        ctypes.c_uint32(1), ctypes.c_uint32(len(counts))
+    ])
+    expected = []
+    start = 0
+    for expert, count in enumerate(counts):
+        end = start + count
+        expected.extend((expert, pos, end) for pos in range(start, end, 32))
+        start = end
+    table = download(tasks, (1 + len(expected), 4), np.uint32)
+    assert table[0, 0] == len(expected)
+    np.testing.assert_array_equal(table[1:, :3], expected)
+    free_dptr(d_ids, d_weights, tasks, tokens, weights)
+    print("  [PASS] load-balanced expert schedule")
+
+
+def test_moe_grouped_tc(hid=2048, inter=512):
     B, nexp, topk = 257, 256, 8
     nb_h, nb_i = hid // 32, inter // 32
     x = (rng.standard_normal((B, hid)) * 0.5).astype(np.float32)
     exp_ids = np.array([rng.choice(nexp, size=topk, replace=False) for _ in range(B)], dtype=np.uint32)
-    # Force a busy expert, including a second pass with eight workers.
+    # Force a busy expert, including a partial ninth tile.
     exp_ids[~(exp_ids == 0).any(axis=1), 0] = 0
     exp_w = rng.uniform(0.05, 0.3, size=(B, topk)).astype(np.float32)
     exp_w /= np.sum(exp_w, axis=1, keepdims=True)
@@ -232,7 +303,7 @@ def test_moe_grouped_tc(hid=2048, inter=512, workers=8):
     ddnq, ddns = alloc_upload(dn_q), alloc_upload(dn_s)
 
     dxq, dxm = alloc_blockmajor(B, hid)
-    doff = alloc_empty((nexp + 1) * 4)
+    doff = alloc_empty((1 + nexp + B * topk // 32) * 16)
     dtok = alloc_empty(B * topk * 4)
     dsw = alloc_empty(B * topk * 4)
     dact = alloc_empty(B * topk * inter * 4)
@@ -247,12 +318,12 @@ def test_moe_grouped_tc(hid=2048, inter=512, workers=8):
 
     launch(fn_qr, ((nb_h + 3) // 4, B, 1), (32, 4, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb_h), ctypes.c_float(0)])
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp)])
-    launch(fn_gu, ((inter + 63) // 64, workers * nexp, 1), (32, 4, 1), [
-        dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(nexp), ctypes.c_uint32(B)
+    launch(fn_gu, ((inter + 63) // 64, nexp + B * topk // 32, 1), (32, 4, 1), [
+        dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(B)
     ])
     launch(fn_qr, ((nb_i + 3) // 4, B * topk, 1), (32, 4, 1), [dact, daxq, daxm, ctypes.c_uint32(B * topk), ctypes.c_uint32(nb_i), ctypes.c_float(0)])
-    launch(fn_dn, ((hid + 63) // 64, workers * nexp, 1), (32, 4, 1), [
-        ddnq, ddns, daxq, daxm, doff, dtok, dsw, dout, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(nexp), ctypes.c_uint32(B * topk)
+    launch(fn_dn, ((hid + 63) // 64, nexp + B * topk // 32, 1), (32, 4, 1), [
+        ddnq, ddns, daxq, daxm, doff, dtok, dsw, dout, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(B * topk)
     ])
 
     got = download(dout, (B, hid))
@@ -540,14 +611,13 @@ def bench_prefill(B: int = 1024):
     exp_ids = np.array([rng.choice(256, size=8, replace=False) for _ in range(B)], dtype=np.uint32)
     exp_w = np.full((B, 8), 0.125, dtype=np.float32)
     deids, dew = alloc_upload(exp_ids), alloc_upload(exp_w)
-    doff, dtok, dsw = alloc_empty(257 * 4), alloc_empty(B * 8 * 4), alloc_empty(B * 8 * 4)
+    doff, dtok, dsw = alloc_empty((257 + B * 8 // 32) * 16), alloc_empty(B * 8 * 4), alloc_empty(B * 8 * 4)
     dact = alloc_empty(B * 8 * 512 * 4)
     daxq, daxm = alloc_blockmajor(B * 8, 512)
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
     ms_bk = bench_call(fn_bk, 1, 1, 256, 1, [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
-    workers = 16 if B >= 4096 else 8 if B >= 256 else 1
-    ms_mgu = bench_call(fn_gu, 512 // 64, 256 * workers, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(256), ctypes.c_uint32(B)])
-    ms_mdn = bench_call(fn_dn, 2048 // 64, 256 * workers, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(256), ctypes.c_uint32(B * 8)])
+    ms_mgu = bench_call(fn_gu, 512 // 64, 256 + B * 8 // 32, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(B)])
+    ms_mdn = bench_call(fn_dn, 2048 // 64, 256 + B * 8 // 32, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(B * 8)])
 
     # 3. DeltaNet chunk B=256
     dqkv = alloc_upload(np.zeros((B, 8192), dtype=np.float32))
@@ -625,24 +695,30 @@ def bench_prefill(B: int = 1024):
 
 
 def test_gemm_f32_and_router_batched():
-    B, M, K = 19, 256, 2048
+    B, M, K = 35, 256, 2048
     w = (rng.standard_normal((M, K)) * 0.1).astype(np.float32)
     x = rng.standard_normal((B, K)).astype(np.float32)
     ref = x @ w.T
     dw, dx, dy = alloc_upload(w), alloc_upload(x), alloc_empty(B * M * 4)
     launch(get_fn(mod_pf, "gemm_f32_batched"), ((M + 3) // 4, (B + 7) // 8, 1), (32, 4, 1), [
-        dw, dx, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(K)
+        dw, dx, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(K),
+        ctypes.c_uint64(0), ctypes.c_uint64(0)
     ])
     got = download(dy, (B, M))
     err_g = float(np.max(np.abs(got - ref)))
 
-    # Compare paired expert scores with the generic 19-token result.
+    # Compare paired and four-expert scores with the generic result.
     for batch in (12, 16):
         lib.cuMemsetD8_v2(dy, 0, batch * M * 4)
         launch(get_fn(mod_pf, "gemm_f32_batched"), (M // 4, (batch + 7) // 8, 1), (32, 4, 1), [
-            dw, dx, dy, ctypes.c_uint32(M), ctypes.c_uint32(batch), ctypes.c_uint32(K)
+            dw, dx, dy, ctypes.c_uint32(M), ctypes.c_uint32(batch), ctypes.c_uint32(K),
+            ctypes.c_uint64(0), ctypes.c_uint64(0)
         ])
         np.testing.assert_array_equal(download(dy, (batch, M)), got[:batch])
+
+    lib.cuMemsetD8_v2(dy, 0, 32 * M * 4)
+    launch(get_fn(mod_pf, "router_scores_quad"), (16, 2, 1), (32, 4, 1), [dw, dx, dy])
+    np.testing.assert_array_equal(download(dy, (32, M)), got[:32])
 
     topk = 8
     dids = alloc_empty(B * topk * 4)
@@ -673,12 +749,26 @@ def test_narrow_projections():
         w = (rng.standard_normal((m, k)) * 0.1).astype(np.float32)
         dw, dx, dy = alloc_upload(w), alloc_upload(x), alloc_empty(batch * m * 4)
         launch(get_fn(mod_pf, "gemm_f32_batched"), (1, batch, 1), (32, 4, 1), [
-            dw, dx, dy, ctypes.c_uint32(m), ctypes.c_uint32(batch), ctypes.c_uint32(k)
+            dw, dx, dy, ctypes.c_uint32(m), ctypes.c_uint32(batch), ctypes.c_uint32(k),
+            ctypes.c_uint64(0), ctypes.c_uint64(0)
         ])
         result = download(dy, (batch, m))
         free_dptr(dw, dx, dy)
         np.testing.assert_allclose(result, x @ w.T, atol=1e-4)
-    print("  [PASS] narrow projections")
+    batch, m, k = 12, 32, 2048
+    dx = alloc_upload(rng.standard_normal((batch, k)).astype(np.float32))
+    weights = [alloc_upload(rng.standard_normal((m, k)).astype(np.float32)) for _ in range(2)]
+    outputs = [alloc_empty(batch * m * 4) for _ in weights]
+    fn = get_fn(mod_pf, "gemm_f32_batched")
+    dims = [ctypes.c_uint32(n) for n in (m, batch, k)]
+    launch(fn, (8, batch // 4, 1), (32, 4, 1),
+           [weights[0], dx, outputs[0], *dims, weights[1], outputs[1]])
+    for w, y in zip(weights, outputs):
+        paired = download(y, (batch, m))
+        launch(fn, (8, 2, 1), (32, 4, 1), [w, dx, y, *dims, ctypes.c_uint64(0), ctypes.c_uint64(0)])
+        np.testing.assert_array_equal(paired, download(y, (batch, m)))
+    free_dptr(dx, *weights, *outputs)
+    print("  [PASS] narrow and paired projections")
 
 
 def test_router_ties():
@@ -846,11 +936,14 @@ if __name__ == "__main__":
     test_gemm_q4_0_tc()
     test_fused_mix_quantization()
     test_mixer_norm_outputs()
+    test_mixer_norm_outputs(gated=True)
+    test_shared_injection()
+    test_expert_schedule()
     test_moe_grouped_tc()
     # Partial groups of four scales in both expert calculations.
-    test_moe_grouped_tc(hid=288, inter=96, workers=16)
+    test_moe_grouped_tc(hid=288, inter=96)
     # Only a subset of warps has output rows, but all must supply input blocks.
-    test_moe_grouped_tc(hid=160, inter=160, workers=1)
+    test_moe_grouped_tc(hid=160, inter=160)
     test_deltanet_prefill_chunk()
     test_conv1d_silu_batched()
     test_qsa_subbatch_and_gqa_batched()
