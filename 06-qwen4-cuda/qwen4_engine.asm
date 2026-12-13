@@ -122,6 +122,11 @@ kn_gqa_q4_b:        db "gqa_attention_q4_sparse_batched", 0
 kn_qsa_prep_q16:    db "qsa_indexer_prep_q_f16", 0
 kn_qsa_prep_k:      db "qsa_indexer_prep_k_only", 0
 kn_qsa_score_tc:    db "qsa_score_groups_tc", 0
+kn_qsa_score_blk:   db "qsa_score_blocks_tc", 0
+kn_qsa_topk_blk:    db "qsa_topk_blocks", 0
+kn_gqa_flash_tc:    db "gqa_flash_q4_sparse_tc", 0
+kn_dn_wy_prep:      db "deltanet_wy_prep", 0
+kn_dn_wy_recur:     db "deltanet_wy_recur_tc", 0
 
 err_open_model:     db "[ERR] Failed to open model .asmbin", 10, 0
 err_bad_magic:      db "[ERR] Invalid .asmbin v3 magic/version", 10, 0
@@ -197,6 +202,11 @@ fn_gqa_q4_b:        resq 1
 fn_qsa_prep_q16:    resq 1
 fn_qsa_prep_k:      resq 1
 fn_qsa_score_tc:    resq 1
+fn_qsa_score_blk:   resq 1
+fn_qsa_topk_blk:    resq 1
+fn_gqa_flash_tc:    resq 1
+fn_dn_wy_prep:      resq 1
+fn_dn_wy_recur:     resq 1
 
 ; --- Host mmap & Model Config ---
 g_model_base:       resq 1
@@ -1305,6 +1315,11 @@ qwen4_init:
     LOAD_Q4_FN kn_qsa_prep_q16,  fn_qsa_prep_q16
     LOAD_Q4_FN kn_qsa_prep_k,    fn_qsa_prep_k
     LOAD_Q4_FN kn_qsa_score_tc,  fn_qsa_score_tc
+    LOAD_Q4_FN kn_qsa_score_blk, fn_qsa_score_blk
+    LOAD_Q4_FN kn_qsa_topk_blk,  fn_qsa_topk_blk
+    LOAD_Q4_FN kn_gqa_flash_tc,  fn_gqa_flash_tc
+    LOAD_Q4_FN kn_dn_wy_prep,    fn_dn_wy_prep
+    LOAD_Q4_FN kn_dn_wy_recur,   fn_dn_wy_recur
 
     ; 4. Upload GPU weight slab in 512 MiB chunks
     mov     rax, [r14 + Q4H_GPU_SLAB_BYTES]
@@ -2979,6 +2994,116 @@ pf_run_deltanet_chunks:
     mov     r13, rsi
     mov     r14d, edx
     mov     r15d, ecx
+
+    ; Fast WY-Chunked Tensor Core DeltaNet path when hd == 128 && B >= 32
+    ; Aliases W,U,Qd,Kd into dead g_d_pf_qkv and M,gexp into dead g_d_pf_hnorm (zero extra VRAM)
+    cmp     dword [rel g_cfg_linhd], 128
+    jne     .dn_serial
+    mov     eax, [rel g_pf_B]
+    cmp     eax, 32
+    jl      .dn_serial
+
+    mov     ecx, [rel g_cfg_linvh]
+    imul    rcx, rax
+    imul    rcx, 128
+    shl     rcx, 1              ; stride = nvh * B * 128 * 2 bytes (per FP16 buffer)
+    lea     rdx, [rcx * 4]      ; 4 buffers (W, U, Qd, Kd)
+    mov     eax, r14d
+    imul    rax, PF_MAX_B * 4
+    cmp     rdx, rax
+    ja      .dn_serial
+
+    mov     eax, [rel g_pf_B]
+    add     eax, 31
+    shr     eax, 5              ; nchunks = (B + 31) / 32
+    mov     [rsp + 0], eax      ; nchunks
+    mov     [rsp + 8], rcx      ; buf_stride
+
+    mov     rdx, [rel g_d_pf_qkv_conv]
+    mov     [rel g_kargs + 0], rdx
+    mov     rdx, [rel g_d_pf_a]
+    mov     [rel g_kargs + 8], rdx
+    mov     rdx, [rel g_d_pf_b]
+    mov     [rel g_kargs + 16], rdx
+    mov     rdx, [rel g_d_slab]
+    mov     rsi, rdx
+    add     rdx, [r12 + LD_ATTN_A6]
+    add     rsi, [r12 + LD_ATTN_A7]
+    mov     [rel g_kargs + 24], rdx
+    mov     [rel g_kargs + 32], rsi
+
+    mov     rdx, [rel g_d_pf_qkv] ; W
+    mov     [rel g_kargs + 40], rdx
+    add     rdx, rcx            ; U
+    mov     [rel g_kargs + 48], rdx
+    add     rdx, rcx            ; Qd
+    mov     [rel g_kargs + 56], rdx
+    add     rdx, rcx            ; Kd
+    mov     [rel g_kargs + 64], rdx
+
+    mov     rdx, [rel g_d_pf_hnorm] ; M
+    mov     [rel g_kargs + 72], rdx
+    mov     eax, [rel g_cfg_linvh]
+    imul    rax, [rsp + 0]
+    shl     rax, 11             ; nvh * nchunks * 32 * 32 * 2 bytes
+    add     rdx, rax            ; gexp
+    mov     [rel g_kargs + 80], rdx
+
+    mov     eax, [rel g_pf_B]
+    mov     [rel g_kargs + 88], eax
+    mov     eax, [rel g_cfg_linkh]
+    mov     [rel g_kargs + 96], eax
+    mov     esi, [rel g_cfg_linvh]
+    mov     [rel g_kargs + 104], esi
+    mov     dword [rel g_kargs + 112], 128
+
+    mov     rdi, [rel fn_dn_wy_prep]
+    mov     edx, [rsp + 0]      ; gridY = nchunks
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 15
+    call    dispatch_kernel
+
+    ; Launch deltanet_wy_recur_tc(W, U, Qd, Kd, M, gexp, state, out, B, nvh, hd)
+    mov     rcx, [rsp + 8]
+    mov     rdx, [rel g_d_pf_qkv]
+    mov     [rel g_kargs + 0], rdx
+    add     rdx, rcx
+    mov     [rel g_kargs + 8], rdx
+    add     rdx, rcx
+    mov     [rel g_kargs + 16], rdx
+    add     rdx, rcx
+    mov     [rel g_kargs + 24], rdx
+
+    mov     rdx, [rel g_d_pf_hnorm]
+    mov     [rel g_kargs + 32], rdx
+    mov     eax, [rel g_cfg_linvh]
+    imul    rax, [rsp + 0]
+    shl     rax, 11
+    add     rdx, rax
+    mov     [rel g_kargs + 40], rdx
+
+    mov     rax, r13
+    imul    rax, [rel g_lin_ssm_stride]
+    add     rax, [rel g_d_lin_ssm]
+    mov     [rel g_kargs + 48], rax
+    mov     rax, [rel g_d_pf_attn_out]
+    mov     [rel g_kargs + 56], rax
+    mov     eax, [rel g_pf_B]
+    mov     [rel g_kargs + 64], eax
+    mov     esi, [rel g_cfg_linvh]
+    mov     [rel g_kargs + 72], esi
+    mov     dword [rel g_kargs + 80], 128
+
+    mov     rdi, [rel fn_dn_wy_recur]
+    mov     edx, 4              ; gridY = hd / 32 = 4
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 11
+    call    dispatch_kernel
+    jmp     .done
+
+.dn_serial:
     xor     ebx, ebx            ; token offset = 0
 
 .lp:
@@ -3085,11 +3210,20 @@ pf_run_qsa_indexer:
     add     rax, [rel g_d_idx_k_caches]
     mov     r14, rax            ; kcache_L
 
-    ; Fast Tensor Core FP16 path when idx_nh == 4 && idx_hd == 128
+    ; Fast Tensor Core Q16-block path when idx_nh == 4 && idx_hd == 128 && GQA supports FlashTC
     cmp     dword [rel g_cfg_idx_nh], 4
     jne     .qsa_fallback
     cmp     dword [rel g_cfg_idx_hd], 128
     jne     .qsa_fallback
+    mov     eax, [rel g_cfg_nheads]
+    test    eax, 3
+    jnz     .qsa_fallback
+    xor     edx, edx
+    div     dword [rel g_cfg_nkvh]
+    test    eax, 3
+    jnz     .qsa_fallback
+    cmp     dword [rel g_cfg_head_dim], 256
+    ja      .qsa_fallback
 
     ; Always update compressed K cache + 4-token tail
     mov     rax, [rel g_d_pf_idx_qk]
@@ -3124,12 +3258,15 @@ pf_run_qsa_indexer:
     mov     r9d, 11
     call    dispatch_kernel
 
-    ; If (start_pos + B) >> 2 <= gbudget, all tokens use dense GQA: skip Q prep + scoring + topk!
-    mov     eax, [rel g_pf_start_pos]
-    add     eax, [rel g_pf_B]
+    ; max_ngrp_blk = (start_pos + ((B - 1) & ~15)) >> 2
+    mov     eax, [rel g_pf_B]
+    sub     eax, 1
+    and     eax, ~15
+    add     eax, [rel g_pf_start_pos]
     shr     eax, 2
     cmp     eax, [rel g_cfg_idx_gbudget]
     jle     .done
+    mov     [rsp + 4], eax      ; max_ngrp_blk
 
     ; Parallel QSA Q norm + RoPE -> FP16 [B, idx_nh, idx_hd]
     mov     rax, [rel g_d_pf_idx_qk]
@@ -3159,38 +3296,21 @@ pf_run_qsa_indexer:
     mov     r9d, 10
     call    dispatch_kernel
 
-    xor     ebx, ebx            ; s_off = 0
-.tc_sub_lp:
+    ; num_qblks = (B + 15) >> 4
     mov     eax, [rel g_pf_B]
-    sub     eax, ebx
-    jle     .done
-    cmp     eax, QSA_SUB_B
-    jle     .tc_ok_sub
-    mov     eax, QSA_SUB_B
-.tc_ok_sub:
-    mov     [rsp + 0], eax      ; sub_B
-    mov     ecx, [rel g_pf_start_pos]
-    add     ecx, ebx
-    mov     [rsp + 4], ecx      ; sub_start
-    add     eax, ecx
-    shr     eax, 2              ; sub_max_ngrp = (sub_start + sub_B) >> 2
-    cmp     eax, [rel g_cfg_idx_gbudget]
-    jle     .tc_next
-    mov     [rsp + 8], eax      ; sub_max_ngrp
+    add     eax, 15
+    shr     eax, 4
+    mov     [rsp + 0], eax      ; num_qblks
 
-    ; idx_q_sub (FP16!) = g_d_pf_idx_q + s_off * idx_nh * idx_hd * 2
-    mov     eax, [rel g_cfg_idx_nh]
-    imul    eax, [rel g_cfg_idx_hd]
-    imul    rax, rbx
-    shl     rax, 1
-    add     rax, [rel g_d_pf_idx_q]
+    ; 1-launch Q16 block QSA scoring
+    mov     rax, [rel g_d_pf_idx_q]
     mov     [rel g_kargs + 0], rax
     mov     [rel g_kargs + 8], r14
     mov     rax, [rel g_d_pf_idx_scores]
     mov     [rel g_kargs + 16], rax
-    mov     eax, [rsp + 4]
+    mov     eax, [rel g_pf_start_pos]
     mov     [rel g_kargs + 24], eax
-    mov     eax, [rsp + 0]
+    mov     eax, [rel g_pf_B]
     mov     [rel g_kargs + 32], eax
     mov     eax, [rel g_cfg_idx_nh]
     mov     [rel g_kargs + 40], eax
@@ -3200,26 +3320,22 @@ pf_run_qsa_indexer:
     mov     [rel g_kargs + 56], eax
     mov     eax, [rel g_idx_max_groups]
     mov     [rel g_kargs + 64], eax
-    mov     rdi, [rel fn_qsa_score_tc]
-    mov     esi, [rsp + 8]
+    mov     rdi, [rel fn_qsa_score_blk]
+    mov     esi, [rsp + 4]
     add     esi, 31
-    shr     esi, 5              ; gridX = (sub_max_ngrp + 31) / 32
-    mov     edx, [rsp + 0]
-    add     edx, 15
-    shr     edx, 4              ; gridY = (sub_B + 15) / 16
+    shr     esi, 5              ; gridX = (max_ngrp_blk + 31) / 32
+    mov     edx, [rsp + 0]      ; gridY = num_qblks
     mov     ecx, 32
     mov     r8d, 4
     mov     r9d, 9
     call    dispatch_kernel
 
+    ; 1-launch Q16 block top-k
     mov     rax, [rel g_d_pf_idx_scores]
     mov     [rel g_kargs + 0], rax
-    mov     eax, [rel g_cfg_idx_gbudget]
-    imul    rax, rbx
-    shl     rax, 2
-    add     rax, [rel g_d_pf_idx_topk]
+    mov     rax, [rel g_d_pf_idx_topk]
     mov     [rel g_kargs + 8], rax
-    mov     eax, [rsp + 4]
+    mov     eax, [rel g_pf_start_pos]
     mov     [rel g_kargs + 16], eax
     mov     esi, [rsp + 0]
     mov     [rel g_kargs + 24], esi
@@ -3227,16 +3343,13 @@ pf_run_qsa_indexer:
     mov     [rel g_kargs + 32], eax
     mov     eax, [rel g_idx_max_groups]
     mov     [rel g_kargs + 40], eax
-    mov     rdi, [rel fn_qsa_topk_b]
+    mov     rdi, [rel fn_qsa_topk_blk]
     mov     edx, 1
     mov     ecx, 256
     mov     r8d, 1
     mov     r9d, 6
     call    dispatch_kernel
-
-.tc_next:
-    add     ebx, [rsp + 0]
-    jmp     .tc_sub_lp
+    jmp     .done
 
 .qsa_fallback:
     mov     rax, [rel g_d_pf_idx_qk]
@@ -3961,13 +4074,42 @@ qwen4_prefill_chunk:
     mov     [rel g_kargs + 96], eax
     mov     eax, [rel g_cfg_idx_gbudget]
     mov     [rel g_kargs + 104], eax
+    ; Use Q16-block Tensor Core FlashAttention when idx_nh == 4 && idx_hd == 128 && nh%4==0 && grp%4==0 && hd<=256
+    cmp     dword [rel g_cfg_idx_nh], 4
+    jne     .pf_gqa_dp4a
+    cmp     dword [rel g_cfg_idx_hd], 128
+    jne     .pf_gqa_dp4a
+    mov     eax, [rel g_cfg_nheads]
+    test    eax, 3
+    jnz     .pf_gqa_dp4a
+    xor     edx, edx
+    div     dword [rel g_cfg_nkvh]
+    test    eax, 3
+    jnz     .pf_gqa_dp4a
+    cmp     dword [rel g_cfg_head_dim], 256
+    ja      .pf_gqa_dp4a
+
+    mov     rdi, [rel fn_gqa_flash_tc]
+    mov     esi, [rel g_cfg_nheads]
+    shr     esi, 2              ; gridX = nh / 4
+    mov     edx, [rel g_pf_B]
+    add     edx, 15
+    shr     edx, 4              ; gridY = (B + 15) / 16
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 14
+    call    dispatch_kernel
+    jmp     .pf_gqa_done
+
+.pf_gqa_dp4a:
     mov     rdi, [rel fn_gqa_q4_b]
     mov     esi, [rel g_cfg_nkvh]
-    ; edx already holds B
+    mov     edx, [rel g_pf_B]
     mov     ecx, 32
     mov     r8d, 8
     mov     r9d, 14
     call    dispatch_kernel
+.pf_gqa_done:
 
     mov     rdi, [r12 + LD_ATTN_A3]
     mov     rsi, [r12 + LD_ATTN_A4]

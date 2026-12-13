@@ -494,8 +494,55 @@ def bench_prefill(B: int = 1024):
     dst = alloc_upload(np.zeros((32, 128, 128), dtype=np.float32))
     dout = alloc_empty(B * 4096 * 4)
     ms_dpc = bench_call(fn_dpc, 32, 4, 32, 4, [dqkv, da, db, dalog, ddt, dst, dout, ctypes.c_uint32(B), ctypes.c_uint32(16), ctypes.c_uint32(32), ctypes.c_uint32(128)])
+    nchk_b = (B + 31) // 32
+    dwy_w, dwy_u = alloc_empty(32 * B * 128 * 2), alloc_empty(32 * B * 128 * 2)
+    dwy_q, dwy_k = alloc_empty(32 * B * 128 * 2), alloc_empty(32 * B * 128 * 2)
+    dwy_m, dwy_g = alloc_empty(32 * nchk_b * 32 * 32 * 2), alloc_empty(32 * nchk_b * 4)
+    fn_wyp, fn_wyr = get_fn(mod_pf, "deltanet_wy_prep"), get_fn(mod_pf, "deltanet_wy_recur_tc")
+    ms_wyp = bench_call(fn_wyp, 32, nchk_b, 32, 4, [
+        dqkv, da, db, dalog, ddt, dwy_w, dwy_u, dwy_q, dwy_k, dwy_m, dwy_g,
+        ctypes.c_uint32(B), ctypes.c_uint32(16), ctypes.c_uint32(32), ctypes.c_uint32(128)
+    ])
+    ms_wyr = bench_call(fn_wyr, 32, 4, 32, 4, [
+        dwy_w, dwy_u, dwy_q, dwy_k, dwy_m, dwy_g, dst, dout,
+        ctypes.c_uint32(B), ctypes.c_uint32(32), ctypes.c_uint32(128)
+    ])
+    free_dptr(dwy_w, dwy_u, dwy_q, dwy_k, dwy_m, dwy_g)
 
-    per_layer_ms = ms_in_qkv + ms_in_z + ms_out_p + ms_sh + 2 * ms_hc + 4 * ms_q + ms_bk + ms_mgu + ms_mdn + 0.75 * ms_dpc
+    # 4. 50K GQA Flash TC + QSA block scoring/topk (B=1024, start_pos=49152, gbudget=2048)
+    spos_50k, max_seq_50k, gbud = 49152, 50176, 2048
+    max_grp_50k = (max_seq_50k + 3) // 4
+    num_qb = (B + 15) // 16
+    max_ng_blk = (spos_50k + ((B - 1) & ~15)) >> 2
+    dq16_b = alloc_empty(B * 4 * 128 * 2)
+    dkc_b = alloc_empty(max_grp_50k * 128 * 2)
+    dsc_b = alloc_empty(num_qb * max_grp_50k * 4)
+    dtop_b = alloc_empty(num_qb * gbud * 4)
+    lib.cuMemsetD8_v2(dq16_b, 0x3C, B * 4 * 128 * 2)
+    lib.cuMemsetD8_v2(dkc_b, 0x3C, max_grp_50k * 128 * 2)
+    ms_qsa_b = bench_call(get_fn(mod_pf, "qsa_score_blocks_tc"), (max_ng_blk + 31) // 32, num_qb, 32, 4, [
+        dq16_b, dkc_b, dsc_b, ctypes.c_uint32(spos_50k), ctypes.c_uint32(B),
+        ctypes.c_uint32(4), ctypes.c_uint32(128), ctypes.c_uint32(gbud), ctypes.c_uint32(max_grp_50k)
+    ])
+    ms_topk_b = bench_call(get_fn(mod_pf, "qsa_topk_blocks"), num_qb, 1, 256, 1, [
+        dsc_b, dtop_b, ctypes.c_uint32(spos_50k), ctypes.c_uint32(num_qb),
+        ctypes.c_uint32(gbud), ctypes.c_uint32(max_grp_50k)
+    ])
+    dq_50 = alloc_empty(B * 16 * 256 * 4)
+    dg_50 = alloc_empty(B * 16 * 256 * 4)
+    dkq_50 = alloc_empty(max_seq_50k * 2 * 8 * 16)
+    dks_50 = alloc_empty(max_seq_50k * 2 * 8 * 2)
+    dvq_50 = alloc_empty(max_seq_50k * 2 * 8 * 16)
+    dvs_50 = alloc_empty(max_seq_50k * 2 * 8 * 2)
+    do_50 = alloc_empty(B * 16 * 256 * 4)
+    lib.cuMemsetD8_v2(dtop_b, 0, num_qb * gbud * 4)
+    ms_gqa_tc = bench_call(get_fn(mod_pf, "gqa_flash_q4_sparse_tc"), 16 // 4, num_qb, 32, 4, [
+        dq_50, dg_50, dkq_50, dks_50, dvq_50, dvs_50, dtop_b, do_50,
+        ctypes.c_uint32(spos_50k), ctypes.c_uint32(B), ctypes.c_uint32(16),
+        ctypes.c_uint32(2), ctypes.c_uint32(256), ctypes.c_uint32(gbud)
+    ])
+
+    per_layer_ms = ms_in_qkv + ms_in_z + ms_out_p + ms_sh + 2 * ms_hc + 4 * ms_q + ms_bk + ms_mgu + ms_mdn + 0.75 * (ms_wyp + ms_wyr) + 0.25 * (ms_qsa_b + ms_topk_b + ms_gqa_tc)
     chunk_ms = 40 * per_layer_ms
     tps = (B * 1000.0) / chunk_ms
     print(f"\n=== RTX 3090 Prefill Kernel Micro-Benchmark (B={B} chunk) ===")
@@ -504,10 +551,12 @@ def bench_prefill(B: int = 1024):
     print(f"  GEMM 2048x4096   : {ms_out_p:.3f} ms")
     print(f"  2x HC Mixers     : {2*ms_hc:.3f} ms")
     print(f"  MoE (bucket+GU+D): {ms_bk + ms_mgu + ms_mdn:.3f} ms (bk={ms_bk:.3f}, gu={ms_mgu:.3f}, dn={ms_mdn:.3f})")
-    print(f"  DeltaNet B={B}  : {ms_dpc:.3f} ms")
+    print(f"  DeltaNet B={B}  : {ms_wyp + ms_wyr:.3f} ms (wy_prep={ms_wyp:.3f}, wy_recur={ms_wyr:.3f} vs serial={ms_dpc:.3f})")
+    print(f"  QSA+FlashGQA 50K : {ms_qsa_b + ms_topk_b + ms_gqa_tc:.3f} ms (qsa={ms_qsa_b:.3f}, topk={ms_topk_b:.3f}, gqa_tc={ms_gqa_tc:.3f})")
     print(f"  ----------------------------------------------------")
     print(f"  Est. 40L B={B}  : {chunk_ms:.2f} ms => {tps:.0f} tok/s (50K TTFT ~ {50000/tps:.1f}s)")
 
+    free_dptr(dq16_b, dkc_b, dsc_b, dtop_b, dq_50, dg_50, dkq_50, dks_50, dvq_50, dvs_50, do_50)
     free_dptr(dx, dxq, dxm, dwq, dws, dy, deids, dew, doff, dtok, dsw, dact, daxq, daxm, dqkv, da, db, dalog, ddt, dst, dout)
 
 
@@ -545,6 +594,150 @@ def test_gemm_f32_and_router_batched():
     print(f"  [PASS] gemm_f32_batched(B={B}) + moe_router_topk_batched err={err_g:.2e}, w_err={max_w_err:.2e}")
 
 
+def test_gqa_flash_q4_sparse_tc():
+    # 1) Dense unaligned B=27, start_pos=0
+    nh, nkvh, hd = 16, 2, 256
+    for case_name, B, start_pos, gbudget in [
+        ("dense_pos0_B27", 27, 0, 2048),
+        ("sparse_pos8500_B32", 32, 8500, 2048),
+    ]:
+        max_seq = start_pos + B
+        num_qblks = (B + 15) // 16
+        q = (rng.standard_normal((B, nh, hd)) * 0.5).astype(np.float32)
+        gate = rng.standard_normal((B, nh, hd)).astype(np.float32)
+        k_fp = (rng.standard_normal((max_seq, nkvh, hd)) * 0.5).astype(np.float32)
+        v_fp = (rng.standard_normal((max_seq, nkvh, hd)) * 0.5).astype(np.float32)
+        kq, ks, kdeq = quantize_q4_0_split(k_fp.reshape(max_seq * nkvh, hd))
+        vq, vs, vdeq = quantize_q4_0_split(v_fp.reshape(max_seq * nkvh, hd))
+        kdeq = kdeq.reshape(max_seq, nkvh, hd)
+        vdeq = vdeq.reshape(max_seq, nkvh, hd)
+
+        dtop = ctypes.c_void_p(0)
+        got_top = None
+        if start_pos >> 2 > gbudget:
+            idx_nh, idx_hd = 4, 128
+            max_groups = (max_seq + 3) // 4
+            idx_q16 = (rng.standard_normal((B, idx_nh, idx_hd)) * 0.3).astype(np.float16)
+            k_cache = (rng.standard_normal((max_groups, idx_hd)) * 0.3).astype(np.float16)
+            dq16, dkc = alloc_upload(idx_q16), alloc_upload(k_cache)
+            dsc = alloc_empty(num_qblks * max_groups * 4)
+            dtop = alloc_empty(num_qblks * gbudget * 4)
+            last_pos0 = start_pos + ((B - 1) & ~15)
+            max_ngrp_blk = last_pos0 >> 2
+            launch(get_fn(mod_pf, "qsa_score_blocks_tc"), ((max_ngrp_blk + 31) // 32, num_qblks, 1), (32, 4, 1), [
+                dq16, dkc, dsc, ctypes.c_uint32(start_pos), ctypes.c_uint32(B),
+                ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(gbudget), ctypes.c_uint32(max_groups)
+            ])
+            launch(get_fn(mod_pf, "qsa_topk_blocks"), (num_qblks, 1, 1), (256, 1, 1), [
+                dsc, dtop, ctypes.c_uint32(start_pos), ctypes.c_uint32(num_qblks),
+                ctypes.c_uint32(gbudget), ctypes.c_uint32(max_groups)
+            ])
+            got_sc = download(dsc, (num_qblks, max_groups))
+            got_top = download(dtop, (num_qblks, gbudget), dtype=np.uint32)
+            free_dptr(dq16, dkc, dsc)
+
+            dots = np.einsum("shd,gd->shg", idx_q16.astype(np.float32), k_cache.astype(np.float32))
+            tok_sc = np.sum(np.maximum(dots, 0.0), axis=1) / math.sqrt(idx_hd)
+            for qb in range(num_qblks):
+                pos0 = start_pos + qb * 16
+                ng_pre = pos0 >> 2
+                s0, s1 = qb * 16, min(B, (qb + 1) * 16)
+                ref_blk_sc = np.max(tok_sc[s0:s1, :ng_pre], axis=0)
+                sc_err = float(np.max(np.abs(got_sc[qb, :ng_pre] - ref_blk_sc)))
+                assert sc_err < 5e-3, f"qsa_score_blocks_tc qb={qb} sc_err={sc_err}"
+                assert np.all(got_top[qb] < ng_pre) and len(np.unique(got_top[qb])) == gbudget
+                assert np.array_equal(np.sort(got_sc[qb, got_top[qb]]), np.sort(got_sc[qb, :ng_pre])[-gbudget:])
+
+        ref_out = np.zeros((B, nh, hd), dtype=np.float32)
+        for s in range(B):
+            qb = s // 16
+            pos0 = start_pos + qb * 16
+            ng_pre = pos0 >> 2
+            pos = start_pos + s
+            if got_top is not None and ng_pre > gbudget:
+                sel = np.concatenate([
+                    (got_top[qb, :, None] * 4 + np.arange(4, dtype=np.uint32)[None, :]).reshape(-1),
+                    np.arange(ng_pre * 4, pos + 1, dtype=np.uint32),
+                ])
+            else:
+                sel = np.arange(0, pos + 1, dtype=np.uint32)
+            for h in range(nh):
+                kvh = h // (nh // nkvh)
+                sc = (kdeq[sel, kvh, :] @ q[s, h]) / math.sqrt(hd)
+                w = np.exp(sc - np.max(sc))
+                w /= np.sum(w)
+                ref_out[s, h] = (w @ vdeq[sel, kvh, :]) * sigmoid(gate[s, h])
+
+        dq_g, dg = alloc_upload(q), alloc_upload(gate)
+        dkq, dks, dvq, dvs = alloc_upload(kq), alloc_upload(ks), alloc_upload(vq), alloc_upload(vs)
+        do = alloc_empty(q.nbytes)
+        launch(get_fn(mod_pf, "gqa_flash_q4_sparse_tc"), (nh // 4, num_qblks, 1), (32, 4, 1), [
+            dq_g, dg, dkq, dks, dvq, dvs, dtop, do, ctypes.c_uint32(start_pos),
+            ctypes.c_uint32(B), ctypes.c_uint32(nh), ctypes.c_uint32(nkvh),
+            ctypes.c_uint32(hd), ctypes.c_uint32(gbudget)
+        ])
+        got_out = download(do, (B, nh, hd))
+        if dtop.value:
+            free_dptr(dtop)
+        free_dptr(dq_g, dg, dkq, dks, dvq, dvs, do)
+        err = float(np.max(np.abs(got_out - ref_out)))
+        cos = float(np.dot(got_out.ravel(), ref_out.ravel()) / (np.linalg.norm(got_out) * np.linalg.norm(ref_out) + 1e-12))
+        assert err < 5e-3 and cos > 0.9999, f"{case_name} err={err}, cos={cos}"
+        print(f"  [PASS] gqa_flash_q4_sparse_tc ({case_name}) max_err={err:.2e}, cos={cos:.6f}")
+
+
+def test_deltanet_wy_tc():
+    nkh, nvh, hd = 16, 32, 128
+    qkv_dim = (2 * nkh + nvh) * hd
+    fn_ref = get_fn(mod_q4, "deltanet_prefill_chunk")
+    fn_prep = get_fn(mod_pf, "deltanet_wy_prep")
+    fn_rec = get_fn(mod_pf, "deltanet_wy_recur_tc")
+
+    for B in [256, 73]:
+        nchunks = (B + 31) // 32
+        qkv = (rng.standard_normal((B, qkv_dim)) * 0.4).astype(np.float32)
+        a_arr = (rng.standard_normal((B, nvh)) * 0.3).astype(np.float32)
+        b_arr = (rng.standard_normal((B, nvh)) * 0.5).astype(np.float32)
+        alog = np.full(nvh, -1.5, dtype=np.float32)
+        dtbias = np.zeros(nvh, dtype=np.float32)
+        s0 = (rng.standard_normal((nvh, hd, hd)) * 0.1).astype(np.float32)
+
+        dqkv, da, db = alloc_upload(qkv), alloc_upload(a_arr), alloc_upload(b_arr)
+        dal, ddt = alloc_upload(alog), alloc_upload(dtbias)
+        dst_ref, dout_ref = alloc_upload(s0), alloc_empty(B * nvh * hd * 4)
+        dst_wy, dout_wy = alloc_upload(s0), alloc_empty(B * nvh * hd * 4)
+
+        dw = alloc_empty(nvh * B * hd * 2)
+        du = alloc_empty(nvh * B * hd * 2)
+        dqd = alloc_empty(nvh * B * hd * 2)
+        dkd = alloc_empty(nvh * B * hd * 2)
+        dm = alloc_empty(nvh * nchunks * 32 * 32 * 2)
+        dgexp = alloc_empty(nvh * nchunks * 4)
+
+        launch(fn_ref, (nvh, 4, 1), (32, 4, 1), [
+            dqkv, da, db, dal, ddt, dst_ref, dout_ref,
+            ctypes.c_uint32(B), ctypes.c_uint32(nkh), ctypes.c_uint32(nvh), ctypes.c_uint32(hd)
+        ])
+        launch(fn_prep, (nvh, nchunks, 1), (32, 4, 1), [
+            dqkv, da, db, dal, ddt, dw, du, dqd, dkd, dm, dgexp,
+            ctypes.c_uint32(B), ctypes.c_uint32(nkh), ctypes.c_uint32(nvh), ctypes.c_uint32(hd)
+        ])
+        launch(fn_rec, (nvh, 4, 1), (32, 4, 1), [
+            dw, du, dqd, dkd, dm, dgexp, dst_wy, dout_wy,
+            ctypes.c_uint32(B), ctypes.c_uint32(nvh), ctypes.c_uint32(hd)
+        ])
+
+        out_ref, st_ref = download(dout_ref, (B, nvh, hd)), download(dst_ref, (nvh, hd, hd))
+        out_wy, st_wy = download(dout_wy, (B, nvh, hd)), download(dst_wy, (nvh, hd, hd))
+        free_dptr(dqkv, da, db, dal, ddt, dst_ref, dout_ref, dst_wy, dout_wy, dw, du, dqd, dkd, dm, dgexp)
+
+        err_o = float(np.max(np.abs(out_wy - out_ref)))
+        err_s = float(np.max(np.abs(st_wy - st_ref)))
+        cos_o = float(np.dot(out_wy.ravel(), out_ref.ravel()) / (np.linalg.norm(out_wy) * np.linalg.norm(out_ref) + 1e-12))
+        assert err_o < 5e-3 and err_s < 5e-3 and cos_o > 0.9999, f"WY B={B} err_o={err_o}, err_s={err_s}, cos={cos_o}"
+        print(f"  [PASS] deltanet_wy_tc (B={B}) max_err_out={err_o:.2e}, max_err_state={err_s:.2e}, cos={cos_o:.6f}")
+
+
 if __name__ == "__main__":
     print("=== Running Qwen4 Prefill Kernel Parity Tests on RTX 3090 ===")
     test_gemm_q4_0_tc()
@@ -553,6 +746,8 @@ if __name__ == "__main__":
     test_conv1d_silu_batched()
     test_qsa_subbatch_and_gqa_batched()
     test_qsa_tc_pipeline()
+    test_gqa_flash_q4_sparse_tc()
+    test_deltanet_wy_tc()
     test_gemm_f32_and_router_batched()
     print("=== ALL PREFILL KERNEL PARITY TESTS PASSED! ===")
     bench_prefill(1024)
