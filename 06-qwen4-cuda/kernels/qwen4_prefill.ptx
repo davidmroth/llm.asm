@@ -4688,7 +4688,7 @@ DWYP_DONE:
     .param .u32 p_hd
 )
 {
-    .shared .align 16 .f32 stile[4096];   // S[128, 32] f32
+    .shared .align 16 .f32 stile[5120];   // S[128, 32], padded for paired row accesses
     .shared .align 16 .b16 sS_T_h[4352];  // S^T[32, 136] f16
     .shared .align 16 .b16 sA_h[5120];    // W/Qd[32, 136] f16 or Kd^T[128, 40] f16
     .shared .align 16 .b16 sM_h[1280];    // M[32, 40] f16
@@ -4741,8 +4741,11 @@ DWYR_LD_S:
     setp.ge.u32 %p1, %r, %hd; @%p1 bra DWYR_LD_S_SYNC;
     mad.lo.u32 %sidx, %r, %hd, %c; cvt.u64.u32 %off, %sidx; shl.b64 %off, %off, 2; add.u64 %addr, %s_base, %off;
     ld.global.f32 %sval, [%addr];
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %lane; shl.b32 %sidx, %sidx, 2;
+    mad.lo.u32 %sidx, %r, 40, %lane; shl.b32 %sidx, %sidx, 2;
     mov.u32 %tmp_u, stile; add.u32 %sptr, %tmp_u, %sidx; st.shared.f32 [%sptr], %sval;
+    mad.lo.u32 %sidx, %lane, 136, %r; shl.b32 %sidx, %sidx, 1;
+    mov.u32 %tmp_u, sS_T_h; add.u32 %sptr, %tmp_u, %sidx;
+    cvt.rn.f16.f32 %h0, %sval; st.shared.b16 [%sptr], %h0;
     add.u32 %r, %r, 4;
     bra DWYR_LD_S;
 
@@ -4762,20 +4765,7 @@ DWYR_CHK_LP:
     shl.b64 %off, %off, 2; add.u64 %addr, %pgexp, %off;
     ld.global.nc.f32 %gend, [%addr];
 
-    // 1) Transpose stile -> sS_T_h[32, 136] AND load W[hv, t0..+clen-1, 0..127] -> sA_h[32, 136]
-    mov.u32 %i, %tx;
-DWYR_ST_T:
-    setp.ge.u32 %p1, %i, 4096; @%p1 bra DWYR_LD_W_PRE;
-    shl.b32 %sidx, %i, 2; mov.u32 %tmp_u, stile; add.u32 %sptr, %tmp_u, %sidx;
-    ld.shared.f32 %sval, [%sptr];
-    shr.b32 %r, %i, 5; and.b32 %c, %i, 31;
-    mul.lo.u32 %sidx, %c, 136; add.u32 %sidx, %sidx, %r; shl.b32 %sidx, %sidx, 1;
-    mov.u32 %tmp_u, sS_T_h; add.u32 %sptr, %tmp_u, %sidx;
-    cvt.rn.f16.f32 %h0, %sval; st.shared.b16 [%sptr], %h0;
-    add.u32 %i, %i, 128;
-    bra DWYR_ST_T;
-
-DWYR_LD_W_PRE:
+    // 1) Load W. The preceding state update already produced its transposed copy.
     mov.u32 %i, %tx;
 DWYR_LD_W:
     setp.ge.u32 %p1, %i, 512; @%p1 bra DWYR_W_SYNC;
@@ -4987,17 +4977,17 @@ DWYR_UP_LP:
     setp.ge.u32 %p1, %i, 4; @%p1 bra DWYR_UP_SYNC;
     shl.b32 %tmp_u, %i, 5; add.u32 %r, %M0, %tmp_u; add.u32 %r, %r, %gid; // d row (0..127)
 
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %k; shl.b32 %sidx, %sidx, 2;
+    mad.lo.u32 %sidx, %r, 40, %k; shl.b32 %sidx, %sidx, 2;
     mov.u32 %tmp_u, stile; add.u32 %sptr, %tmp_u, %sidx;
 
-    ld.shared.f32 %c0_0, [%sptr + 0];    mul.rn.f32 %c0_0, %c0_0, %gend;
-    ld.shared.f32 %c0_1, [%sptr + 4];    mul.rn.f32 %c0_1, %c0_1, %gend;
-    ld.shared.f32 %c0_2, [%sptr + 1024]; mul.rn.f32 %c0_2, %c0_2, %gend;
-    ld.shared.f32 %c0_3, [%sptr + 1028]; mul.rn.f32 %c0_3, %c0_3, %gend;
-    ld.shared.f32 %c1_0, [%sptr + 32];   mul.rn.f32 %c1_0, %c1_0, %gend;
-    ld.shared.f32 %c1_1, [%sptr + 36];   mul.rn.f32 %c1_1, %c1_1, %gend;
-    ld.shared.f32 %c1_2, [%sptr + 1056]; mul.rn.f32 %c1_2, %c1_2, %gend;
-    ld.shared.f32 %c1_3, [%sptr + 1060]; mul.rn.f32 %c1_3, %c1_3, %gend;
+    ld.shared.v2.f32 {%c0_0,%c0_1}, [%sptr];
+    ld.shared.v2.f32 {%c0_2,%c0_3}, [%sptr+1280];
+    ld.shared.v2.f32 {%c1_0,%c1_1}, [%sptr+32];
+    ld.shared.v2.f32 {%c1_2,%c1_3}, [%sptr+1312];
+    mul.rn.f32 %c0_0, %c0_0, %gend; mul.rn.f32 %c0_1, %c0_1, %gend;
+    mul.rn.f32 %c0_2, %c0_2, %gend; mul.rn.f32 %c0_3, %c0_3, %gend;
+    mul.rn.f32 %c1_0, %c1_0, %gend; mul.rn.f32 %c1_1, %c1_1, %gend;
+    mul.rn.f32 %c1_2, %c1_2, %gend; mul.rn.f32 %c1_3, %c1_3, %gend;
 
     shl.b32 %tmp_u, %tid2, 1;
     mul.lo.u32 %sidx, %r, 40; add.u32 %sidx, %sidx, %tmp_u; shl.b32 %sidx, %sidx, 1;
@@ -5015,11 +5005,23 @@ DWYR_UP_LP:
     ld.shared.u32 %b0, [%bptr + 672]; ld.shared.u32 %b1, [%bptr + 688];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c1_0, %c1_1, %c1_2, %c1_3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c1_0, %c1_1, %c1_2, %c1_3};
 
-    st.shared.f32 [%sptr + 0],    %c0_0; st.shared.f32 [%sptr + 4],    %c0_1;
-    st.shared.f32 [%sptr + 1024], %c0_2; st.shared.f32 [%sptr + 1028], %c0_3;
-    st.shared.f32 [%sptr + 32],   %c1_0; st.shared.f32 [%sptr + 36],   %c1_1;
-    st.shared.f32 [%sptr + 1056], %c1_2; st.shared.f32 [%sptr + 1060], %c1_3;
+    st.shared.v2.f32 [%sptr],      {%c0_0,%c0_1};
+    st.shared.v2.f32 [%sptr+1280], {%c0_2,%c0_3};
+    st.shared.v2.f32 [%sptr+32],   {%c1_0,%c1_1};
+    st.shared.v2.f32 [%sptr+1312], {%c1_2,%c1_3};
 
+    // S^T[k,r] has a 272-byte stride. Columns k,k+1,k+8,k+9 each
+    // receive rows r and r+8, without rereading the FP32 state.
+    mad.lo.u32 %sidx, %k, 136, %r; shl.b32 %sidx, %sidx, 1;
+    mov.u32 %tmp_u, sS_T_h; add.u32 %sptr, %tmp_u, %sidx;
+    cvt.rn.f16.f32 %h0, %c0_0; st.shared.b16 [%sptr], %h0;
+    cvt.rn.f16.f32 %h1, %c0_1; st.shared.b16 [%sptr+272], %h1;
+    cvt.rn.f16.f32 %h2, %c0_2; st.shared.b16 [%sptr+16], %h2;
+    cvt.rn.f16.f32 %h3, %c0_3; st.shared.b16 [%sptr+288], %h3;
+    cvt.rn.f16.f32 %h4, %c1_0; st.shared.b16 [%sptr+2176], %h4;
+    cvt.rn.f16.f32 %h5, %c1_1; st.shared.b16 [%sptr+2448], %h5;
+    cvt.rn.f16.f32 %h6, %c1_2; st.shared.b16 [%sptr+2192], %h6;
+    cvt.rn.f16.f32 %h7, %c1_3; st.shared.b16 [%sptr+2464], %h7;
     add.u32 %i, %i, 1;
     bra DWYR_UP_LP;
 
@@ -5033,7 +5035,7 @@ DWYR_ST_S:
     mov.u32 %r, %warp;
 DWYR_ST_LP:
     setp.ge.u32 %p1, %r, %hd; @%p1 bra DWYR_DONE;
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %lane; shl.b32 %sidx, %sidx, 2;
+    mad.lo.u32 %sidx, %r, 40, %lane; shl.b32 %sidx, %sidx, 2;
     mov.u32 %tmp_u, stile; add.u32 %sptr, %tmp_u, %sidx;
     ld.shared.f32 %sval, [%sptr];
     mad.lo.u32 %sidx, %r, %hd, %c; cvt.u64.u32 %off, %sidx; shl.b64 %off, %off, 2; add.u64 %addr, %s_base, %off;

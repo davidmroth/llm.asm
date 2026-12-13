@@ -111,12 +111,17 @@ mod_pf = load_mod(os.path.join("kernels", "qwen4_prefill.ptx"))
 rng = np.random.default_rng(2026)
 
 
+def alloc_blockmajor(rows, width):
+    pitch = (rows + 31) & ~31
+    return alloc_empty(pitch * width), alloc_empty(pitch * (width // 32) * 8)
+
+
 def test_gemm_q4_0_tc():
     fn_qr = get_fn(mod_tc, "quantize_q8_0_blockmajor")
     fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
 
     for B, M, K in [(256, 2048, 2048), (13, 512, 2048), (256, 8192, 2048),
-                    (109, 67, 288), (35, 256, 128)]:
+                    (109, 67, 288), (35, 256, 128), (56, 256, 8192)]:
         nb = K // 32
         x = (rng.standard_normal((B, K)) * 0.5).astype(np.float32)
         w = (rng.standard_normal((M, K)) * 0.05).astype(np.float32)
@@ -125,13 +130,18 @@ def test_gemm_q4_0_tc():
         ref = x_deq @ w_deq.T
 
         dx, dwq, dws = alloc_upload(x), alloc_upload(wq), alloc_upload(ws)
-        dxq, dxm, dy = alloc_empty(B * K), alloc_empty(B * nb * 8), alloc_empty(B * M * 4)
+        dxq, dxm = alloc_blockmajor(B, K)
+        dy = alloc_empty(B * M * 4)
 
         launch(fn_qr, ((nb + 3) // 4, B, 1), (32, 4, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb)])
-        launch(fn_gm, ((M + 63) // 64, (B + 31) // 32, 1), (32, 4, 1),
-               [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(nb)])
+        args = [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(nb)]
+        launch(fn_gm, ((M + 63) // 64, (B + 31) // 32, 1), (32, 4, 1), args)
 
         got = download(dy, (B, M))
+        if M == 256 and B % 8 == 0:
+            lib.cuMemsetD8_v2(dy, 0, B * M * 4)
+            launch(get_fn(mod_tc, "gemm_q4_0_narrow"), (M // 64, B // 8, 1), (32, 4, 1), args)
+            np.testing.assert_array_equal(download(dy, (B, M)), got)
         free_dptr(dx, dwq, dws, dxq, dxm, dy)
         err = float(np.max(np.abs(got - ref)))
         assert err < 1e-3, f"gemm_q4_0_tc({B},{M},{K}) err={err}"
@@ -171,12 +181,12 @@ def test_moe_grouped_tc():
     dguq, dgus = alloc_upload(gu_q), alloc_upload(gu_s)
     ddnq, ddns = alloc_upload(dn_q), alloc_upload(dn_s)
 
-    dxq, dxm = alloc_empty(B * hid), alloc_empty(B * nb_h * 8)
+    dxq, dxm = alloc_blockmajor(B, hid)
     doff = alloc_empty((nexp + 1) * 4)
     dtok = alloc_empty(B * topk * 4)
     dsw = alloc_empty(B * topk * 4)
     dact = alloc_empty(B * topk * inter * 4)
-    daxq, daxm = alloc_empty(B * topk * inter), alloc_empty(B * topk * nb_i * 8)
+    daxq, daxm = alloc_blockmajor(B * topk, inter)
     dout = alloc_empty(B * hid * 4)
     lib.cuMemsetD8_v2(dout, 0, B * hid * 4)
 
@@ -457,8 +467,7 @@ def bench_prefill(B: int = 1024):
 
     # 1. Realistic Qwen4 Linear Layer GEMMs (M=8192,4096,2048; K=2048,4096) + MoE + DeltaNet
     dx = alloc_empty(B * 8192 * 4)
-    dxq = alloc_empty(B * 8192)
-    dxm = alloc_empty(B * 256 * 8)
+    dxq, dxm = alloc_blockmajor(B, 8192)
     dwq = alloc_empty(256 * 1024 * 1024)
     dws = alloc_empty(256 * 1024 * 64 * 2)
     dy = alloc_empty(B * 8192 * 4)
@@ -472,7 +481,7 @@ def bench_prefill(B: int = 1024):
     ms_out_p  = bench_call(fn_gm, 2048 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(2048), ctypes.c_uint32(B), ctypes.c_uint32(128)])
     ms_sh     = 2 * bench_call(fn_gm, 1024 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(1024), ctypes.c_uint32(B), ctypes.c_uint32(64)])
     ms_hc     = (
-        bench_call(fn_gm, 256 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(256), ctypes.c_uint32(B), ctypes.c_uint32(256)])
+        bench_call(get_fn(mod_tc, "gemm_q4_0_narrow"), 256 // 64, B // 8, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(256), ctypes.c_uint32(B), ctypes.c_uint32(256)])
         + bench_call(fn_gm, 8192 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(8192), ctypes.c_uint32(B), ctypes.c_uint32(8)])
     )
     ms_q = bench_call(fn_qr, 16, B, 32, 4, [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(64)])
@@ -482,7 +491,8 @@ def bench_prefill(B: int = 1024):
     exp_w = np.full((B, 8), 0.125, dtype=np.float32)
     deids, dew = alloc_upload(exp_ids), alloc_upload(exp_w)
     doff, dtok, dsw = alloc_empty(257 * 4), alloc_empty(B * 8 * 4), alloc_empty(B * 8 * 4)
-    dact, daxq, daxm = alloc_empty(B * 8 * 512 * 4), alloc_empty(B * 8 * 512), alloc_empty(B * 8 * 16 * 8)
+    dact = alloc_empty(B * 8 * 512 * 4)
+    daxq, daxm = alloc_blockmajor(B * 8, 512)
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
     ms_bk = bench_call(fn_bk, 1, 1, 256, 1, [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
     workers = 8 if B >= 256 else 1

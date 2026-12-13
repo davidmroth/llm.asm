@@ -100,6 +100,7 @@ kn_gqa_reduce:      db "gqa_q4_splitk_reduce", 0
 
 kn_quant_q8_bm:     db "quantize_q8_0_blockmajor", 0
 kn_gemm_q4_tc:      db "gemm_q4_0_tc", 0
+kn_gemm_q4_narrow:  db "gemm_q4_0_narrow", 0
 kn_moe_bucket:      db "moe_bucket_tokens", 0
 kn_moe_gu_tc:       db "moe_gate_up_grouped_tc", 0
 kn_moe_dn_tc:       db "moe_down_grouped_tc", 0
@@ -185,6 +186,7 @@ fn_gqa_reduce:      resq 1
 
 fn_quant_q8_bm:     resq 1
 fn_gemm_q4_tc:      resq 1
+fn_gemm_q4_narrow:  resq 1
 fn_moe_bucket:      resq 1
 fn_moe_gu_tc:       resq 1
 fn_moe_dn_tc:       resq 1
@@ -892,8 +894,19 @@ run_gemm_q4_tc_preq:
     mov     rdi, [rel fn_gemm_q4_tc]
     lea     esi, [r8d + 63]
     shr     esi, 6              ; (M + 63) / 64
+    cmp     r8d, 256
+    jne     .wide
+    cmp     r9d, 8192
+    jne     .wide
+    test    edx, 7
+    jnz     .wide
+    mov     rdi, [rel fn_gemm_q4_narrow]
+    shr     edx, 3
+    jmp     .launch
+.wide:
     add     edx, 31
     shr     edx, 5              ; (B + 31) / 32
+.launch:
     mov     ecx, 32
     mov     r8d, 4
     mov     r9d, 8
@@ -1357,6 +1370,7 @@ qwen4_init:
     mov     r15, rax
     LOAD_Q4_FN kn_quant_q8_bm,   fn_quant_q8_bm
     LOAD_Q4_FN kn_gemm_q4_tc,    fn_gemm_q4_tc
+    LOAD_Q4_FN kn_gemm_q4_narrow, fn_gemm_q4_narrow
     LOAD_Q4_FN kn_moe_bucket,    fn_moe_bucket
     LOAD_Q4_FN kn_moe_gu_tc,     fn_moe_gu_tc
     LOAD_Q4_FN kn_moe_dn_tc,     fn_moe_dn_tc
