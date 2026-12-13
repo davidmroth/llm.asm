@@ -263,23 +263,32 @@ GTC_DRAIN:
     xor.b32 %read_bank, %write_bank, 4096;
 GTC_COMPUTE:
     bar.warp.sync 0xffffffff;
-    mov.u32 %kb, 0;
-GTC_KB:
-    add.u32 %blk, %blk_base, %kb;
-    setp.ge.u32 %pk, %blk, %nb;
-    @%pk bra GTC_OUTER_NEXT;
+    // Share four consecutive scales within each group of four lanes.
+    .reg .f32 %scale_lo, %scale_hi;
+    .reg .pred %valid_lo, %valid_hi;
+    add.u32 %blk, %blk_base, %tid4;
+    setp.lt.and.u32 %valid_lo, %blk, %nb, %pr0;
+    setp.lt.and.u32 %valid_hi, %blk, %nb, %pr1;
+    mov.b16 %sh, 0;
     mov.u32 %rglob, %row0;
     mul.wide.u32 %off64, %rglob, %nb;
     cvt.u64.u32 %addr, %blk;
     add.u64 %off64, %off64, %addr;
     shl.b64 %addr, %off64, 1;
     add.u64 %addr, %ws_base, %addr;
-    @%pr0 ld.global.nc.b16 %sh, [%addr];
-    cvt.f32.f16 %sw0, %sh;
+    @%valid_lo ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %scale_lo, %sh;
     mul.wide.u32 %off64, %nb, 16;
     add.u64 %addr, %addr, %off64;
-    @%pr1 ld.global.nc.b16 %sh, [%addr];
-    cvt.f32.f16 %sw1, %sh;
+    @%valid_hi ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %scale_hi, %sh;
+    mov.u32 %kb, 0;
+GTC_KB:
+    add.u32 %blk, %blk_base, %kb;
+    setp.ge.u32 %pk, %blk, %nb;
+    @%pk bra GTC_OUTER_NEXT;
+    shfl.sync.idx.b32 %sw0, %scale_lo, %kb, 0x1c03, 0xffffffff;
+    shfl.sync.idx.b32 %sw1, %scale_hi, %kb, 0x1c03, 0xffffffff;
     shl.b32 %t0, %gid, 6; xor.b32 %t1, %kb, %gid;
     and.b32 %t1, %t1, 3;
     shl.b32 %t1, %t1, 4; shl.b32 %t2, %tid4, 1;
@@ -384,7 +393,8 @@ GTC_DONE:
 
 // Long, narrow HC reduction: each warp owns 16 rows x 8 tokens. Direct
 // loads avoid shared staging and allow more independent work per SM.
-// Requires M divisible by 64 and B divisible by 8. Grid (M/64, B/8), block (32,4).
+// Requires M divisible by 64, B divisible by 8 and even nb for paired scales.
+// Grid (M/64, B/8), block (32,4).
 .visible .entry gemm_q4_0_narrow(
     .param .u64 p_wq, .param .u64 p_ws, .param .u64 p_xq, .param .u64 p_xm,
     .param .u64 p_y, .param .u32 p_m, .param .u32 p_B, .param .u32 p_nb
@@ -393,7 +403,7 @@ GTC_DONE:
     .reg .u32 %lane, %g, %t, %row, %tok, %m, %batch, %nb, %i, %j, %k;
     .reg .u64 %w0, %w1, %s0, %s1, %x, %meta, %out, %off, %step, %ms;
     .reg .u32 %a<4>, %b<2>, %half<4>, %tmp;
-    .reg .b16 %lo, %hi;
+    .reg .b16 %lo, %hi, %lo_next, %hi_next;
     .reg .s32 %d<4>, %zero;
     .reg .f32 %acc<4>, %v, %sw0, %sw1, %sx0, %sx1, %bias0, %bias1;
     .reg .pred %again;
@@ -444,8 +454,8 @@ NARROW_K:
     ld.global.nc.u16 %half1, [%w1];
     ld.global.nc.u16 %half2, [%w0+8];
     ld.global.nc.u16 %half3, [%w1+8];
-    ld.global.nc.b16 %lo, [%s0];
-    ld.global.nc.b16 %hi, [%s1];
+    ld.global.nc.v2.b16 {%lo, %lo_next}, [%s0];
+    ld.global.nc.v2.b16 {%hi, %hi_next}, [%s1];
     ld.global.nc.u32 %b0, [%x];
     ld.global.nc.u32 %b1, [%x+16];
     ld.global.nc.v4.f32 {%sx0,%bias0,%sx1,%bias1}, [%meta];
@@ -461,9 +471,29 @@ NARROW_K:
     cvt.rn.f32.s32 %v, %d2; fma.rn.f32 %v, %v, %sx0, %bias0; fma.rn.f32 %acc2, %v, %sw1, %acc2;
     cvt.rn.f32.s32 %v, %d3; fma.rn.f32 %v, %v, %sx1, %bias1; fma.rn.f32 %acc3, %v, %sw1, %acc3;
     add.u64 %w0, %w0, 16; add.u64 %w1, %w1, 16;
-    add.u64 %s0, %s0, 2; add.u64 %s1, %s1, 2;
     add.u64 %x, %x, %step; add.u64 %meta, %meta, %ms;
-    add.u32 %k, %k, 1;
+    ld.global.nc.u16 %half0, [%w0];
+    ld.global.nc.u16 %half1, [%w1];
+    ld.global.nc.u16 %half2, [%w0+8];
+    ld.global.nc.u16 %half3, [%w1+8];
+    ld.global.nc.u32 %b0, [%x];
+    ld.global.nc.u32 %b1, [%x+16];
+    ld.global.nc.v4.f32 {%sx0,%bias0,%sx1,%bias1}, [%meta];
+    shr.u32 %tmp, %half0, 4; prmt.b32 %a0, %half0, %tmp, 0x5140; and.b32 %a0, %a0, 0x0f0f0f0f;
+    shr.u32 %tmp, %half1, 4; prmt.b32 %a1, %half1, %tmp, 0x5140; and.b32 %a1, %a1, 0x0f0f0f0f;
+    shr.u32 %tmp, %half2, 4; prmt.b32 %a2, %half2, %tmp, 0x5140; and.b32 %a2, %a2, 0x0f0f0f0f;
+    shr.u32 %tmp, %half3, 4; prmt.b32 %a3, %half3, %tmp, 0x5140; and.b32 %a3, %a3, 0x0f0f0f0f;
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%zero,%zero,%zero,%zero};
+    cvt.f32.f16 %sw0, %lo_next;
+    cvt.f32.f16 %sw1, %hi_next;
+    cvt.rn.f32.s32 %v, %d0; fma.rn.f32 %v, %v, %sx0, %bias0; fma.rn.f32 %acc0, %v, %sw0, %acc0;
+    cvt.rn.f32.s32 %v, %d1; fma.rn.f32 %v, %v, %sx1, %bias1; fma.rn.f32 %acc1, %v, %sw0, %acc1;
+    cvt.rn.f32.s32 %v, %d2; fma.rn.f32 %v, %v, %sx0, %bias0; fma.rn.f32 %acc2, %v, %sw1, %acc2;
+    cvt.rn.f32.s32 %v, %d3; fma.rn.f32 %v, %v, %sx1, %bias1; fma.rn.f32 %acc3, %v, %sw1, %acc3;
+    add.u64 %w0, %w0, 16; add.u64 %w1, %w1, 16;
+    add.u64 %s0, %s0, 4; add.u64 %s1, %s1, 4;
+    add.u64 %x, %x, %step; add.u64 %meta, %meta, %ms;
+    add.u32 %k, %k, 2;
     setp.lt.u32 %again, %k, %nb;
     @%again bra NARROW_K;
     mad.lo.u32 %i, %j, %m, %row;
@@ -791,11 +821,14 @@ MGT_DRAIN:
     xor.b32 %read_bank, %write_bank, 4096;
 MGT_COMPUTE:
     bar.warp.sync 0xffffffff;
-    mov.u32 %kb, 0;
-MGT_KB:
-    add.u32 %blk, %blk_base, %kb;
-    setp.ge.u32 %pk, %blk, %nb;
-    @%pk bra MGT_OUTER_NEXT;
+    // Each group of four lanes loads one scale per lane, then broadcasts
+    // the current block's scale to all four during the inner loop.
+    .reg .f32 %gate_lo, %gate_hi, %up_lo, %up_hi;
+    .reg .pred %valid_lo, %valid_hi;
+    add.u32 %blk, %blk_base, %tid4;
+    setp.lt.and.u32 %valid_lo, %blk, %nb, %pr0;
+    setp.lt.and.u32 %valid_hi, %blk, %nb, %pr1;
+    mov.b16 %sh, 0;
     mov.u32 %rglob, %row0;
     cvt.u32.u64 %t0, %exp_rows;
     add.u32 %rglob, %rglob, %t0;
@@ -804,24 +837,28 @@ MGT_KB:
     add.u64 %off64, %off64, %addr;
     shl.b64 %addr, %off64, 1;
     add.u64 %addr, %ws_base, %addr;
-    @%pr0 ld.global.nc.b16 %sh, [%addr];
-    cvt.f32.f16 %swg0, %sh;
+    @%valid_lo ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %gate_lo, %sh;
     mul.wide.u32 %off64, %nb, 16;
     add.u64 %addr, %addr, %off64;
-    @%pr1 ld.global.nc.b16 %sh, [%addr];
-    cvt.f32.f16 %swg1, %sh;
-    add.u32 %rglob, %rglob, %inter;
-    mul.wide.u32 %off64, %rglob, %nb;
-    cvt.u64.u32 %addr, %blk;
-    add.u64 %off64, %off64, %addr;
-    shl.b64 %addr, %off64, 1;
-    add.u64 %addr, %ws_base, %addr;
-    @%pr0 ld.global.nc.b16 %sh, [%addr];
-    cvt.f32.f16 %swu0, %sh;
-    mul.wide.u32 %off64, %nb, 16;
-    add.u64 %addr, %addr, %off64;
-    @%pr1 ld.global.nc.b16 %sh, [%addr];
-    cvt.f32.f16 %swu1, %sh;
+    @%valid_hi ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %gate_hi, %sh;
+    mul.lo.u32 %t0, %inter, %nb;
+    mad.wide.u32 %addr, %t0, 2, %addr;
+    @%valid_hi ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %up_hi, %sh;
+    sub.u64 %addr, %addr, %off64;
+    @%valid_lo ld.global.nc.b16 %sh, [%addr];
+    cvt.f32.f16 %up_lo, %sh;
+    mov.u32 %kb, 0;
+MGT_KB:
+    add.u32 %blk, %blk_base, %kb;
+    setp.ge.u32 %pk, %blk, %nb;
+    @%pk bra MGT_OUTER_NEXT;
+    shfl.sync.idx.b32 %swg0, %gate_lo, %kb, 0x1c03, 0xffffffff;
+    shfl.sync.idx.b32 %swg1, %gate_hi, %kb, 0x1c03, 0xffffffff;
+    shfl.sync.idx.b32 %swu0, %up_lo, %kb, 0x1c03, 0xffffffff;
+    shfl.sync.idx.b32 %swu1, %up_hi, %kb, 0x1c03, 0xffffffff;
     shl.b32 %t0, %gid, 6; xor.b32 %t1, %kb, %gid;
     and.b32 %t1, %t1, 3;
     shl.b32 %t1, %t1, 4; shl.b32 %t2, %tid4, 1;

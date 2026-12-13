@@ -138,7 +138,7 @@ def test_gemm_q4_0_tc():
         launch(fn_gm, ((M + 63) // 64, (B + 31) // 32, 1), (32, 4, 1), args)
 
         got = download(dy, (B, M))
-        if M == 256 and B % 8 == 0:
+        if M == 256 and B % 8 == 0 and nb % 2 == 0:
             lib.cuMemsetD8_v2(dy, 0, B * M * 4)
             launch(get_fn(mod_tc, "gemm_q4_0_narrow"), (M // 64, B // 8, 1), (32, 4, 1), args)
             np.testing.assert_array_equal(download(dy, (B, M)), got)
@@ -148,8 +148,8 @@ def test_gemm_q4_0_tc():
         print(f"  [PASS] gemm_q4_0_tc ({B}x{M}x{K}) max_err={err:.2e}")
 
 
-def test_moe_grouped_tc():
-    B, nexp, topk, hid, inter = 257, 256, 8, 2048, 512
+def test_moe_grouped_tc(hid=2048, inter=512):
+    B, nexp, topk = 257, 256, 8
     nb_h, nb_i = hid // 32, inter // 32
     x = (rng.standard_normal((B, hid)) * 0.5).astype(np.float32)
     exp_ids = np.array([rng.choice(nexp, size=topk, replace=False) for _ in range(B)], dtype=np.uint32)
@@ -795,6 +795,8 @@ if __name__ == "__main__":
     print("=== Running Qwen4 Prefill Kernel Parity Tests on RTX 3090 ===")
     test_gemm_q4_0_tc()
     test_moe_grouped_tc()
+    # Partial groups of four scales in both expert calculations.
+    test_moe_grouped_tc(hid=288, inter=96)
     test_deltanet_prefill_chunk()
     test_conv1d_silu_batched()
     test_qsa_subbatch_and_gqa_batched()
