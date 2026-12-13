@@ -346,8 +346,80 @@ def test_qsa_subbatch_and_gqa_batched():
     got_out = download(do, (sub_B, nh, hd))
     free_dptr(dtop, dq_g, dg, dkq, dks, dvq, dvs, do)
     err = float(np.max(np.abs(got_out - ref_out)))
-    assert err < 1e-4, f"gqa_attention_q4_sparse_batched err={err}"
-    print(f"  [PASS] qsa_subbatch + gqa_batched (sub_B={sub_B}, pos={start_pos}) max_err={err:.2e}")
+    cos = float(np.dot(got_out.ravel(), ref_out.ravel()) / (np.linalg.norm(got_out) * np.linalg.norm(ref_out) + 1e-12))
+    assert err < 5e-3 and cos > 0.9999, f"gqa_attention_q4_sparse_batched err={err}, cos={cos}"
+    print(f"  [PASS] qsa_subbatch + gqa_batched (sub_B={sub_B}, pos={start_pos}) max_err={err:.2e}, cos={cos:.6f}")
+
+
+def test_qsa_tc_pipeline():
+    B, sub_B, idx_nh, idx_hd, rdim, gbudget = 64, 64, 4, 128, 64, 512
+    start_pos = 2196  # divisible by 4, crosses gbudget -> 549..565 groups
+    max_seq = start_pos + B + 4
+    max_groups = (max_seq + 3) // 4
+    theta, eps = 1000000.0, 1e-6
+
+    qk = rng.standard_normal((B, idx_nh + 1, idx_hd)).astype(np.float32)
+    q_ln = rng.standard_normal(idx_hd).astype(np.float32) * 0.1
+    k_ln = rng.standard_normal(idx_hd).astype(np.float32) * 0.1
+    k_cache = (rng.standard_normal((max_groups, idx_hd)) * 0.2).astype(np.float16)
+    tail = np.zeros(idx_hd, dtype=np.float32)
+
+    def apply_norm_rope(x, w, pos):
+        inv = 1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
+        y = x * inv * (w + 1.0)
+        rh = rdim // 2
+        inv_f = 1.0 / (theta ** (np.arange(0, rdim, 2, dtype=np.float32) / rdim))
+        ang = np.float32(pos) * inv_f
+        c, s = np.cos(ang), np.sin(ang)
+        x0, x1 = y[..., :rh], y[..., rh:rdim]
+        out = y.copy()
+        out[..., :rh] = x0 * c - x1 * s
+        out[..., rh:rdim] = x1 * c + x0 * s
+        return out
+
+    q_ref = np.stack([apply_norm_rope(qk[t, :idx_nh], q_ln, start_pos + t) for t in range(B)], axis=0).astype(np.float16)
+    kc_ref = k_cache.copy()
+    for grp in range(start_pos >> 2, (start_pos + B) >> 2):
+        t0 = grp * 4 - start_pos
+        mean_k = np.mean(qk[t0:t0 + 4, idx_nh], axis=0)
+        kc_ref[grp] = apply_norm_rope(mean_k, k_ln, grp * 4).astype(np.float16)
+
+    dqk, dqln, dkln = alloc_upload(qk), alloc_upload(q_ln), alloc_upload(k_ln)
+    dq16 = alloc_empty(B * idx_nh * idx_hd * 2)
+    dtail, dkc = alloc_upload(tail), alloc_upload(k_cache)
+    dsc = alloc_empty(sub_B * max_groups * 4)
+
+    launch(get_fn(mod_pf, "qsa_indexer_prep_q_f16"), (idx_nh, B, 1), (128, 1, 1), [
+        dqk, dqln, dq16, ctypes.c_uint32(start_pos), ctypes.c_uint32(B),
+        ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(rdim),
+        ctypes.c_float(theta), ctypes.c_float(eps)
+    ])
+    launch(get_fn(mod_pf, "qsa_indexer_prep_k_only"), (1, 1, 1), (128, 1, 1), [
+        dqk, dkln, dtail, dkc, ctypes.c_uint32(start_pos), ctypes.c_uint32(B),
+        ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(rdim),
+        ctypes.c_float(theta), ctypes.c_float(eps)
+    ])
+    max_ngrp = (start_pos + sub_B) >> 2
+    launch(get_fn(mod_pf, "qsa_score_groups_tc"), ((max_ngrp + 31) // 32, (sub_B + 15) // 16, 1), (32, 4, 1), [
+        dq16, dkc, dsc, ctypes.c_uint32(start_pos), ctypes.c_uint32(sub_B),
+        ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(gbudget), ctypes.c_uint32(max_groups)
+    ])
+
+    got_q = download(dq16, (B, idx_nh, idx_hd), dtype=np.float16)
+    got_kc = download(dkc, (max_groups, idx_hd), dtype=np.float16)
+    got_sc = download(dsc, (sub_B, max_groups))
+    free_dptr(dqk, dqln, dkln, dq16, dtail, dkc, dsc)
+
+    err_q = float(np.max(np.abs(got_q.astype(np.float32) - q_ref.astype(np.float32))))
+    err_k = float(np.max(np.abs(got_kc.astype(np.float32) - kc_ref.astype(np.float32))))
+    dots = np.einsum("shd,gd->shg", got_q.astype(np.float32), got_kc.astype(np.float32))
+    ref_sc = np.sum(np.maximum(dots, 0.0), axis=1) / math.sqrt(idx_hd)
+    err_sc = 0.0
+    for s in range(sub_B):
+        ng = (start_pos + s + 1) >> 2
+        err_sc = max(err_sc, float(np.max(np.abs(got_sc[s, :ng] - ref_sc[s, :ng]))))
+    assert err_q < 2e-2 and err_k < 2e-2 and err_sc < 5e-3, f"QSA TC err_q={err_q}, err_k={err_k}, err_sc={err_sc}"
+    print(f"  [PASS] qsa_prep_f16 + qsa_score_groups_tc (sub_B={sub_B}, pos={start_pos}) err_q={err_q:.2e}, err_sc={err_sc:.2e}")
 
 
 def bench_prefill(B: int = 1024):
@@ -480,6 +552,7 @@ if __name__ == "__main__":
     test_deltanet_prefill_chunk()
     test_conv1d_silu_batched()
     test_qsa_subbatch_and_gqa_batched()
+    test_qsa_tc_pipeline()
     test_gemm_f32_and_router_batched()
     print("=== ALL PREFILL KERNEL PARITY TESTS PASSED! ===")
     bench_prefill(1024)

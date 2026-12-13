@@ -620,6 +620,58 @@ def test_gqa_q4_sparse_mode():
     print(f"  [PASS] gqa_q4_sparse (seq={seq}) max_err={err:.2e}")
 
 
+def test_gqa_q4_splitk():
+    nh, nkvh, hd, seq, gbudget, nsplits = 16, 2, 256, 8500, 2048, 32
+    rng = np.random.default_rng(7)
+    q = rng.standard_normal((nh, hd)).astype(np.float32)
+    gate = rng.standard_normal((nh, hd)).astype(np.float32)
+    k_fp = rng.standard_normal((seq, nkvh, hd)).astype(np.float32)
+    v_fp = rng.standard_normal((seq, nkvh, hd)).astype(np.float32)
+    kq, ks, kdeq = quantize_q4_0_split(k_fp.reshape(seq * nkvh, hd))
+    vq, vs, vdeq = quantize_q4_0_split(v_fp.reshape(seq * nkvh, hd))
+    kdeq = kdeq.reshape(seq, nkvh, hd)
+    vdeq = vdeq.reshape(seq, nkvh, hd)
+
+    ng = seq >> 2
+    topk_groups = rng.choice(ng, size=gbudget, replace=False).astype(np.uint32)
+    sel = np.concatenate([
+        (topk_groups[:, None] * 4 + np.arange(4, dtype=np.uint32)[None, :]).reshape(-1),
+        np.arange(ng * 4, seq, dtype=np.uint32),
+    ])
+
+    ref = np.zeros((nh, hd), dtype=np.float32)
+    for h in range(nh):
+        kvh = h // (nh // nkvh)
+        sc = (kdeq[sel, kvh, :] @ q[h]) / math.sqrt(hd)
+        w = np.exp(sc - np.max(sc))
+        w /= np.sum(w)
+        ref[h] = (w @ vdeq[sel, kvh, :]) * sigmoid(gate[h])
+
+    dq, dg = alloc_upload(q), alloc_upload(gate)
+    dkq, dks = alloc_upload(kq), alloc_upload(ks)
+    dvq, dvs = alloc_upload(vq), alloc_upload(vs)
+    dtop = alloc_upload(topk_groups)
+    dpos = alloc_upload(np.array([seq - 1], dtype=np.uint32))
+    dpo = alloc_empty(nsplits * nh * hd * 4)
+    dpml = alloc_empty(nsplits * nh * 2 * 4)
+    do = alloc_empty(q.nbytes)
+
+    launch(get_fn("gqa_q4_sparse_splitk"), (nkvh, nsplits, 1), (32, 8, 1), [
+        dq, dkq, dks, dvq, dvs, dtop, dpo, dpml, dpos,
+        ctypes.c_uint32(nh), ctypes.c_uint32(nkvh), ctypes.c_uint32(hd),
+        ctypes.c_uint32(gbudget), ctypes.c_uint32(nsplits),
+    ])
+    launch(get_fn("gqa_q4_splitk_reduce"), (nh, 1, 1), (256, 1, 1), [
+        dpo, dpml, dg, do,
+        ctypes.c_uint32(nh), ctypes.c_uint32(hd), ctypes.c_uint32(nsplits),
+    ])
+    got = download(do, (nh, hd))
+    free_dptr(dq, dg, dkq, dks, dvq, dvs, dtop, dpos, dpo, dpml, do)
+    err = float(np.max(np.abs(got - ref)))
+    assert err < 1e-4, f"gqa_q4_sparse_splitk err={err}"
+    print(f"  [PASS] gqa_q4_splitk (seq={seq}, gb={gbudget}, K={nsplits}) max_err={err:.2e}")
+
+
 if __name__ == "__main__":
     print("=== Running Qwen4 sm_86 PTX Kernel Unit Tests on RTX 3090 ===")
     test_rmsnorm_zero_centered()
@@ -635,4 +687,5 @@ if __name__ == "__main__":
     test_qsa_indexer_prep()
     test_qsa_score_and_topk()
     test_gqa_q4_sparse_mode()
+    test_gqa_q4_splitk()
     print("=== ALL QWEN4 PTX KERNEL UNIT TESTS PASSED! ===")
