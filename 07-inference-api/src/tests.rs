@@ -32,6 +32,24 @@ async fn queue_heartbeats_and_disconnect() {
 }
 
 #[test]
+fn preserve_blank_lines() {
+    for expected in ["\nhello\n", "hello", "  hi  ", "\n\n", ""] {
+        for nl in ["\n", "\r\n"] {
+            let text = format!(
+                "<tool_call><function=write><parameter=text>{nl}{expected}{nl}</parameter></function></tool_call>"
+            );
+            let calls = qwen::Qwen
+                .parse_calls(&text, &["write".into()], 1, false)
+                .unwrap()
+                .unwrap();
+            let args: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args["text"], expected);
+        }
+    }
+}
+
+#[test]
 fn native_calls_after_prose() {
     let tag = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>";
     assert_eq!(qwen::Qwen.pending_call("Reading.<tool_"), Some((8, false)));

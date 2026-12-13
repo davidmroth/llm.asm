@@ -8,7 +8,7 @@ From this directory with a Rust 2024 toolchain:
 
 ```sh
 cargo test --locked
-cargo run --locked -- --mock
+BIND_ADDR=127.0.0.1 cargo run --locked -- --mock
 ```
 
 Mock mode advertises `mock` and returns canned text, not model predictions.
@@ -19,23 +19,27 @@ Qwen4 build prerequisites, weights and matching PLE file:
 make -C ../06-qwen4-cuda worker
 cargo build --release --locked
 M="$HOME/models/qwen4-35b-a3b-q4_0.asmbin"
+export API_KEY="$(openssl rand -hex 32)"
 CUDA_VISIBLE_DEVICES=0 ./target/release/inference-api \
   ../06-qwen4-cuda/build/qwen4-worker "$M" "$M.ple.bin"
 ```
 
-Only IPv4 localhost is bound (`PORT=8080`). There is no authentication:
-use a trusted host and SSH forwarding, not a public port or shared proxy.
-Anyone with access can see request IDs and cancel work.
+Defaults to `BIND_ADDR=0.0.0.0` and `PORT=8080`. All routes require the
+same bearer key, including queue management. Only loopback can omit API_KEY.
+Share the key securely with trusted clients. Use a firewall and TLS proxy or
+private tunnel: HTTP alone does not encrypt prompts or credentials.
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 6 times 7?"}],"stream":true}'
 ```
 
 ```python
+import os
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local",
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.environ["API_KEY"],
                 timeout=None, max_retries=0)
 reply = client.chat.completions.create(
     model="qwen4-35b-a3b", messages=[{"role":"user","content":"Hello"}])

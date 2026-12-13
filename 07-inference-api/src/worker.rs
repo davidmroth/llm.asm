@@ -24,6 +24,7 @@ impl Worker {
         server.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(server)?;
         let process = Command::new(&command[0])
+            .env_remove("API_KEY")
             .args(&command[1..])
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(worker.try_clone()?)))

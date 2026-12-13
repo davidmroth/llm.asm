@@ -367,7 +367,25 @@ async fn main() -> io::Result<()> {
     );
     let port =
         u16::try_from(setting("PORT", 8080)?).map_err(|_| io::Error::other("invalid PORT"))?;
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let bind = env::var("BIND_ADDR")
+        .or_else(|e| match e {
+            env::VarError::NotPresent => Ok("0.0.0.0".to_owned()),
+            _ => Err(io::Error::other(e)),
+        })?
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(io::Error::other)?;
+    let key = match env::var("API_KEY") {
+        Ok(key) if !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()) => {
+            Some(format!("Bearer {key}"))
+        }
+        Err(env::VarError::NotPresent) if bind.is_loopback() => None,
+        _ => {
+            return Err(io::Error::other(
+                "set API_KEY to a nonempty printable token or use BIND_ADDR=127.0.0.1 without API_KEY",
+            ));
+        }
+    };
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let args: Vec<_> = env::args_os().skip(1).collect();
     let model = match args.as_slice() {
         [arg] if arg == "--mock" => {
@@ -394,7 +412,23 @@ async fn main() -> io::Result<()> {
             queue,
             model,
             adapter: &qwen::Qwen,
-        }),
+        })
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let authorized = key.as_ref().is_none_or(|expected| {
+                    req.headers()
+                        .get("authorization")
+                        .is_some_and(|value| value.as_bytes() == expected.as_bytes())
+                });
+                async move {
+                    if authorized {
+                        next.run(req).await
+                    } else {
+                        failure(401, "invalid API key")
+                    }
+                }
+            },
+        )),
     )
     .with_graceful_shutdown(async {
         let mut terminate =

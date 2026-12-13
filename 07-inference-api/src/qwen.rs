@@ -251,12 +251,18 @@ fn native_call(body: &str) -> Result<(Value, &str), &'static str> {
         let (value, next) = value
             .split_once("</parameter>")
             .ok_or("missing parameter end")?;
+        let value = value
+            .strip_prefix("\r\n")
+            .or_else(|| value.strip_prefix('\n'))
+            .unwrap_or(value);
+        let value = value
+            .strip_suffix("\r\n")
+            .or_else(|| value.strip_suffix('\n'))
+            .unwrap_or(value);
         if key.is_empty()
             || key.contains('<')
             || value.contains("<parameter=")
-            || args
-                .insert(key.to_owned(), json!(value.trim_matches('\n')))
-                .is_some()
+            || args.insert(key.to_owned(), json!(value)).is_some()
         {
             return Err("invalid or duplicate parameter");
         }
