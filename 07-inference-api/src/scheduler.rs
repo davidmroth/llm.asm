@@ -17,6 +17,7 @@ pub enum Event {
         prompt: u32,
         generated: u32,
         length: bool,
+        timings: serde_json::Value,
     },
     Error(u16, &'static str),
 }
@@ -43,6 +44,23 @@ struct Telemetry {
     first_ms: Option<u64>,
     failed: bool,
     calls: u64,
+}
+
+impl Telemetry {
+    fn timings(&self) -> serde_json::Value {
+        let prompt = self.prompt - self.cached;
+        let rate = |n: u32, us: u64| (us > 0).then(|| n as f64 * 1e6 / us as f64);
+        serde_json::json!({
+            "cache_n": self.cached,
+            "prompt_n": prompt,
+            "prompt_ms": self.prefill_us as f64 / 1000.0,
+            "prompt_per_second": rate(prompt, self.prefill_us),
+            "predicted_n": self.decode_tokens,
+            "predicted_ms": self.decode_us as f64 / 1000.0,
+            "predicted_per_second": rate(self.decode_tokens, self.decode_us),
+            "ttft_ms": self.first_ms,
+        })
+    }
 }
 
 struct ToolOutput {
@@ -103,10 +121,11 @@ impl Job {
                 self.send(Event::Text(text)).await
             }
             Event::Done {
-                cached: _,
+                timings,
                 prompt,
                 generated,
                 length,
+                ..
             } => {
                 let (prev_prompt, prev_generated) = tools.previous.unwrap_or_default();
                 let output = match tools.adapter.parse_calls(
@@ -149,6 +168,7 @@ impl Job {
                     return false;
                 }
                 self.send(Event::Done {
+                    timings,
                     cached: self.telemetry.cached,
                     prompt: prompt + prev_prompt,
                     generated: generated + prev_generated,
@@ -161,8 +181,8 @@ impl Job {
         }
     }
 
-    async fn send(&mut self, event: Event) -> bool {
-        match &event {
+    async fn send(&mut self, mut event: Event) -> bool {
+        match &mut event {
             Event::Text(_) | Event::Calls(_) => {
                 self.telemetry
                     .first_ms
@@ -172,7 +192,10 @@ impl Job {
                 }
             }
             Event::Error(..) => self.telemetry.failed = true,
-            Event::Done { .. } => self.telemetry.complete = true,
+            Event::Done { timings, .. } => {
+                self.telemetry.complete = true;
+                *timings = self.telemetry.timings();
+            }
         }
         // Limit stalled output, not time waiting for the GPU.
         self.tx

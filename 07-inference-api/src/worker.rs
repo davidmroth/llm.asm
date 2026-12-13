@@ -133,6 +133,7 @@ impl Backend for Worker {
                     .await;
             }
             job.emit(Event::Done {
+                timings: Default::default(),
                 cached,
                 prompt,
                 generated,
@@ -154,13 +155,23 @@ impl Backend for Mock {
     async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
         let words = ["Mock", " response"];
         let generated = job.limit.min(words.len() as u32);
-        for word in &words[..generated as usize] {
+        let start = tokio::time::Instant::now();
+        let mut last = start;
+        for (index, word) in words[..generated as usize].iter().enumerate() {
             tokio::time::sleep(self.0).await;
+            let now = tokio::time::Instant::now();
+            if index == 0 {
+                job.timings(now - start, Duration::ZERO, 0);
+            } else {
+                job.timings(Duration::ZERO, now - last, 1);
+            }
+            last = now;
             if job.cancelled() || !job.emit(Event::Text(word.to_string())).await {
                 return Ok(());
             }
         }
         job.emit(Event::Done {
+            timings: Default::default(),
             cached: 0,
             prompt: 1,
             generated,

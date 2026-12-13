@@ -158,10 +158,12 @@ impl Completion {
                         yield sse(self.chunk(json!({"tool_calls":calls}),None));
                         called=true;
                     }
-                    Some(Event::Done{prompt,cached,generated,length})=>{
+                    Some(Event::Done{prompt,cached,generated,length,timings})=>{
                         let reason=if called {"tool_calls"} else if length {"length"} else {"stop"};
                         if self.chat && !started { yield sse(self.chunk(json!({"role":"assistant"}),None)); }
-                        yield sse(self.chunk(if self.chat {json!({})} else {json!("")},Some(reason)));
+                        let mut finish=self.chunk(if self.chat {json!({})} else {json!("")},Some(reason));
+                        finish["timings"]=timings;
+                        yield sse(finish);
                         if self.include_usage {
                             let mut tail=self.envelope(true,json!([]));
                             tail["usage"]=usage(prompt,generated,cached);
@@ -193,6 +195,7 @@ impl Completion {
                 Event::Calls(calls) => tool_calls = Some(calls),
                 Event::Error(status, msg) => return failure(status, msg),
                 Event::Done {
+                    timings,
                     cached,
                     prompt,
                     generated,
@@ -213,6 +216,7 @@ impl Completion {
                     }
                     let mut body = self.envelope(false, json!([choice]));
                     body["usage"] = usage(prompt, generated, cached);
+                    body["timings"] = timings;
                     return Json(body).into_response();
                 }
             }

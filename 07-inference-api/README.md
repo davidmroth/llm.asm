@@ -31,6 +31,15 @@ set `API_KEY` before startup and send `Authorization: Bearer <key>`.
 Unset it to disable authentication; an empty value is invalid.
 The Python SDK needs a placeholder key even when authentication is off.
 
+Chat and text completions include a top-level `timings` object, on the
+`finish_reason` chunk for streams (independent of `include_usage`).
+`prompt_n` excludes `cache_n` reused tokens; `prompt_ms` includes worker
+setup through the first token. `predicted_n` and `predicted_ms` measure
+decode after that token. `prompt_per_second` and `predicted_per_second`
+are tokens/s (null for zero duration). These totals include tool retries.
+`ttft_ms` measures queue entry to first output text or tool call, including
+queue wait and buffering, or null if no output was emitted.
+
 ```sh
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \

@@ -83,7 +83,13 @@ impl scheduler::Backend for Scripted {
                 .await;
             }
         }
+        job.timings(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            2,
+        );
         job.emit(Event::Done {
+            timings: Default::default(),
             cached: 10,
             prompt: 20,
             generated: 3,
@@ -120,6 +126,20 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
                 && body.contains("\"finish_reason\":\"tool_calls\"")
         );
         assert!(!body.contains("looz") && !body.contains("<tool_"));
+        let finish = if stream {
+            body.lines()
+                .find(|line| line.contains("\"finish_reason\":\"tool_calls\""))
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap()
+        } else {
+            body
+        };
+        let timings = &serde_json::from_str::<Value>(finish).unwrap()["timings"];
+        assert_eq!(timings["prompt_per_second"], 1000.0);
+        assert_eq!(timings["predicted_per_second"], 100.0);
+        assert_eq!(timings["predicted_n"], 4);
+        assert!(timings["ttft_ms"].is_number());
         if !stream {
             assert_eq!(
                 serde_json::from_slice::<Value>(&bytes).unwrap()["usage"]["total_tokens"],
@@ -238,6 +258,7 @@ impl scheduler::Backend for CrashOnce {
             return Err(io::Error::other("test failure"));
         }
         job.emit(Event::Done {
+            timings: Default::default(),
             cached: 0,
             prompt: 1,
             generated: 1,
