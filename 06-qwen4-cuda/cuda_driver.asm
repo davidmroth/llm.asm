@@ -53,6 +53,7 @@ op_cuModuleLoad:    db "cuModuleLoadDataEx", 0
 err_jit_log:        db "[PTX JIT LOG]", 10, 0
 op_cuModuleGetFn:   db "cuModuleGetFunction", 0
 op_cuMemAlloc:      db "cuMemAlloc_v2", 0
+op_cuMemGetInfo:    db "cuMemGetInfo_v2", 0
 op_cuMemFree:       db "cuMemFree_v2", 0
 op_cuMemsetD8:      db "cuMemsetD8_v2", 0
 op_cuMemsetD8A:     db "cuMemsetD8Async", 0
@@ -370,6 +371,21 @@ cuda_load_ptx_kernel:
     ret
 
 ; ----------------------------------------------------------------------------
+; uint64 cuda_free_bytes(void)
+extern cuMemGetInfo_v2
+global cuda_free_bytes
+cuda_free_bytes:
+    sub     rsp, 24
+    mov     rdi, rsp
+    lea     rsi, [rsp + 8]
+    call    cuMemGetInfo_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_cuMemGetInfo]
+    call    cuda_check_or_die
+    mov     rax, [rsp]
+    add     rsp, 24
+    ret
+
 ; CUdeviceptr cuda_alloc(uint64 bytes)
 ; ----------------------------------------------------------------------------
 cuda_alloc:

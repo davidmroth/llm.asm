@@ -22,7 +22,8 @@
     .param .u64 p_xq,
     .param .u64 p_xmeta,
     .param .u32 p_B,
-    .param .u32 p_nb
+    .param .u32 p_nb,
+    .param .f32 p_inv_hc       // Nonzero applies SiLU(x * inv_hc) before quantization.
 )
 {
     .reg .pred %p<3>;
@@ -60,12 +61,21 @@
     add.u64 %addr, %px, %addr;
     ld.global.f32 %xf, [%addr];
 
+    ld.param.f32 %tmp, [p_inv_hc];
+    setp.eq.f32 %p0, %tmp, 0f00000000;
+    @%p0 bra QR_SCALE;
+    mul.rn.f32 %xf, %xf, %tmp;
+    mul.rn.f32 %tmp, %xf, 0fBFB8AA3B;
+    ex2.approx.f32 %tmp, %tmp;
+    add.f32 %tmp, %tmp, 0f3F800000;
+    rcp.approx.f32 %tmp, %tmp;
+    mul.rn.f32 %xf, %xf, %tmp;
+QR_SCALE:
     abs.f32 %amax, %xf;
-    shfl.sync.bfly.b32 %tmp, %amax, 16, 31, 0xffffffff; max.f32 %amax, %amax, %tmp;
-    shfl.sync.bfly.b32 %tmp, %amax, 8,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
-    shfl.sync.bfly.b32 %tmp, %amax, 4,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
-    shfl.sync.bfly.b32 %tmp, %amax, 2,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
-    shfl.sync.bfly.b32 %tmp, %amax, 1,  31, 0xffffffff; max.f32 %amax, %amax, %tmp;
+    // Nonnegative finite floats have the same order as their unsigned bits.
+    mov.b32 %qtmp, %amax;
+    redux.sync.max.u32 %qtmp, %qtmp, 0xffffffff;
+    mov.b32 %amax, %qtmp;
 
     div.rn.f32 %sx, %amax, 0f42FE0000;
     setp.gt.f32 %p1, %amax, 0f00000000;
@@ -402,7 +412,7 @@ GTC_DONE:
 {
     .reg .u32 %lane, %g, %t, %row, %tok, %m, %batch, %nb, %i, %j, %k;
     .reg .u64 %w0, %w1, %s0, %s1, %x, %meta, %out, %off, %step, %ms;
-    .reg .u32 %a<4>, %b<2>, %half<4>, %tmp;
+    .reg .u32 %a<2>, %b<2>, %low, %high, %pair, %tmp;
     .reg .b16 %lo, %hi, %lo_next, %hi_next;
     .reg .s32 %d<4>, %zero;
     .reg .f32 %acc<4>, %v, %sw0, %sw1, %sx0, %sx1, %bias0, %bias1;
@@ -431,14 +441,14 @@ GTC_DONE:
     add.u64 %s0, %s0, %off;
     mul.wide.u32 %off, %nb, 16;
     add.u64 %s1, %s0, %off;
-    mad.lo.u32 %i, %i, 8, %t;
-    mul.wide.u32 %off, %i, 2;
+    mad.lo.u32 %i, %i, 4, %t;
+    mul.wide.u32 %off, %i, 4;
     add.u64 %w0, %w0, %off;
     mul.wide.u32 %off, %nb, 128;
     add.u64 %w1, %w0, %off;
     add.u32 %i, %tok, %g;
-    mad.lo.u32 %i, %i, 8, %t;
-    mul.wide.u32 %off, %i, 4;
+    mad.lo.u32 %i, %i, 4, %t;
+    mul.wide.u32 %off, %i, 8;
     add.u64 %x, %x, %off;
     mad.lo.u32 %j, %t, 2, %tok;
     mul.wide.u32 %off, %j, 8;
@@ -450,20 +460,23 @@ GTC_DONE:
     mov.f32 %acc0, 0f00000000; mov.f32 %acc1, 0f00000000;
     mov.f32 %acc2, 0f00000000; mov.f32 %acc3, 0f00000000;
 NARROW_K:
-    ld.global.nc.u16 %half0, [%w0];
-    ld.global.nc.u16 %half1, [%w1];
-    ld.global.nc.u16 %half2, [%w0+8];
-    ld.global.nc.u16 %half3, [%w1+8];
+    // Read packed weights directly. Q8 = 16 * signed high + unsigned low;
+    // combine both integer products before applying the original scales.
+    ld.global.nc.u32 %a0, [%w0];
+    ld.global.nc.u32 %a1, [%w1];
     ld.global.nc.v2.b16 {%lo, %lo_next}, [%s0];
     ld.global.nc.v2.b16 {%hi, %hi_next}, [%s1];
-    ld.global.nc.u32 %b0, [%x];
-    ld.global.nc.u32 %b1, [%x+16];
+    ld.global.nc.v2.u32 {%b0,%b1}, [%x];
     ld.global.nc.v4.f32 {%sx0,%bias0,%sx1,%bias1}, [%meta];
-    shr.u32 %tmp, %half0, 4; prmt.b32 %a0, %half0, %tmp, 0x5140; and.b32 %a0, %a0, 0x0f0f0f0f;
-    shr.u32 %tmp, %half1, 4; prmt.b32 %a1, %half1, %tmp, 0x5140; and.b32 %a1, %a1, 0x0f0f0f0f;
-    shr.u32 %tmp, %half2, 4; prmt.b32 %a2, %half2, %tmp, 0x5140; and.b32 %a2, %a2, 0x0f0f0f0f;
-    shr.u32 %tmp, %half3, 4; prmt.b32 %a3, %half3, %tmp, 0x5140; and.b32 %a3, %a3, 0x0f0f0f0f;
-    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%zero,%zero,%zero,%zero};
+    prmt.b32 %pair, %b0, %b1, 0x6420;
+    prmt.b32 %tmp, %b0, %b1, 0x7531;
+    shl.b32 %low, %tmp, 4;
+    lop3.b32 %low, 0x0f0f0f0f, %pair, %low, 0xca;
+    shr.u32 %high, %pair, 4;
+    lop3.b32 %high, 0x0f0f0f0f, %high, %tmp, 0xca;
+    mma.sync.aligned.m16n8k32.row.col.s32.u4.s4.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1}, {%high}, {%zero,%zero,%zero,%zero};
+    shl.b32 %d0,%d0,4; shl.b32 %d1,%d1,4; shl.b32 %d2,%d2,4; shl.b32 %d3,%d3,4;
+    mma.sync.aligned.m16n8k32.row.col.s32.u4.u4.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1}, {%low}, {%d0,%d1,%d2,%d3};
     cvt.f32.f16 %sw0, %lo;
     cvt.f32.f16 %sw1, %hi;
     cvt.rn.f32.s32 %v, %d0; fma.rn.f32 %v, %v, %sx0, %bias0; fma.rn.f32 %acc0, %v, %sw0, %acc0;
@@ -472,18 +485,19 @@ NARROW_K:
     cvt.rn.f32.s32 %v, %d3; fma.rn.f32 %v, %v, %sx1, %bias1; fma.rn.f32 %acc3, %v, %sw1, %acc3;
     add.u64 %w0, %w0, 16; add.u64 %w1, %w1, 16;
     add.u64 %x, %x, %step; add.u64 %meta, %meta, %ms;
-    ld.global.nc.u16 %half0, [%w0];
-    ld.global.nc.u16 %half1, [%w1];
-    ld.global.nc.u16 %half2, [%w0+8];
-    ld.global.nc.u16 %half3, [%w1+8];
-    ld.global.nc.u32 %b0, [%x];
-    ld.global.nc.u32 %b1, [%x+16];
+    ld.global.nc.u32 %a0, [%w0];
+    ld.global.nc.u32 %a1, [%w1];
+    ld.global.nc.v2.u32 {%b0,%b1}, [%x];
     ld.global.nc.v4.f32 {%sx0,%bias0,%sx1,%bias1}, [%meta];
-    shr.u32 %tmp, %half0, 4; prmt.b32 %a0, %half0, %tmp, 0x5140; and.b32 %a0, %a0, 0x0f0f0f0f;
-    shr.u32 %tmp, %half1, 4; prmt.b32 %a1, %half1, %tmp, 0x5140; and.b32 %a1, %a1, 0x0f0f0f0f;
-    shr.u32 %tmp, %half2, 4; prmt.b32 %a2, %half2, %tmp, 0x5140; and.b32 %a2, %a2, 0x0f0f0f0f;
-    shr.u32 %tmp, %half3, 4; prmt.b32 %a3, %half3, %tmp, 0x5140; and.b32 %a3, %a3, 0x0f0f0f0f;
-    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%zero,%zero,%zero,%zero};
+    prmt.b32 %pair, %b0, %b1, 0x6420;
+    prmt.b32 %tmp, %b0, %b1, 0x7531;
+    shl.b32 %low, %tmp, 4;
+    lop3.b32 %low, 0x0f0f0f0f, %pair, %low, 0xca;
+    shr.u32 %high, %pair, 4;
+    lop3.b32 %high, 0x0f0f0f0f, %high, %tmp, 0xca;
+    mma.sync.aligned.m16n8k32.row.col.s32.u4.s4.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1}, {%high}, {%zero,%zero,%zero,%zero};
+    shl.b32 %d0,%d0,4; shl.b32 %d1,%d1,4; shl.b32 %d2,%d2,4; shl.b32 %d3,%d3,4;
+    mma.sync.aligned.m16n8k32.row.col.s32.u4.u4.s32 {%d0,%d1,%d2,%d3}, {%a0,%a1}, {%low}, {%d0,%d1,%d2,%d3};
     cvt.f32.f16 %sw0, %lo_next;
     cvt.f32.f16 %sw1, %hi_next;
     cvt.rn.f32.s32 %v, %d0; fma.rn.f32 %v, %v, %sx0, %bias0; fma.rn.f32 %acc0, %v, %sw0, %acc0;

@@ -45,9 +45,10 @@ extern cuda_graph_begin
 extern cuda_graph_end_instantiate
 extern cuda_graph_launch
 
-PF_MAX_B            equ 1024
+extern cuda_free_bytes
+PF_UNIT             equ 1024
 %include "prefill_profile.inc"
-QSA_SUB_B           equ 64
+QSA_SUB_B           equ PF_UNIT / 16
 SPLIT_K             equ 32
 
 section .rodata
@@ -108,7 +109,6 @@ kn_moe_dn_tc:       db "moe_down_grouped_tc", 0
 kn_rmsnorm_b:       db "rmsnorm_zero_centered_batched", 0
 kn_rmsnorm_g_b:     db "rmsnorm_gated_sigmoid_batched", 0
 kn_gemm_f32_b:      db "gemm_f32_batched", 0
-kn_hc_silu_b:       db "hc_silu_scale_batched", 0
 kn_hc_mix_b:        db "hc_mix_streams_batched", 0
 kn_hc_inj_b:        db "hc_inject_streams_batched", 0
 kn_swiglu_b:        db "swiglu_vec_batched", 0
@@ -194,7 +194,6 @@ fn_moe_dn_tc:       resq 1
 fn_rmsnorm_b:       resq 1
 fn_rmsnorm_g_b:     resq 1
 fn_gemm_f32_b:      resq 1
-fn_hc_silu_b:       resq 1
 fn_hc_mix_b:        resq 1
 fn_hc_inj_b:        resq 1
 fn_swiglu_b:        resq 1
@@ -347,14 +346,16 @@ g_idx_k_layer_stride: resq 1
 g_idx_tail_stride:  resq 1
 g_idx_max_groups:   resq 1
 
-; Batched prefill (PF_MAX_B = 1024) state, host pinned staging & GPU scratch
+; Batched prefill state, host pinned staging & GPU scratch
+global g_pf_capacity
+g_pf_capacity:      resq 1
 g_pf_B:             resd 1
 g_pf_start_pos:     resd 1
 g_host_pf_h:        resq 1
 g_host_pf_ple:      resq 1
-g_host_pf_h_bytes:  resq 1
-g_host_pf_ple_bytes: resq 1
 
+; Contiguous size table during init, replaced by device pointers.
+pf_scratch_begin:
 g_d_pf_h:           resq 1
 g_d_pf_hnorm:       resq 1
 g_d_pf_hc_up:       resq 1
@@ -386,6 +387,7 @@ g_d_pf_idx_qk:      resq 1
 g_d_pf_idx_q:       resq 1
 g_d_pf_idx_scores:  resq 1
 g_d_pf_idx_topk:    resq 1
+pf_scratch_end:
 
 ; Disjoint phase aliases into qkv / qkv_conv / z / attn_out / hc_up / hnorm
 g_d_pf_qg:          resq 1
@@ -831,6 +833,9 @@ run_vec_add:
 ; Convert row-major input to block-major Q8_0 for batched prefill.
 ; ----------------------------------------------------------------------------
 run_quant_q8_bm:
+    xor     eax, eax
+run_quant_q8_mix:
+    mov     [rel g_kargs + 40], eax
     mov     [rel g_kargs + 0], rdi
     mov     [rel g_kargs + 8], rsi
     mov     [rel g_kargs + 16], rdx
@@ -842,7 +847,7 @@ run_quant_q8_bm:
     mov     edx, ecx            ; gridY = B_rows
     mov     ecx, 32
     mov     r8d, 4
-    mov     r9d, 5
+    mov     r9d, 6
     jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
@@ -1002,34 +1007,23 @@ run_hc_mix_b:
     call    run_gemm_q4_tc
 
     mark mix_down
-    ; 3. hc_silu_scale_batched(g_d_pf_hc_lr, B, hc_lr, inv_hc)
-    mov     rax, [rel g_d_pf_hc_lr]
-    mov     [rel g_kargs + 0], rax
-    mov     eax, [rel g_pf_B]
-    mov     [rel g_kargs + 8], eax
-    mov     ecx, [rel g_cfg_hc_lr]
-    mov     [rel g_kargs + 16], ecx
-    mov     edx, [rel g_cfg_inv_hc]
-    mov     [rel g_kargs + 24], edx
-    imul    eax, ecx
-    add     eax, 255
-    shr     eax, 8
-    mov     rdi, [rel fn_hc_silu_b]
-    mov     esi, eax
-    mov     edx, 1
-    mov     ecx, 256
-    mov     r8d, 1
-    mov     r9d, 4
-    call    dispatch_kernel
+    ; 3. Apply SiLU while converting the low-rank output, without a round trip.
+    mov     rdi, [rel g_d_pf_hc_lr]
+    mov     rsi, [rel g_d_pf_xq]
+    mov     rdx, [rel g_d_pf_xmeta]
+    mov     ecx, [rel g_pf_B]
+    mov     r8d, [rel g_cfg_hc_lr]
+    shr     r8d, 5
+    mov     eax, [rel g_cfg_inv_hc]
+    call    run_quant_q8_mix
 
     ; 4. g_d_pf_hc_up = up_proj(g_d_pf_hc_lr) [B, hc_d]
     mov     rdi, r14
     mov     rsi, r15
-    mov     rdx, [rel g_d_pf_hc_lr]
     mov     rcx, [rel g_d_pf_hc_up]
     mov     r8d, [rel g_cfg_hc_d]
     mov     r9d, [rel g_cfg_hc_lr]
-    call    run_gemm_q4_tc
+    call    run_gemm_q4_tc_preq
 
     mark mix_up_and_scale
     ; 5. hc_mix_streams_batched(hnorm, hc_up, x, B, hc, hidden)
@@ -1382,7 +1376,6 @@ qwen4_init:
     LOAD_Q4_FN kn_rmsnorm_b,     fn_rmsnorm_b
     LOAD_Q4_FN kn_rmsnorm_g_b,   fn_rmsnorm_g_b
     LOAD_Q4_FN kn_gemm_f32_b,    fn_gemm_f32_b
-    LOAD_Q4_FN kn_hc_silu_b,     fn_hc_silu_b
     LOAD_Q4_FN kn_hc_mix_b,      fn_hc_mix_b
     LOAD_Q4_FN kn_hc_inj_b,      fn_hc_inj_b
     LOAD_Q4_FN kn_swiglu_b,      fn_swiglu_b
@@ -1660,46 +1653,29 @@ qwen4_init:
     imul    rax, SPLIT_K * 8
     ALLOC_ZERO rax, g_d_gqa_part_ml
 
-    ; --- 5b. Batched Prefill (PF_MAX_B = 1024) host pinned staging & GPU scratch ---
+    ; Size one 1024-token unit before selecting the number that fit.
+%macro PF_SIZE 2
+    mov     qword [rel %2], %1
+%endmacro
     mov     eax, [rel g_cfg_hc_d]
-    imul    rax, PF_MAX_B * 4
-    mov     [rel g_host_pf_h_bytes], rax
-    mov     rdi, rax
-    call    sys_mmap_anon
-    mov     [rel g_host_pf_h], rax
-    mov     rdi, rax
-    mov     rsi, [rel g_host_pf_h_bytes]
-    call    cuda_host_register
+    imul    r12, rax, PF_UNIT * 4
+    PF_SIZE r12, g_d_pf_h
+    PF_SIZE r12, g_d_pf_hnorm
+    PF_SIZE r12, g_d_pf_hc_up
 
     mov     eax, [rel g_cfg_hidden]
-    imul    rax, PF_MAX_B * 4
-    mov     [rel g_host_pf_ple_bytes], rax
-    mov     rdi, rax
-    call    sys_mmap_anon
-    mov     [rel g_host_pf_ple], rax
-    mov     rdi, rax
-    mov     rsi, [rel g_host_pf_ple_bytes]
-    call    cuda_host_register
-
-    mov     rax, [rel g_host_pf_h_bytes]
-    mov     r12, rax
-    ALLOC_ZERO r12, g_d_pf_h
-    ALLOC_ZERO r12, g_d_pf_hnorm
-    ALLOC_ZERO r12, g_d_pf_hc_up
-
-    mov     rax, [rel g_host_pf_ple_bytes]
-    mov     r13, rax
-    ALLOC_ZERO r13, g_d_pf_x
-    ALLOC_ZERO r13, g_d_pf_y
-    ALLOC_ZERO r13, g_d_pf_ple_emb
-    ALLOC_ZERO r13, g_d_pf_sh_out
+    imul    r13, rax, PF_UNIT * 4
+    PF_SIZE r13, g_d_pf_x
+    PF_SIZE r13, g_d_pf_y
+    PF_SIZE r13, g_d_pf_ple_emb
+    PF_SIZE r13, g_d_pf_sh_out
 
     mov     eax, [rel g_cfg_hc_lr]
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_hc_lr
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_hc_lr
     mov     eax, [rel g_cfg_hc]
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_hc_inj
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_hc_inj
 
     ; Max K across Q4_0 batched GEMMs: max(hc_d, nheads*head_dim, linvh*linhd)
     mov     eax, [rel g_cfg_nheads]
@@ -1712,12 +1688,12 @@ qwen4_init:
     cmovb   eax, ecx
     cmp     eax, [rel g_cfg_hc_d]
     cmovb   eax, [rel g_cfg_hc_d]
-    imul    rax, PF_MAX_B       ; max_K * PF_MAX_B bytes (int8 q8_0)
+    imul    rax, PF_UNIT       ; max_K * PF_UNIT bytes (int8 q8_0)
     mov     rbx, rax
-    ALLOC_ZERO rbx, g_d_pf_xq
+    PF_SIZE rbx, g_d_pf_xq
     shr     rbx, 5
-    shl     rbx, 3              ; (max_K / 32) * PF_MAX_B * 8 bytes
-    ALLOC_ZERO rbx, g_d_pf_xmeta
+    shl     rbx, 3              ; (max_K / 32) * PF_UNIT * 8 bytes
+    PF_SIZE rbx, g_d_pf_xmeta
 
     ; qkv_dim = 2*linkh*linhd + v_dim
     mov     eax, [rel g_cfg_linkh]
@@ -1725,7 +1701,7 @@ qwen4_init:
     shl     eax, 1
     add     eax, r15d           ; qkv_dim
     shl     rax, 2
-    ; Ensure g_d_pf_qkv fits max(qkv_dim*4, hc_d*4, 2*q_dim*4, topk*moe_inter*4) * PF_MAX_B
+    ; Ensure g_d_pf_qkv fits max(qkv_dim*4, hc_d*4, 2*q_dim*4, topk*moe_inter*4) * PF_UNIT
     mov     ecx, [rel g_cfg_hc_d]
     shl     rcx, 2
     cmp     rax, rcx
@@ -1738,10 +1714,10 @@ qwen4_init:
     shl     rcx, 2
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_MAX_B
-    ALLOC_ZERO rax, g_d_pf_qkv
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_qkv
 
-    ; Ensure g_d_pf_qkv_conv fits max(qkv_dim*4, hc_d*4, q_dim*4, (topk*moe_inter/32)*8) * PF_MAX_B
+    ; Ensure g_d_pf_qkv_conv fits max(qkv_dim*4, hc_d*4, q_dim*4, (topk*moe_inter/32)*8) * PF_UNIT
     mov     eax, [rel g_cfg_linkh]
     imul    eax, [rel g_cfg_linhd]
     shl     eax, 1
@@ -1759,10 +1735,10 @@ qwen4_init:
     shr     ecx, 2              ; / 32 * 8
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_MAX_B
-    ALLOC_ZERO rax, g_d_pf_qkv_conv
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_qkv_conv
 
-    ; Ensure g_d_pf_z fits max(v_dim*4, q_dim*4, hidden*4, topk*moe_inter) * PF_MAX_B
+    ; Ensure g_d_pf_z fits max(v_dim*4, q_dim*4, hidden*4, topk*moe_inter) * PF_UNIT
     mov     eax, r15d
     cmp     eax, r14d
     cmovb   eax, r14d
@@ -1775,10 +1751,10 @@ qwen4_init:
     imul    ecx, [rel g_cfg_moe_inter]
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_MAX_B
-    ALLOC_ZERO rax, g_d_pf_z
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_z
 
-    ; Ensure g_d_pf_attn_out fits max(v_dim*4, q_dim*4, 2*sh_inter*4) * PF_MAX_B
+    ; Ensure g_d_pf_attn_out fits max(v_dim*4, q_dim*4, 2*sh_inter*4) * PF_UNIT
     mov     eax, r15d
     cmp     eax, r14d
     cmovb   eax, r14d
@@ -1787,68 +1763,139 @@ qwen4_init:
     shl     rcx, 3
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_MAX_B
-    ALLOC_ZERO rax, g_d_pf_attn_out
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_attn_out
 
     mov     eax, [rel g_cfg_nkvh]
     imul    eax, [rel g_cfg_head_dim]
-    imul    rax, PF_MAX_B * 4
+    imul    rax, PF_UNIT * 4
     mov     rbx, rax
-    ALLOC_ZERO rbx, g_d_pf_k
-    ALLOC_ZERO rbx, g_d_pf_v
+    PF_SIZE rbx, g_d_pf_k
+    PF_SIZE rbx, g_d_pf_v
 
     mov     eax, [rel g_cfg_linvh]
-    imul    rax, PF_MAX_B * 4
+    imul    rax, PF_UNIT * 4
     mov     rbx, rax
-    ALLOC_ZERO rbx, g_d_pf_a
-    ALLOC_ZERO rbx, g_d_pf_b
+    PF_SIZE rbx, g_d_pf_a
+    PF_SIZE rbx, g_d_pf_b
 
     mov     eax, [rel g_cfg_nexp]
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_router
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_router
 
     mov     eax, [rel g_cfg_topk]
-    imul    rax, PF_MAX_B * 4
+    imul    rax, PF_UNIT * 4
     mov     rbx, rax
-    ALLOC_ZERO rbx, g_d_pf_exp_ids
-    ALLOC_ZERO rbx, g_d_pf_exp_w
-    ALLOC_ZERO rbx, g_d_pf_moe_tok_idx
-    ALLOC_ZERO rbx, g_d_pf_moe_sorted_w
+    PF_SIZE rbx, g_d_pf_exp_ids
+    PF_SIZE rbx, g_d_pf_exp_w
+    PF_SIZE rbx, g_d_pf_moe_tok_idx
+    PF_SIZE rbx, g_d_pf_moe_sorted_w
 
     mov     eax, [rel g_cfg_nexp]
     inc     eax
     shl     rax, 2
     add     rax, 4095
     and     rax, -4096
-    ALLOC_ZERO rax, g_d_pf_moe_offsets
+    PF_SIZE rax, g_d_pf_moe_offsets
 
     mov     eax, [rel g_cfg_sh_inter]
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_sh_act
-    ALLOC_ZERO PF_MAX_B * 4, g_d_pf_sh_glogit
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_sh_act
+    PF_SIZE PF_UNIT * 4, g_d_pf_sh_glogit
 
     cmp     dword [rel g_cfg_idx_hd], 0
     je      .skip_pf_idx_alloc
     mov     eax, [rel g_cfg_idx_nh]
     add     eax, [rel g_cfg_idx_kvh]
     imul    eax, [rel g_cfg_idx_hd]
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_idx_qk
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_idx_qk
     mov     eax, [rel g_cfg_idx_nh]
     imul    eax, [rel g_cfg_idx_hd]
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_idx_q
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_idx_q
     mov     rax, [rel g_idx_max_groups]
     imul    rax, QSA_SUB_B * 4
-    ALLOC_ZERO rax, g_d_pf_idx_scores
+    PF_SIZE rax, g_d_pf_idx_scores
     mov     eax, [rel g_cfg_idx_gbudget]
     test    eax, eax
     jnz     .alloc_pf_topk
     mov     eax, 4
 .alloc_pf_topk:
-    imul    rax, PF_MAX_B * 4
-    ALLOC_ZERO rax, g_d_pf_idx_topk
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_idx_topk
 .skip_pf_idx_alloc:
+    lea     rsi, [rel pf_scratch_begin]
+    lea     rdi, [rel pf_scratch_end]
+    xor     ebx, ebx
+.sum_scratch:
+    add     rbx, [rsi]
+    add     rsi, 8
+    cmp     rsi, rdi
+    jb      .sum_scratch
+
+    ; Leave room for graphs and other GPU users. Preserve the original
+    ; one-unit minimum and the reference mode's chunk boundaries.
+    call    cuda_free_bytes
+    mov     r14d, 1
+    cmp     byte [rel pf_reference], 0
+    jne     .capacity_ready
+    sub     rax, 512 * 1024 * 1024
+    jbe     .capacity_ready
+    xor     edx, edx
+    div     rbx
+.try_larger:
+    cmp     r14, rax
+    jae     .capacity_ready
+    cmp     r14d, PF_MAX_B / PF_UNIT
+    jae     .capacity_ready
+    lea     ecx, [r14 + 1]
+    imul    ecx, PF_UNIT
+    cmp     ecx, [rel g_cfg_max_seq]
+    ja      .capacity_ready
+    imul    ecx, [rel g_cfg_topk]
+    cmp     ecx, 65535          ; quantization grid Y
+    ja      .capacity_ready
+    inc     r14d
+    jmp     .try_larger
+.capacity_ready:
+    imul    rax, r14, PF_UNIT
+    mov     [rel g_pf_capacity], rax
+    imul    rbx, r14
+    mov     rdi, rbx
+    call    cuda_alloc
+    mov     r15, rax
+    mov     rdi, rax
+    mov     rsi, rbx
+    call    cuda_memset_zero
+    lea     rsi, [rel pf_scratch_begin]
+    lea     rdi, [rel pf_scratch_end]
+.bind_scratch:
+    mov     rax, [rsi]
+    test    rax, rax
+    jz      .next_scratch
+    imul    rax, r14
+    mov     [rsi], r15
+    add     r15, rax
+.next_scratch:
+    add     rsi, 8
+    cmp     rsi, rdi
+    jb      .bind_scratch
+
+    imul    r12, r14
+    imul    r13, r14
+    mov     rdi, r12
+    call    sys_mmap_anon
+    mov     [rel g_host_pf_h], rax
+    mov     rdi, rax
+    mov     rsi, r12
+    call    cuda_host_register
+    mov     rdi, r13
+    call    sys_mmap_anon
+    mov     [rel g_host_pf_ple], rax
+    mov     rdi, rax
+    mov     rsi, r13
+    call    cuda_host_register
 
     ; Bind disjoint phase aliases
     mov     rax, [rel g_d_pf_qkv]
@@ -3049,7 +3096,8 @@ pf_run_deltanet_chunks:
     shl     rcx, 1              ; stride = nvh * B * 128 * 2 bytes (per FP16 buffer)
     lea     rdx, [rcx * 4]      ; 4 buffers (W, U, Qd, Kd)
     mov     eax, r14d
-    imul    rax, PF_MAX_B * 4
+    imul    rax, [rel g_pf_capacity]
+    shl     rax, 2
     cmp     rdx, rax
     ja      .dn_serial
 
@@ -3514,11 +3562,14 @@ pf_run_qsa_indexer:
 ; Helper: pf_run_moe_and_shared(rdi=layer_desc)
 ; Executes batched router -> bucketed Tensor Core MoE -> shared expert -> inject.
 ; ----------------------------------------------------------------------------
-; One worker per expert for short batches, eight for busy experts.
+; Larger chunks put more tokens into each expert's queue.
 %macro PF_EXPERT_GRID 0
     cmp     dword [rel g_pf_B], 256
     jb      %%ready
     shl     edx, 3
+    cmp     dword [rel g_pf_B], 4096
+    jb      %%ready
+    shl     edx, 1
 %%ready:
 %endmacro
 

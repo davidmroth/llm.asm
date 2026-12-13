@@ -40,6 +40,7 @@ extern tok_write_stdout
 extern qwen4_init
 extern qwen4_forward_token
 extern qwen4_prefill_chunk
+extern g_pf_capacity
 extern g_q4_rt
 extern g_cfg_hidden
 extern g_cfg_nlayers
@@ -60,6 +61,7 @@ msg_cfg:        db "Model       : layers=", 0
 msg_cfg2:       db " hidden=", 0
 msg_cfg3:       db " vocab=", 0
 msg_ctx:        db "Context     : ", 0
+msg_chunk:      db "Chunk size  : ", 0
 msg_ctx_u:      db " tokens (Q4_0 KV + QSA sparse)", 10, 0
 msg_prefill:    db "Prefill     : ", 0
 msg_prefill_u:  db " prompt tokens (", 0
@@ -101,7 +103,7 @@ g_t0_ns:        resq 1
 g_file_path: resq 1
 g_file_stat: resb STAT_SIZE
 g_prompt_toks:  resd PROMPT_BYTES + 16
-g_bp_chunk_toks: resd 1024
+g_bp_chunk_toks: resd PF_MAX_B
 %include "prompt_bpe.inc"
 
 section .text
@@ -401,6 +403,15 @@ _start:
     mov     edi, 1
     lea     rsi, [rel msg_ctx_u]
     call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_chunk]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_pf_capacity]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
 
     ; Check if --bench-prefill <N> or -p <prompt> was given
     cmp     qword [rel g_bench_prefill], 0
@@ -470,7 +481,7 @@ _start:
     cmp     r12, rcx
     ja      .bad_input
 
-    ; Prefill prompt tokens 0..n_prompt-2 in batched chunks <= 1024, then last token with logits!
+    ; Reserve the last token for logits.
     call    sys_clock_ns
     mov     [rel g_t0_ns], rax
     xor     r14d, r14d          ; pos = 0
@@ -481,10 +492,8 @@ _start:
     jge     .prefill_last
     mov     rax, r15
     sub     rax, r14
-    cmp     rax, 1024
-    jle     .pf_chunk_ok
-    mov     rax, 1024
-.pf_chunk_ok:
+    cmp     rax, [rel g_pf_capacity]
+    cmova   rax, [rel g_pf_capacity]
     mov     rbx, rax            ; chunk_len
     lea     rdi, [r13 + r14 * 4]
     mov     esi, r14d
@@ -514,10 +523,8 @@ _start:
     jge     .bp_last
     mov     rax, r15
     sub     rax, r14
-    cmp     rax, 1024
-    jle     .bp_chunk_ok
-    mov     rax, 1024
-.bp_chunk_ok:
+    cmp     rax, [rel g_pf_capacity]
+    cmova   rax, [rel g_pf_capacity]
     mov     rbx, rax            ; chunk_len
     lea     r13, [rel g_bp_chunk_toks]
     xor     r8d, r8d
