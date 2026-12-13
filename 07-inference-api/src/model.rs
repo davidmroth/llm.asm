@@ -2,15 +2,84 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub trait Adapter: Sync {
+    fn invalid_prefix(&self, _text: &str, _names: &[String]) -> bool {
+        false
+    }
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str>;
-    fn pending_call(&self, text: &str) -> Option<(usize, bool)>;
+    fn pending_call(&self, _text: &str) -> Option<(usize, bool)> {
+        None
+    }
+    fn correction(&self, _input: &mut Vec<u8>, _names: &[String], _reason: &str) -> Option<String> {
+        None
+    }
     fn parse_calls(
         &self,
-        text: &str,
-        names: &[String],
-        id: u64,
-        length: bool,
-    ) -> Result<Option<Vec<Value>>, &'static str>;
+        _text: &str,
+        _names: &[String],
+        _id: u64,
+        _length: bool,
+    ) -> Result<Option<Vec<Value>>, &'static str> {
+        Ok(None)
+    }
+}
+
+pub struct PlainText;
+
+impl Adapter for PlainText {
+    fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
+        let limit = request.greedy_limit()?;
+        if request.tools.as_ref().is_some_and(|t| !t.is_empty()) || request.tool_choice.is_some() {
+            return Err("this model does not support tools");
+        }
+        let input = match (&request.messages, &request.prompt, chat) {
+            (None, Some(text), false) if !text.is_empty() => text.as_bytes().to_vec(),
+            (Some(messages), None, true) if !messages.is_empty() => {
+                let mut prompt = String::new();
+                for msg in messages {
+                    if !matches!(
+                        msg.role.as_str(),
+                        "user" | "system" | "assistant" | "developer"
+                    ) || msg.tool_calls.is_some()
+                        || msg.tool_call_id.is_some()
+                    {
+                        return Err("expected text messages");
+                    }
+                    let text = msg
+                        .content
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .ok_or("expected text content")?;
+                    prompt.push_str(&format!("{}: {text}\n", msg.role));
+                }
+                prompt.push_str("assistant:");
+                prompt.into_bytes()
+            }
+            _ => return Err("expected a nonempty prompt or chat messages for this endpoint"),
+        };
+        Ok(Prepared {
+            input,
+            limit,
+            names: vec![],
+        })
+    }
+}
+
+impl Request {
+    pub fn greedy_limit(&self) -> Result<u32, &'static str> {
+        if self.temperature.is_some_and(|t| t != 0.)
+            || self.top_p.is_some_and(|p| p != 1.)
+            || self.n.is_some_and(|n| n != 1)
+        {
+            return Err("only greedy generation (temperature=0, top_p=1, n=1) is supported");
+        }
+        if !self.stream && self.stream_options.is_some() {
+            return Err("stream_options requires stream=true");
+        }
+        match self.max_tokens {
+            Some(0) => Err("invalid max_tokens"),
+            limit => Ok(limit.unwrap_or(1024)),
+        }
+    }
 }
 
 #[derive(Deserialize)]

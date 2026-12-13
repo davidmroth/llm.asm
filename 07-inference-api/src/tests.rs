@@ -11,7 +11,7 @@ async fn queue_heartbeats_and_disconnect() {
     let app = App {
         queue: q.clone(),
         model: "mock",
-        adapter: &qwen::Qwen,
+        adapter: &model::PlainText,
     };
     let mut body = generate::<false>(State(app), Ok(Json(request)))
         .await
@@ -22,6 +22,7 @@ async fn queue_heartbeats_and_disconnect() {
         let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert!(frame.starts_with(b": keep-alive"));
     }
+
     assert_eq!(q.snapshot()["oldest_wait_seconds"], 3600);
     assert_eq!(q.snapshot()["ids"], json!([first.id, first.id + 1]));
     drop(body);
@@ -31,6 +32,120 @@ async fn queue_heartbeats_and_disconnect() {
     assert!(q.submit(vec![1; 128], 1).is_some());
 }
 
+struct Scripted {
+    attempts: u8,
+    fail_again: bool,
+}
+impl scheduler::Backend for Scripted {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        self.attempts += 1;
+        assert!(self.attempts <= 2);
+        if self.attempts == 1 {
+            job.emit(Event::Text("Checking.<tool_".into())).await;
+            job.emit(Event::Text("call><function=loo".into())).await;
+            assert!(!job.invalid_prefix());
+            job.emit(Event::Text("z".into())).await;
+            assert!(job.invalid_prefix());
+        } else {
+            assert_eq!(job.limit, 17);
+            assert!(job.input.windows(17).any(|s| s == b"<function=lookup>"));
+            if self.fail_again {
+                job.emit(Event::Text("<parameter=unfinished>".to_owned()))
+                    .await;
+            } else {
+                job.emit(Event::Text(
+                    "<parameter=key>\nabc\n</parameter></function></tool_call>".into(),
+                ))
+                .await;
+            }
+        }
+        job.emit(Event::Done {
+            prompt: 20,
+            generated: 3,
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("no worker restart expected")
+    }
+}
+
+#[tokio::test]
+async fn correction_keeps_one_ticket_and_hides_invalid_output() {
+    for stream in [false, true] {
+        let queue = Queue::new(1, 4096);
+        tokio::spawn(queue.clone().run(Scripted {
+            attempts: 0,
+            fail_again: false,
+        }));
+        let app = App {
+            queue: queue.clone(),
+            model: "test",
+            adapter: &qwen::Qwen,
+        };
+        let request=serde_json::from_value(json!({"model":"test","messages":[{"role":"user","content":"lookup abc"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"stream":stream,"max_tokens":20})).unwrap();
+        let response = generate::<true>(State(app), Ok(Json(request))).await;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            body.contains("Checking.")
+                && body.contains("abc")
+                && body.contains("\"finish_reason\":\"tool_calls\"")
+        );
+        assert!(!body.contains("looz") && !body.contains("<tool_"));
+        if !stream {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["usage"]["total_tokens"],
+                46
+            );
+        }
+        assert_eq!(queue.stats()["finished"], 1);
+    }
+}
+
+#[tokio::test]
+async fn failed_correction_is_terminal() {
+    let q = Queue::new(1, 4096);
+    let request=serde_json::from_value(json!({"model":"test","messages":[{"role":"user","content":"lookup"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"max_tokens":20})).unwrap();
+    let mut ticket = q
+        .enqueue(qwen::Qwen.prepare(&request, true).unwrap(), &qwen::Qwen)
+        .unwrap();
+    tokio::spawn(q.clone().run(Scripted {
+        attempts: 0,
+        fail_again: true,
+    }));
+    assert!(matches!(ticket.rx.recv().await,Some(Event::Text(t)) if t=="Checking."));
+    assert!(matches!(ticket.rx.recv().await, Some(Event::Error(502, _))));
+    assert!(ticket.rx.recv().await.is_none());
+    assert_eq!(q.stats()["worker_restarts"], 0);
+}
+
+#[tokio::test]
+async fn plain_chat_does_not_require_qwen_framing() {
+    let queue = Queue::new(1, 64);
+    tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
+    let app = App {
+        queue,
+        model: "plain",
+        adapter: &model::PlainText,
+    };
+    let request = serde_json::from_value(
+        json!({"model":"plain","messages":[{"role":"user","content":"hi"}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        model::PlainText.prepare(&request, true).unwrap().input,
+        b"user: hi\nassistant:"
+    );
+    let response = generate::<true>(State(app), Ok(Json(request))).await;
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]["message"]["content"],
+        "Mock response"
+    );
+}
 #[test]
 fn preserve_blank_lines() {
     for expected in ["\nhello\n", "hello", "  hi  ", "\n\n", ""] {
@@ -90,7 +205,7 @@ fn tool_output_must_be_complete_and_declared() {
 
 struct CrashOnce(bool);
 impl scheduler::Backend for CrashOnce {
-    async fn generate(&mut self, job: &scheduler::Job) -> io::Result<()> {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
         if !self.0 {
             return Err(io::Error::other("test failure"));
         }

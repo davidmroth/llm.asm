@@ -100,13 +100,11 @@ async fn metrics(State(app): State<App>) -> String {
 }
 
 struct Completion {
-    adapter: &'static dyn model::Adapter,
     id: u64,
     model: &'static str,
     created: u64,
     chat: bool,
     include_usage: bool,
-    tools: Vec<String>,
 }
 
 impl Completion {
@@ -141,8 +139,7 @@ impl Completion {
 
     fn stream(self, mut ticket: Ticket) -> Response {
         let events = async_stream::stream! {
-            let mut buffer=String::new();
-            let mut buffering_call=false;
+            let mut called=false;
             let mut started=false;
             loop {
                 let event=ticket.rx.recv().await;
@@ -152,28 +149,17 @@ impl Completion {
                             started=true;
                             yield sse(self.chunk(json!({"role":"assistant"}), None));
                         }
-                        buffer.push_str(&text);
-                        if buffering_call {continue;}
-                        if !self.tools.is_empty() && let Some((start,complete))=self.adapter.pending_call(&buffer) {
-                            if start>0 {yield sse(self.text(&buffer[..start]));buffer.drain(..start);}
-                            buffering_call=complete;
-                            continue;
-                        }
-                        yield sse(self.text(&buffer));
-                        buffer.clear();
+                        yield sse(self.text(&text));
+                    }
+                    Some(Event::Calls(mut calls))=>{
+                        if !started {yield sse(self.chunk(json!({"role":"assistant"}),None));started=true;}
+                        for (index,call) in calls.iter_mut().enumerate(){call["index"]=json!(index);}
+                        yield sse(self.chunk(json!({"tool_calls":calls}),None));
+                        called=true;
                     }
                     Some(Event::Done{prompt,generated,length})=>{
-                        let mut reason=if length {"length"} else {"stop"};
+                        let reason=if called {"tool_calls"} else if length {"length"} else {"stop"};
                         if self.chat && !started { yield sse(self.chunk(json!({"role":"assistant"}),None)); }
-                        match self.adapter.parse_calls(&buffer,&self.tools,self.id,length) {
-                            Ok(Some(mut calls))=>{
-                                for (index,call) in calls.iter_mut().enumerate(){call["index"]=json!(index);}
-                                yield sse(self.chunk(json!({"tool_calls":calls}),None));
-                                reason="tool_calls";
-                            }
-                            Ok(None)=>if !buffer.is_empty(){yield sse(self.text(&buffer));},
-                            Err(msg)=>{yield sse(error(msg));break;}
-                        }
                         yield sse(self.chunk(if self.chat {json!({})} else {json!("")},Some(reason)));
                         if self.include_usage {
                             let mut tail=self.envelope(true,json!([]));
@@ -199,9 +185,11 @@ impl Completion {
 
     async fn collect(self, mut ticket: Ticket) -> Response {
         let mut text = String::new();
+        let mut tool_calls = None;
         while let Some(event) = ticket.rx.recv().await {
             match event {
                 Event::Text(part) => text.push_str(&part),
+                Event::Calls(calls) => tool_calls = Some(calls),
                 Event::Error(status, msg) => return failure(status, msg),
                 Event::Done {
                     prompt,
@@ -211,18 +199,13 @@ impl Completion {
                     let mut choice =
                         json!({"index":0,"finish_reason":if length {"length"} else {"stop"}});
                     if self.chat {
-                        choice["message"] =
-                            match self
-                                .adapter
-                                .parse_calls(&text, &self.tools, self.id, length)
-                            {
-                                Ok(Some(calls)) => {
-                                    choice["finish_reason"] = json!("tool_calls");
-                                    json!({"role":"assistant","content":null,"tool_calls":calls})
-                                }
-                                Ok(None) => json!({"role":"assistant","content":text}),
-                                Err(msg) => return failure(502, msg),
-                            };
+                        choice["message"] = match tool_calls {
+                            Some(calls) => {
+                                choice["finish_reason"] = json!("tool_calls");
+                                json!({"role":"assistant","content":(!text.is_empty()).then_some(text),"tool_calls":calls})
+                            }
+                            None => json!({"role":"assistant","content":text}),
+                        };
                     } else {
                         choice["text"] = json!(text);
                     }
@@ -265,12 +248,11 @@ async fn generate<const CHAT: bool>(
         .as_ref()
         .is_some_and(|o| o.include_usage);
     drop(request);
-    let Some(ticket) = app.queue.submit(prepared.input, prepared.limit) else {
+    let Some(ticket) = app.queue.enqueue(prepared, app.adapter) else {
         return failure(429, "request queue full");
     };
     let id = ticket.id;
     let completion = Completion {
-        adapter: app.adapter,
         id,
         model: app.model,
         created: SystemTime::now()
@@ -279,7 +261,6 @@ async fn generate<const CHAT: bool>(
             .as_secs(),
         chat: CHAT,
         include_usage,
-        tools: prepared.names,
     };
     let mut response = if stream {
         completion.stream(ticket)
@@ -387,17 +368,17 @@ async fn main() -> io::Result<()> {
     };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let model = match args.as_slice() {
+    let (model, adapter): (&str, &'static dyn model::Adapter) = match args.as_slice() {
         [arg] if arg == "--mock" => {
             let delay = Duration::from_millis(setting("MOCK_DELAY_MS", 10)? as u64);
             tokio::spawn(queue.clone().run(worker::Mock(delay)));
-            "mock"
+            ("mock", &model::PlainText)
         }
         [worker, model, ple] => {
             let backend =
                 worker::Worker::start([worker.clone(), model.clone(), ple.clone()]).await?;
             tokio::spawn(queue.clone().run(backend));
-            qwen::MODEL
+            (qwen::MODEL, &qwen::Qwen)
         }
         _ => {
             return Err(io::Error::other(
@@ -411,7 +392,7 @@ async fn main() -> io::Result<()> {
         routes(App {
             queue,
             model,
-            adapter: &qwen::Qwen,
+            adapter,
         })
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {

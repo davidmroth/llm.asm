@@ -11,7 +11,8 @@ cargo test --locked
 BIND_ADDR=127.0.0.1 cargo run --locked -- --mock
 ```
 
-Mock mode advertises `mock` and returns canned text, not model predictions.
+Mock mode advertises `mock` and uses a separate plain-text adapter. It
+returns canned text, not model predictions, and rejects function tools.
 For inference, stop the mock and run on the Linux CUDA host with the
 Qwen4 build prerequisites, weights and matching PLE file:
 
@@ -53,6 +54,15 @@ Append the assistant message and a tool message with the matching
 `tool_call_id` and result for each call. Tool formatting is experimental,
 not schema-constrained. Streaming buffers tool calls until complete.
 Native Qwen parameter tags produce string arguments; JSON calls preserve types.
+Qwen uses native function tags for instructions and string-valued history.
+Typed history falls back to JSON. The worker stops early when the first
+native function name can no longer match any declared tool. This is an
+incremental check, not a token mask or full JSON Schema enforcement.
+Malformed tagged calls and bare JSON call objects can trigger one correction
+with a forced opening prefix. The correction stays on the original ticket,
+uses only the remaining generation budget and counts both passes in usage.
+Truncation is not retried. A failed correction produces an error rather than
+an executable call. Always check tool names, types and permissions client-side.
 
 Raw text: POST `/v1/completions` with a string `prompt` instead of messages.
 Both endpoints support streaming and `stream_options.include_usage`.
@@ -84,9 +94,17 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 
 ## Extension points
 
-Implement `model::Adapter` for different chat formatting and output parsing,
-and `scheduler::Backend` for generation and recovery. Select both at startup.
-No HTTP code is needed in the engine.
+One model is selected per process. Pair a `model::Adapter` with a
+`scheduler::Backend` at startup; no route or engine changes are required.
+`prepare` returns the backend's opaque input bytes, output limit and enabled
+function names. See `PlainText` and `Mock` for the minimal text-only pair.
+For tool-capable models, `pending_call` identifies the byte offset and
+whether the marker is complete. `parse_calls` validates buffered output.
+Optionally implement `invalid_prefix` for early stopping and `correction`
+to extend the input and return the forced output prefix for a second pass.
+Backends emit text and a final token count or error via `Job::emit`, check
+`cancelled` between steps, and can consult `invalid_prefix` after text.
+The queue handles the retry and delivers validated calls to both HTTP modes.
 
 The Qwen worker uses an inherited Unix socket on stdin/stdout. All words
 are little-endian u32. Startup sends ASCII `Q4W1` and context capacity.

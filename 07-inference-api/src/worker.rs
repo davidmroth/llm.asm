@@ -60,7 +60,7 @@ impl Backend for Worker {
         Ok(())
     }
 
-    async fn generate(&mut self, job: &Job) -> io::Result<()> {
+    async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
         let socket = &mut self.socket;
         socket.write_u32_le(job.limit).await?;
         socket.write_all(&job.input).await?;
@@ -100,6 +100,10 @@ impl Backend for Worker {
                     socket.write_u32_le(0).await?;
                     return Ok(());
                 }
+                if job.invalid_prefix() {
+                    socket.write_u32_le(0).await?;
+                    break generated == job.limit;
+                }
             }
         };
         if !job.cancelled() {
@@ -125,7 +129,7 @@ impl Backend for Mock {
         Ok(())
     }
 
-    async fn generate(&mut self, job: &Job) -> io::Result<()> {
+    async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
         let words = ["Mock", " response"];
         let generated = job.limit.min(words.len() as u32);
         for word in &words[..generated as usize] {

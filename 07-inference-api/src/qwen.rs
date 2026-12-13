@@ -56,18 +56,9 @@ impl Prompt {
 
 impl Adapter for Qwen {
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
-        let limit = request.max_tokens.unwrap_or(1024);
+        let limit = request.greedy_limit()?;
         if !(1..524288).contains(&limit) {
             return Err("invalid max_tokens");
-        }
-        if request.temperature.is_some_and(|t| t != 0.)
-            || request.top_p.is_some_and(|p| p != 1.)
-            || request.n.is_some_and(|n| n != 1)
-        {
-            return Err("only greedy generation (temperature=0, top_p=1, n=1) is supported");
-        }
-        if !request.stream && request.stream_options.is_some() {
-            return Err("stream_options requires stream=true");
         }
         let mut p = Prompt::default();
         let mut names = vec![];
@@ -96,13 +87,16 @@ impl Adapter for Qwen {
                     {
                         return Err("invalid function tool");
                     }
+                    if names.iter().any(|n| n == name) {
+                        return Err("duplicate function name");
+                    }
                     names.push(name.to_owned());
                     p.text(&tool.function.to_string());
                     p.token(198);
                 }
                 p.text("</tools>\nTo use a function, return only one or more calls in this exact format: ");
                 p.token(248058);
-                p.text(r#"{"name":"function_name","arguments":{"key":"value"}}"#);
+                p.text("\n<function=function_name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n");
                 p.token(248059);
                 p.text(" After receiving a tool response, use it to answer the user.");
                 p.end();
@@ -147,7 +141,23 @@ impl Adapter for Qwen {
                             return Err("invalid tool call");
                         }
                         p.token(248058);
-                        p.text(&json!({"name":f.name,"arguments":args}).to_string());
+                        if let Some(fields) = args.as_object().filter(|fields| {
+                            fields.iter().all(|(key, v)| {
+                                !key.contains(['<', '>', '\n'])
+                                    && v.as_str().is_some_and(|s| !s.contains("</parameter>"))
+                            }) && !f.name.contains(['<', '>', '\n'])
+                        }) {
+                            p.text(&format!("\n<function={}>\n", f.name));
+                            for (key, value) in fields {
+                                p.text(&format!(
+                                    "<parameter={key}>\n{}\n</parameter>\n",
+                                    value.as_str().unwrap()
+                                ));
+                            }
+                            p.text("</function>\n");
+                        } else {
+                            p.text(&json!({"name":f.name,"arguments":args}).to_string());
+                        }
                         p.token(248059);
                     }
                 }
@@ -181,12 +191,56 @@ impl Adapter for Qwen {
         })
     }
 
+    fn correction(&self, input: &mut Vec<u8>, names: &[String], reason: &str) -> Option<String> {
+        let mut suffix = Prompt::default();
+        suffix.end();
+        suffix.start("user");
+        suffix.text(&format!(
+            "Tool format error: {reason}. Return only a corrected function call. Choose from: {}.",
+            names.join(", ")
+        ));
+        suffix.end();
+        suffix.start("assistant");
+        for token in [248068, 271, 248069, 271, 248058] {
+            suffix.token(token);
+        }
+        let prefix = if let [name] = names {
+            format!("\n<function={name}>\n")
+        } else {
+            "\n<function=".to_owned()
+        };
+        suffix.text(&prefix);
+        if input.len() + suffix.0.len() > MAX_INPUT {
+            return None;
+        }
+        input.truncate(input.len() - 4);
+        input.extend(suffix.0);
+        input.extend(0u32.to_le_bytes());
+        Some(format!("<tool_call>{prefix}"))
+    }
+
     fn pending_call(&self, text: &str) -> Option<(usize, bool)> {
+        if text.starts_with('{') {
+            return Some((0, true));
+        }
         text.find("<tool_call>").map(|i| (i, true)).or_else(|| {
             text.rfind('<')
                 .filter(|&i| "<tool_call>".starts_with(&text[i..]))
                 .map(|i| (i, false))
         })
+    }
+
+    fn invalid_prefix(&self, text: &str, names: &[String]) -> bool {
+        let Some(body) = text.strip_prefix("<tool_call>") else {
+            return false;
+        };
+        let Some(name) = body.trim_start().strip_prefix("<function=") else {
+            return false;
+        };
+        match name.split_once('>') {
+            Some((name, _)) => !names.iter().any(|n| n == name),
+            None => !names.iter().any(|n| n.starts_with(name)),
+        }
     }
 
     fn parse_calls(
@@ -196,6 +250,18 @@ impl Adapter for Qwen {
         id: u64,
         length: bool,
     ) -> Result<Option<Vec<Value>>, &'static str> {
+        if !names.is_empty() && text.starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<Value>(text)
+                && value.get("name").is_some()
+                && value.get("arguments").is_some()
+            {
+                return Err("missing tool_call tags");
+            }
+            return Ok(None);
+        }
+        if self.invalid_prefix(text, names) {
+            return Err("undeclared function name");
+        }
         let Some(start) = text.find("<tool_call>").filter(|_| !names.is_empty()) else {
             return Ok(None);
         };
