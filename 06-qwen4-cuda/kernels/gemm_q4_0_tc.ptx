@@ -261,7 +261,9 @@ GTC_COPY:
     add.u64 %addr, %wq_base, %addr;
     mov.u32 %sptr_wq, smem_wq;
     add.u32 %sptr_wq, %sptr_wq, %off_s;
-    @%prg cp.async.cg.shared.global [%sptr_wq], [%addr], 16;
+    .reg .b64 %policy;
+    createpolicy.fractional.L2::evict_first.b64 %policy, 1.0;
+    @%prg cp.async.cg.shared.global.L2::cache_hint [%sptr_wq], [%addr], 16, %policy;
     add.u32 %rloc, %rloc, 8;
     setp.lt.u32 %prg, %rloc, 16;
     @%prg bra GTC_COPY;
@@ -720,7 +722,20 @@ MB_DONE:
     and.b32 %rows, %rows, 0xffffffe0;
     ld.param.u32 %nb,      [p_nb];
 
+    // Interleave four adjacent tasks per weight tile; leave incomplete groups unchanged.
+    .reg .u32 %tile;
     mov.u32 %t0, %ctaid.y;
+    mov.u32 %tile, %ctaid.x;
+    mov.u32 %t1, %nctaid.y;
+    and.b32 %t1, %t1, 0xfffffffc;
+    setp.lt.u32 %p0, %t0, %t1;
+    and.b32 %t1, %t0, 3;
+    mov.u32 %t2, %nctaid.x;
+    mad.lo.u32 %t1, %t1, %t2, %tile;
+    @%p0 shr.u32 %tile, %t1, 2;
+    @%p0 and.b32 %t0, %t0, 0xfffffffc;
+    and.b32 %t1, %t1, 3;
+    @%p0 or.b32 %t0, %t0, %t1;
     ld.global.nc.u32 %t1, [%poff];
     setp.ge.u32 %p0, %t0, %t1;
     @%p0 bra MGT_DONE;
@@ -734,7 +749,7 @@ MB_DONE:
     shr.b32 %r_sub, %lane, 2;
     and.b32 %k_sub, %lane, 3;
 
-    mov.u32 %row, %ctaid.x;
+    mov.u32 %row, %tile;
     shl.b32 %row, %row, 6;
     shl.b32 %t0,  %warp, 4;
     add.u32 %row, %row, %t0;
@@ -1094,7 +1109,20 @@ MGT_DONE:
     and.b32 %rows, %rows, 0xffffffe0;
     ld.param.u32 %nb,      [p_nb];
 
+    // Match the four-task ordering of the gate/up projection.
+    .reg .u32 %tile;
     mov.u32 %t0, %ctaid.y;
+    mov.u32 %tile, %ctaid.x;
+    mov.u32 %t1, %nctaid.y;
+    and.b32 %t1, %t1, 0xfffffffc;
+    setp.lt.u32 %p0, %t0, %t1;
+    and.b32 %t1, %t0, 3;
+    mov.u32 %t2, %nctaid.x;
+    mad.lo.u32 %t1, %t1, %t2, %tile;
+    @%p0 shr.u32 %tile, %t1, 2;
+    @%p0 and.b32 %t0, %t0, 0xfffffffc;
+    and.b32 %t1, %t1, 3;
+    @%p0 or.b32 %t0, %t0, %t1;
     ld.global.nc.u32 %t1, [%poff];
     setp.ge.u32 %p0, %t0, %t1;
     @%p0 bra MDT_DONE;
@@ -1108,7 +1136,7 @@ MGT_DONE:
     shr.b32 %r_sub, %lane, 2;
     and.b32 %k_sub, %lane, 3;
 
-    mov.u32 %row, %ctaid.x;
+    mov.u32 %row, %tile;
     shl.b32 %row, %row, 6;
     shl.b32 %t0,  %warp, 4;
     add.u32 %row, %row, %t0;
