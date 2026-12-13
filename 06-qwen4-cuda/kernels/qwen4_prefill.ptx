@@ -4462,8 +4462,7 @@ GQFT_DONE:
     .shared .align 16 .b16 sQ[4352];    // [32, 136] FP16
     .shared .align 16 .b16 sK[4352];    // [32, 136] FP16
     .shared .align 16 .b16 sVT[5120];   // [128, 40] FP16 (transposed [d, t] for T @ Vraw and T @ Wraw)
-    .shared .align 16 .f32 sA[1024];    // [32, 32] FP32
-    .shared .align 16 .f32 sT[1024];    // [32, 32] FP32
+    .shared .align 16 .f32 sA[1056];    // [32, 33] for column reads
     .shared .align 16 .b16 sT_h[1280];  // [32, 40] FP16
     .shared .align 16 .f32 sg[32];      // prefix log-decay G_t
     .shared .align 16 .f32 sbeta[32];   // beta_t
@@ -4476,7 +4475,7 @@ GQFT_DONE:
     .reg .b16  %h<8>;
     .reg .u64  %pqkv, %pa, %pb, %palog, %pdt, %pW, %pU, %pQd, %pKd, %pM, %pgexp, %off, %addr, %hv_off;
     .reg .f32  %alog, %dt, %neg_expa, %hdf, %inv_sqd, %tmp, %av, %bv, %gval, %beta;
-    .reg .f32  %q<4>, %kv<4>, %v<4>, %qn, %kn, %g_r, %g_c, %gend, %sum, %sa, %st;
+    .reg .f32  %q<4>, %kv<4>, %v<4>, %qn, %kn, %g_r, %g_c, %gend, %sa;
     .reg .f32  %c0_<4>, %c1_<4>;
 
     ld.param.u64 %pqkv,  [p_qkv];
@@ -4712,7 +4711,7 @@ DWYP_KK_ST:
     setp.lt.u32 %p2, %k, %r; and.pred %p3, %p1, %p2; setp.eq.u32 %p4, %k, %r;
     selp.f32 %c1_1, %c1_1, 0f00000000, %p3; selp.f32 %c1_1, 0f3F800000, %c1_1, %p4;
 
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %c; shl.b32 %sidx, %sidx, 2;
+    mad.lo.u32 %sidx, %r, 33, %c; shl.b32 %sidx, %sidx, 2;
     mov.u32 %tmp_u, sA; add.u32 %sptr, %tmp_u, %sidx;
     st.shared.f32 [%sptr + 0],  %c0_0; st.shared.f32 [%sptr + 4],  %c0_1;
     st.shared.f32 [%sptr + 32], %c1_0; st.shared.f32 [%sptr + 36], %c1_1;
@@ -4748,70 +4747,61 @@ DWYP_KK_ST:
     setp.lt.u32 %p2, %k, %r; and.pred %p3, %p1, %p2; setp.eq.u32 %p4, %k, %r;
     selp.f32 %c1_3, %c1_3, 0f00000000, %p3; selp.f32 %c1_3, 0f3F800000, %c1_3, %p4;
 
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %c; shl.b32 %sidx, %sidx, 2;
+    mad.lo.u32 %sidx, %r, 33, %c; shl.b32 %sidx, %sidx, 2;
     mov.u32 %tmp_u, sA; add.u32 %sptr, %tmp_u, %sidx;
     st.shared.f32 [%sptr + 0],  %c0_2; st.shared.f32 [%sptr + 4],  %c0_3;
     st.shared.f32 [%sptr + 32], %c1_2; st.shared.f32 [%sptr + 36], %c1_3;
     bar.sync 0;
 
-    // 3) Forward substitution T = A^{-1} (warp 0 thread j solves column j = lane lockstep!)
-    setp.ne.u32 %p1, %warp, 0;
-    @%p1 bra DWYP_INV_SYNC;
-
-    mov.u32 %r, 0;
-DWYP_T_INIT:
-    setp.ge.u32 %p2, %r, 32; @%p2 bra DWYP_T_SOLVE;
-    setp.eq.u32 %p3, %r, %lane;
-    selp.f32 %st, 0f3F800000, 0f00000000, %p3;
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %lane; shl.b32 %sidx, %sidx, 2;
-    mov.u32 %tmp_u, sT; add.u32 %sptr, %tmp_u, %sidx;
-    st.shared.f32 [%sptr], %st;
-    add.u32 %r, %r, 1;
-    bra DWYP_T_INIT;
-
-DWYP_T_SOLVE:
-    add.u32 %r, %lane, 1;
-DWYP_T_RLP:
-    setp.ge.u32 %p2, %r, %clen; @%p2 bra DWYP_INV_SYNC;
-    mov.f32 %sum, 0f00000000;
-    mov.u32 %m, %lane;
-    shl.b32 %tmp_u, %r, 5; add.u32 %tmp_u, %tmp_u, %m; shl.b32 %tmp_u, %tmp_u, 2;
-    mov.u32 %k, sA; add.u32 %aptr, %k, %tmp_u;
-    shl.b32 %tmp_u, %m, 5; add.u32 %tmp_u, %tmp_u, %lane; shl.b32 %tmp_u, %tmp_u, 2;
-    mov.u32 %k, sT; add.u32 %bptr, %k, %tmp_u;
-DWYP_T_MLP:
-    setp.ge.u32 %p3, %m, %r; @%p3 bra DWYP_T_WR;
+    // 3) Each warp solves eight columns of A*T=I. Lane m broadcasts
+    // its completed row to later rows, in forward substitution order.
+    .reg .f32 %inv<8>, %pivot<8>;
+    shl.b32 %c, %warp, 3;
+    sub.u32 %i, %lane, %c;
+    setp.eq.u32 %p1, %i, 0; selp.f32 %inv0, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 1; selp.f32 %inv1, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 2; selp.f32 %inv2, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 3; selp.f32 %inv3, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 4; selp.f32 %inv4, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 5; selp.f32 %inv5, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 6; selp.f32 %inv6, 0f3F800000, 0f00000000, %p1;
+    setp.eq.u32 %p1, %i, 7; selp.f32 %inv7, 0f3F800000, 0f00000000, %p1;
+    mov.u32 %m, %c;
+    mad.lo.u32 %sidx, %lane, 33, %c;
+    mov.u32 %tmp_u, sA; mad.lo.u32 %aptr, %sidx, 4, %tmp_u;
+DWYP_PIVOT:
+    add.u32 %i, %m, 1;
+    setp.ge.u32 %p1, %i, %clen; @%p1 bra DWYP_SAVE_T;
     ld.shared.f32 %sa, [%aptr];
-    ld.shared.f32 %st, [%bptr];
-    fma.rn.f32 %sum, %sa, %st, %sum;
+    neg.f32 %sa, %sa;
+    setp.gt.u32 %p2, %lane, %m;
+    shfl.sync.idx.b32 %pivot0, %inv0, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot1, %inv1, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot2, %inv2, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot3, %inv3, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot4, %inv4, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot5, %inv5, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot6, %inv6, %m, 31, 0xffffffff;
+    shfl.sync.idx.b32 %pivot7, %inv7, %m, 31, 0xffffffff;
+    @%p2 fma.rn.f32 %inv0, %sa, %pivot0, %inv0;
+    @%p2 fma.rn.f32 %inv1, %sa, %pivot1, %inv1;
+    @%p2 fma.rn.f32 %inv2, %sa, %pivot2, %inv2;
+    @%p2 fma.rn.f32 %inv3, %sa, %pivot3, %inv3;
+    @%p2 fma.rn.f32 %inv4, %sa, %pivot4, %inv4;
+    @%p2 fma.rn.f32 %inv5, %sa, %pivot5, %inv5;
+    @%p2 fma.rn.f32 %inv6, %sa, %pivot6, %inv6;
+    @%p2 fma.rn.f32 %inv7, %sa, %pivot7, %inv7;
+    mov.u32 %m, %i;
     add.u32 %aptr, %aptr, 4;
-    add.u32 %bptr, %bptr, 128;
-    add.u32 %m, %m, 1;
-    bra DWYP_T_MLP;
-DWYP_T_WR:
-    neg.f32 %sum, %sum;
-    shl.b32 %sidx, %r, 5; add.u32 %sidx, %sidx, %lane; shl.b32 %sidx, %sidx, 2;
-    mov.u32 %tmp_u, sT; add.u32 %sptr, %tmp_u, %sidx;
-    st.shared.f32 [%sptr], %sum;
-    add.u32 %r, %r, 1;
-    bra DWYP_T_RLP;
-
-DWYP_INV_SYNC:
-    bar.sync 0;
-
-    // Convert sT -> sT_h[32, 40] FP16 (all 128 threads, 8 iters)
-    mov.u32 %i, %tx;
-DWYP_TH_LP:
-    setp.ge.u32 %p1, %i, 1024; @%p1 bra DWYP_TH_SYNC;
-    shl.b32 %sidx, %i, 2; mov.u32 %tmp_u, sT; add.u32 %sptr, %tmp_u, %sidx;
-    ld.shared.f32 %st, [%sptr];
-    shr.b32 %r, %i, 5; and.b32 %c, %i, 31;
-    mul.lo.u32 %sidx, %r, 40; add.u32 %sidx, %sidx, %c; shl.b32 %sidx, %sidx, 1;
-    mov.u32 %tmp_u, sT_h; add.u32 %sptr, %tmp_u, %sidx;
-    cvt.rn.f16.f32 %h0, %st; st.shared.b16 [%sptr], %h0;
-    add.u32 %i, %i, 128;
-    bra DWYP_TH_LP;
-DWYP_TH_SYNC:
+    bra DWYP_PIVOT;
+DWYP_SAVE_T:
+    mad.lo.u32 %sidx, %lane, 40, %c;
+    mov.u32 %tmp_u, sT_h; mad.lo.u32 %sptr, %sidx, 2, %tmp_u;
+    cvt.rn.f16x2.f32 %a0, %inv1, %inv0;
+    cvt.rn.f16x2.f32 %a1, %inv3, %inv2;
+    cvt.rn.f16x2.f32 %a2, %inv5, %inv4;
+    cvt.rn.f16x2.f32 %a3, %inv7, %inv6;
+    st.shared.v4.b32 [%sptr], {%a0,%a1,%a2,%a3};
     bar.sync 0;
 
     // 4) Compute U_base = T @ U_raw (sT_h[32, 40] @ sVT[128, 40]) -> p_U[hv, tg, d]
@@ -5096,7 +5086,7 @@ DWYP_DONE:
 {
     .shared .align 16 .f32 stile[5120];   // S[128, 32], padded for paired row accesses
     .shared .align 16 .b16 sS_T_h[4352];  // S^T[32, 136] f16
-    .shared .align 16 .b16 sA_h[5120];    // W/Qd[32, 136] f16 or Kd^T[128, 40] f16
+    .shared .align 16 .b16 sA_h[4352];    // W, Qd and Kd in token order
     .shared .align 16 .b16 sM_h[1280];    // M[32, 40] f16
     .shared .align 16 .b16 sU_T_h[1280];  // U_new^T[32, 40] f16
     .shared .align 16 .f32 sWS[1024];     // [32, 32] f32
@@ -5107,7 +5097,7 @@ DWYP_DONE:
     .reg .b32  %v0, %v1, %v2, %v3, %a0, %a1, %a2, %a3, %b0, %b1;
     .reg .b16  %h<8>;
     .reg .u64  %pW, %pU, %pQd, %pKd, %pM, %pgexp, %pst, %pout, %s_base, %off, %addr;
-    .reg .f32  %sval, %gend, %ws, %ub, %unew, %c0_<4>, %c1_<4>;
+    .reg .f32  %sval, %gend, %ws<8>, %ub, %c0_<4>, %c1_<4>;
 
     ld.param.u64 %pW,    [p_W];
     ld.param.u64 %pU,    [p_U];
@@ -5171,25 +5161,41 @@ DWYR_CHK_LP:
     shl.b64 %off, %off, 2; add.u64 %addr, %pgexp, %off;
     ld.global.nc.f32 %gend, [%addr];
 
-    // 1) Load W. The preceding state update already produced its transposed copy.
-    mov.u32 %i, %tx;
-DWYR_LD_W:
-    setp.ge.u32 %p1, %i, 512; @%p1 bra DWYR_W_SYNC;
-    shr.b32 %t, %i, 4; and.b32 %tmp_u, %i, 15; shl.b32 %d0, %tmp_u, 3;
-    setp.lt.u32 %p2, %t, %clen;
+    // W, Qd and Kd share a layout. Each lane copies four 16-byte
+    // slices eight rows apart, zero-filling a partial final chunk.
+    .reg .u32 %tile, %bytes<4>;
+    .reg .u64 %tile_off;
+    shr.u32 %t, %tx, 4;
+    and.b32 %tmp_u, %tx, 15;
+    shl.b32 %d0, %tmp_u, 3;
+    mad.lo.u32 %sidx, %t, 136, %d0;
+    mov.u32 %tmp_u, sA_h; mad.lo.u32 %tile, %sidx, 2, %tmp_u;
+    mad.lo.u32 %tg, %hv, %B, %t0;
+    mad.lo.u32 %sidx, %tg, 16, %tx;
+    mul.wide.u32 %tile_off, %sidx, 16;
+    setp.lt.u32 %p2, %t, %clen; selp.u32 %bytes0, 16, 0, %p2;
+    add.u32 %t, %t, 8; setp.lt.u32 %p2, %t, %clen; selp.u32 %bytes1, 16, 0, %p2;
+    add.u32 %t, %t, 8; setp.lt.u32 %p2, %t, %clen; selp.u32 %bytes2, 16, 0, %p2;
+    add.u32 %t, %t, 8; setp.lt.u32 %p2, %t, %clen; selp.u32 %bytes3, 16, 0, %p2;
+    add.u64 %addr, %pW, %tile_off;
+    cp.async.cg.shared.global [%tile],      [%addr],      16, %bytes0;
+    cp.async.cg.shared.global [%tile+2176], [%addr+2048], 16, %bytes1;
+    cp.async.cg.shared.global [%tile+4352], [%addr+4096], 16, %bytes2;
+    cp.async.cg.shared.global [%tile+6528], [%addr+6144], 16, %bytes3;
+    cp.async.commit_group;
+    // Load eight adjacent values of U per thread while W is in flight.
+    .reg .u32 %urow, %ucol;
+    shr.u32 %urow, %tx, 2;
+    and.b32 %ucol, %tx, 3;
+    shl.b32 %ucol, %ucol, 3;
+    add.u32 %tg, %tg, %urow;
+    mad.lo.u32 %sidx, %tg, 128, %jbase;
+    add.u32 %sidx, %sidx, %ucol;
+    mad.wide.u32 %addr, %sidx, 2, %pU;
+    setp.lt.u32 %p2, %urow, %clen;
     mov.b32 %v0, 0; mov.b32 %v1, 0; mov.b32 %v2, 0; mov.b32 %v3, 0;
-    @%p2 add.u32 %tg, %t0, %t;
-    @%p2 mul.wide.u32 %off, %hv, %B; @%p2 cvt.u64.u32 %addr, %tg; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 7; @%p2 cvt.u64.u32 %addr, %d0; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 1; @%p2 add.u64 %addr, %pW, %off;
-    @%p2 ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%addr];
-    mul.lo.u32 %sidx, %t, 136; add.u32 %sidx, %sidx, %d0; shl.b32 %sidx, %sidx, 1;
-    mov.u32 %tmp_u, sA_h; add.u32 %sptr, %tmp_u, %sidx;
-    st.shared.v4.u32 [%sptr], {%v0, %v1, %v2, %v3};
-    add.u32 %i, %i, 128;
-    bra DWYR_LD_W;
-
-DWYR_W_SYNC:
+    @%p2 ld.global.nc.v4.u32 {%v0,%v1,%v2,%v3}, [%addr];
+    cp.async.wait_group 0;
     bar.sync 0;
 
     // 2) WS = W @ S -> sWS[32, 32]
@@ -5225,46 +5231,27 @@ DWYR_WS_ST:
     bar.sync 0;
 
     // 3) U_new = U_base - WS -> sU_T_h[j, t]; also load Qd -> sA_h, M -> sM_h
-    mov.u32 %i, %tx;
-DWYR_UNEW_LP:
-    setp.ge.u32 %p1, %i, 1024; @%p1 bra DWYR_LD_QD_PRE;
-    shr.b32 %t, %i, 5; and.b32 %c, %i, 31;
-    setp.lt.u32 %p2, %t, %clen;
-    mov.f32 %unew, 0f00000000;
-    @%p2 add.u32 %tg, %t0, %t;
-    @%p2 mul.wide.u32 %off, %hv, %B; @%p2 cvt.u64.u32 %addr, %tg; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 7; @%p2 add.u32 %k, %jbase, %c; @%p2 cvt.u64.u32 %addr, %k; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 1; @%p2 add.u64 %addr, %pU, %off;
-    @%p2 ld.global.nc.b16 %h0, [%addr]; @%p2 cvt.f32.f16 %ub, %h0;
-    @%p2 shl.b32 %sidx, %i, 2; @%p2 mov.u32 %tmp_u, sWS; @%p2 add.u32 %sptr, %tmp_u, %sidx;
-    @%p2 ld.shared.f32 %ws, [%sptr];
-    @%p2 sub.f32 %unew, %ub, %ws;
-
-    mul.lo.u32 %sidx, %c, 40; add.u32 %sidx, %sidx, %t; shl.b32 %sidx, %sidx, 1;
-    mov.u32 %tmp_u, sU_T_h; add.u32 %sptr, %tmp_u, %sidx;
-    cvt.rn.f16.f32 %h0, %unew; st.shared.b16 [%sptr], %h0;
-    add.u32 %i, %i, 128;
-    bra DWYR_UNEW_LP;
-
-DWYR_LD_QD_PRE:
-    mov.u32 %i, %tx;
-DWYR_LD_QD:
-    setp.ge.u32 %p1, %i, 512; @%p1 bra DWYR_LD_M_PRE;
-    shr.b32 %t, %i, 4; and.b32 %tmp_u, %i, 15; shl.b32 %d0, %tmp_u, 3;
-    setp.lt.u32 %p2, %t, %clen;
-    mov.b32 %v0, 0; mov.b32 %v1, 0; mov.b32 %v2, 0; mov.b32 %v3, 0;
-    @%p2 add.u32 %tg, %t0, %t;
-    @%p2 mul.wide.u32 %off, %hv, %B; @%p2 cvt.u64.u32 %addr, %tg; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 7; @%p2 cvt.u64.u32 %addr, %d0; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 1; @%p2 add.u64 %addr, %pQd, %off;
-    @%p2 ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%addr];
-    mul.lo.u32 %sidx, %t, 136; add.u32 %sidx, %sidx, %d0; shl.b32 %sidx, %sidx, 1;
-    mov.u32 %tmp_u, sA_h; add.u32 %sptr, %tmp_u, %sidx;
-    st.shared.v4.u32 [%sptr], {%v0, %v1, %v2, %v3};
-    add.u32 %i, %i, 128;
-    bra DWYR_LD_QD;
-
-DWYR_LD_M_PRE:
+    add.u64 %addr, %pQd, %tile_off;
+    cp.async.cg.shared.global [%tile],      [%addr],      16, %bytes0;
+    cp.async.cg.shared.global [%tile+2176], [%addr+2048], 16, %bytes1;
+    cp.async.cg.shared.global [%tile+4352], [%addr+4096], 16, %bytes2;
+    cp.async.cg.shared.global [%tile+6528], [%addr+6144], 16, %bytes3;
+    cp.async.commit_group;
+    mov.u32 %tmp_u, sWS; mad.lo.u32 %sptr, %tx, 32, %tmp_u;
+    ld.shared.v4.f32 {%ws0,%ws1,%ws2,%ws3}, [%sptr];
+    ld.shared.v4.f32 {%ws4,%ws5,%ws6,%ws7}, [%sptr+16];
+    mov.b32 {%h0,%h1}, %v0; mov.b32 {%h2,%h3}, %v1;
+    mov.b32 {%h4,%h5}, %v2; mov.b32 {%h6,%h7}, %v3;
+    mad.lo.u32 %sidx, %ucol, 40, %urow;
+    mov.u32 %tmp_u, sU_T_h; mad.lo.u32 %sptr, %sidx, 2, %tmp_u;
+    cvt.f32.f16 %ub, %h0; sub.f32 %ub, %ub, %ws0; cvt.rn.f16.f32 %h0, %ub; st.shared.b16 [%sptr], %h0;
+    cvt.f32.f16 %ub, %h1; sub.f32 %ub, %ub, %ws1; cvt.rn.f16.f32 %h1, %ub; st.shared.b16 [%sptr+80], %h1;
+    cvt.f32.f16 %ub, %h2; sub.f32 %ub, %ub, %ws2; cvt.rn.f16.f32 %h2, %ub; st.shared.b16 [%sptr+160], %h2;
+    cvt.f32.f16 %ub, %h3; sub.f32 %ub, %ub, %ws3; cvt.rn.f16.f32 %h3, %ub; st.shared.b16 [%sptr+240], %h3;
+    cvt.f32.f16 %ub, %h4; sub.f32 %ub, %ub, %ws4; cvt.rn.f16.f32 %h4, %ub; st.shared.b16 [%sptr+320], %h4;
+    cvt.f32.f16 %ub, %h5; sub.f32 %ub, %ub, %ws5; cvt.rn.f16.f32 %h5, %ub; st.shared.b16 [%sptr+400], %h5;
+    cvt.f32.f16 %ub, %h6; sub.f32 %ub, %ub, %ws6; cvt.rn.f16.f32 %h6, %ub; st.shared.b16 [%sptr+480], %h6;
+    cvt.f32.f16 %ub, %h7; sub.f32 %ub, %ub, %ws7; cvt.rn.f16.f32 %h7, %ub; st.shared.b16 [%sptr+560], %h7;
     mov.u32 %i, %tx;
 DWYR_LD_M:
     setp.ge.u32 %p1, %i, 128; @%p1 bra DWYR_QD_SYNC;
@@ -5280,6 +5267,7 @@ DWYR_LD_M:
     bra DWYR_LD_M;
 
 DWYR_QD_SYNC:
+    cp.async.wait_group 0;
     bar.sync 0;
 
     // 4) Out = Qd @ S + M @ U_new -> write global p_out[t, hv, j]
@@ -5346,27 +5334,13 @@ DWYR_MU:
 
     bar.sync 0;
 
-    // 5) Load Kd -> sA_h transposed [d=0..127, t=0..31] (stride 40 halfs)
-    mov.u32 %i, %tx;
-DWYR_LD_KD:
-    setp.ge.u32 %p1, %i, 512; @%p1 bra DWYR_KD_SYNC;
-    shr.b32 %t, %i, 4; and.b32 %tmp_u, %i, 15; shl.b32 %d0, %tmp_u, 3;
-    setp.lt.u32 %p2, %t, %clen;
-    mov.b32 %v0, 0; mov.b32 %v1, 0; mov.b32 %v2, 0; mov.b32 %v3, 0;
-    @%p2 add.u32 %tg, %t0, %t;
-    @%p2 mul.wide.u32 %off, %hv, %B; @%p2 cvt.u64.u32 %addr, %tg; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 7; @%p2 cvt.u64.u32 %addr, %d0; @%p2 add.u64 %off, %off, %addr;
-    @%p2 shl.b64 %off, %off, 1; @%p2 add.u64 %addr, %pKd, %off;
-    @%p2 ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%addr];
-
-    // Keep Kd in token order. Transpose 8x8 fragments at load time.
-    mad.lo.u32 %sidx, %t, 136, %d0; shl.b32 %sidx, %sidx, 1;
-    mov.u32 %tmp_u, sA_h; add.u32 %sptr, %tmp_u, %sidx;
-    st.shared.v4.u32 [%sptr], {%v0,%v1,%v2,%v3};
-    add.u32 %i, %i, 128;
-    bra DWYR_LD_KD;
-
-DWYR_KD_SYNC:
+    // 5) Keep Kd in token order and transpose fragments at load time.
+    add.u64 %addr, %pKd, %tile_off;
+    cp.async.cg.shared.global [%tile],      [%addr],      16, %bytes0;
+    cp.async.cg.shared.global [%tile+2176], [%addr+2048], 16, %bytes1;
+    cp.async.cg.shared.global [%tile+4352], [%addr+4096], 16, %bytes2;
+    cp.async.cg.shared.global [%tile+6528], [%addr+6144], 16, %bytes3;
+    cp.async.wait_all;
     bar.sync 0;
 
     // 6) Update stile[128, 32] = gexp * stile + Kd^T @ U_new

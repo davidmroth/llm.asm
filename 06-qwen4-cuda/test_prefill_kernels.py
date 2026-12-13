@@ -886,7 +886,8 @@ def test_deltanet_wy_tc():
     fn_prep = get_fn(mod_pf, "deltanet_wy_prep")
     fn_rec = get_fn(mod_pf, "deltanet_wy_recur_tc")
 
-    for B in [256, 73]:
+    # Exercise each eight-row copy boundary and both sides of a chunk pair.
+    for B in [256, 73, 33, 40, 48, 56, 63, 64, 65]:
         nchunks = (B + 31) // 32
         qkv = (rng.standard_normal((B, qkv_dim)) * 0.4).astype(np.float32)
         a_arr = (rng.standard_normal((B, nvh)) * 0.3).astype(np.float32)
