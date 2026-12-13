@@ -98,7 +98,7 @@ kn_deltanet_pf:     db "deltanet_prefill_chunk", 0
 kn_gqa_splitk:      db "gqa_q4_sparse_splitk", 0
 kn_gqa_reduce:      db "gqa_q4_splitk_reduce", 0
 
-kn_quant_q8_rm:     db "quantize_q8_0_rowmajor", 0
+kn_quant_q8_bm:     db "quantize_q8_0_blockmajor", 0
 kn_gemm_q4_tc:      db "gemm_q4_0_tc", 0
 kn_moe_bucket:      db "moe_bucket_tokens", 0
 kn_moe_gu_tc:       db "moe_gate_up_grouped_tc", 0
@@ -135,6 +135,11 @@ err_open_ple:       db "[ERR] Failed to open .ple.bin", 10, 0
 
 align 4
 f32_one:            dd 1.0
+align 16
+half_sign:          times 4 dd 0x80000000
+half_magnitude:     times 4 dd 0x0fffe000
+half_bias:          times 4 dd 0x38000000
+half_tiny:          times 4 dd 0x007fffff
 
 section .bss
 alignb 16
@@ -178,7 +183,7 @@ fn_deltanet_pf:     resq 1
 fn_gqa_splitk:      resq 1
 fn_gqa_reduce:      resq 1
 
-fn_quant_q8_rm:     resq 1
+fn_quant_q8_bm:     resq 1
 fn_gemm_q4_tc:      resq 1
 fn_moe_bucket:      resq 1
 fn_moe_gu_tc:       resq 1
@@ -443,6 +448,60 @@ fp16_to_f32_scalar:
     ret
 .z:
     xorps   xmm0, xmm0
+    ret
+
+; ----------------------------------------------------------------------------
+; r11 = source, r9 = destination, esi = count. Match the scalar conversion
+; exactly, including its flush of both signs of zero and tiny values to +0.
+expand_half_row:
+    xor     r10d, r10d
+    mov     eax, esi
+    and     eax, -4
+    jz      .tail
+    pxor    xmm3, xmm3
+.four:
+    movq    xmm0, [r11 + r10*2]
+    movdqa  xmm1, xmm3
+    punpcklwd xmm1, xmm0
+    movdqa  xmm0, xmm1
+    pand    xmm1, [rel half_sign]
+    psrld   xmm0, 3
+    pand    xmm0, [rel half_magnitude]
+    movdqa  xmm2, xmm0
+    pcmpgtd xmm2, [rel half_tiny]
+    paddd   xmm0, [rel half_bias]
+    por     xmm0, xmm1
+    pand    xmm0, xmm2
+    movdqu  [r9 + r10*4], xmm0
+    add     r10d, 4
+    cmp     r10d, eax
+    jb      .four
+.tail:
+    cmp     r10d, esi
+    jae     .done
+    movzx   edi, word [r11 + r10*2]
+    call    fp16_to_f32_scalar
+    movss   [r9 + r10*4], xmm0
+    inc     r10d
+    jmp     .tail
+.done:
+    ret
+
+; edi = token ID, rsi = first stream of the output row.
+stage_embedding:
+    mov     r9, rsi
+    mov     esi, [rel g_cfg_hidden]
+    mov     r11d, edi
+    imul    r11, rsi
+    mov     rax, [rel g_embed_base]
+    lea     r11, [rax + r11*2]
+    call    expand_half_row
+    mov     ecx, [rel g_cfg_hc_d]
+    sub     ecx, esi
+    lea     rdi, [r9 + rsi*4]
+    mov     rsi, r9
+    ; Forward copy repeats the first stream over the remaining streams.
+    rep movsd
     ret
 
 ; ----------------------------------------------------------------------------
@@ -766,16 +825,16 @@ run_vec_add:
     jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
-; Helper: run_quant_q8_rm(rdi=d_x, rsi=d_xq, rdx=d_xmeta, ecx=B_rows, r8d=nb)
-; Row-major Q8_0 quantization for batched prefill [B_rows, nb*32].
+; Helper: run_quant_q8_bm(rdi=d_x, rsi=d_xq, rdx=d_xmeta, ecx=B_rows, r8d=nb)
+; Convert row-major input to block-major Q8_0 for batched prefill.
 ; ----------------------------------------------------------------------------
-run_quant_q8_rm:
+run_quant_q8_bm:
     mov     [rel g_kargs + 0], rdi
     mov     [rel g_kargs + 8], rsi
     mov     [rel g_kargs + 16], rdx
     mov     [rel g_kargs + 24], ecx
     mov     [rel g_kargs + 32], r8d
-    mov     rdi, [rel fn_quant_q8_rm]
+    mov     rdi, [rel fn_quant_q8_bm]
     lea     esi, [r8 + 3]
     shr     esi, 2
     mov     edx, ecx            ; gridY = B_rows
@@ -801,7 +860,7 @@ run_gemm_q4_tc:
     mov     ecx, [rel g_pf_B]
     mov     r8d, r9d
     shr     r8d, 5              ; nb = K / 32
-    call    run_quant_q8_rm
+    call    run_quant_q8_bm
     pop     r9
     pop     r8
     pop     rcx
@@ -857,8 +916,12 @@ run_gemm_f32_b:
     mov     rdi, [rel fn_gemm_f32_b]
     lea     esi, [ecx + 3]
     shr     esi, 2
+    ; Narrow projections need more independent blocks to fill the GPU.
+    cmp     ecx, 4
+    jbe     .launch
     add     edx, 7
     shr     edx, 3              ; gridY = (B + 7) / 8
+.launch:
     mov     ecx, 32
     mov     r8d, 4
     mov     r9d, 6
@@ -1292,7 +1355,7 @@ qwen4_init:
     call    cuda_load_ptx_mod_raw
     mov     [rel g_mod_tc], rax
     mov     r15, rax
-    LOAD_Q4_FN kn_quant_q8_rm,   fn_quant_q8_rm
+    LOAD_Q4_FN kn_quant_q8_bm,   fn_quant_q8_bm
     LOAD_Q4_FN kn_gemm_q4_tc,    fn_gemm_q4_tc
     LOAD_Q4_FN kn_moe_bucket,    fn_moe_bucket
     LOAD_Q4_FN kn_moe_gu_tc,     fn_moe_gu_tc
@@ -1913,17 +1976,8 @@ host_lookup_ple_into:
     mov     r9, [rsp + 16]
     lea     r9, [r9 + rax * 4]
 
-    xor     r10d, r10d
-.dim_lp:
-    cmp     r10d, r15d
-    jge     .next_head
-    movzx   edi, word [r11 + r10 * 2]
-    call    fp16_to_f32_scalar
-    movss   [r9 + r10 * 4], xmm0
-    inc     r10d
-    jmp     .dim_lp
-
-.next_head:
+    mov     esi, r15d
+    call    expand_half_row
     inc     r8d
     jmp     .head_lp
 
@@ -2778,45 +2832,9 @@ qwen4_forward_token:
     mov     [rsp + 8], edx      ; compute_logits
 
     ; 1. Host embed_tokens[token_id] (FP16 -> FP32, replicated hc_count times)
-    mov     eax, edi
-    mov     ecx, [rel g_cfg_hidden]
-    imul    rax, rcx
-    shl     rax, 1
-    add     rax, [rel g_embed_base]
-    mov     r12, rax
-    lea     r13, [rel g_host_h]
-    xor     r14d, r14d
-.emb_lp:
-    cmp     r14d, [rel g_cfg_hidden]
-    jge     .emb_rep
-    movzx   edi, word [r12 + r14 * 2]
-    call    fp16_to_f32_scalar
-    movss   [r13 + r14 * 4], xmm0
-    inc     r14d
-    jmp     .emb_lp
+    lea     rsi, [rel g_host_h]
+    call    stage_embedding
 
-.emb_rep:
-    mov     ebx, [rel g_cfg_hidden]
-    mov     r14d, 1
-.rep_s:
-    cmp     r14d, [rel g_cfg_hc]
-    jge     .emb_up
-    mov     eax, r14d
-    imul    eax, ebx
-    lea     rdi, [r13 + rax * 4]
-    xor     ecx, ecx
-.rep_c:
-    cmp     ecx, ebx
-    jge     .rep_next
-    mov     edx, [r13 + rcx * 4]
-    mov     [rdi + rcx * 4], edx
-    inc     ecx
-    jmp     .rep_c
-.rep_next:
-    inc     r14d
-    jmp     .rep_s
-
-.emb_up:
     mov     rdi, [rel g_d_h]
     lea     rsi, [rel g_host_h]
     mov     edx, [rel g_cfg_hc_d]
@@ -3482,6 +3500,14 @@ pf_run_qsa_indexer:
 ; Helper: pf_run_moe_and_shared(rdi=layer_desc)
 ; Executes batched router -> bucketed Tensor Core MoE -> shared expert -> inject.
 ; ----------------------------------------------------------------------------
+; One worker per expert for short batches, eight for busy experts.
+%macro PF_EXPERT_GRID 0
+    cmp     dword [rel g_pf_B], 256
+    jb      %%ready
+    shl     edx, 3
+%%ready:
+%endmacro
+
 pf_run_moe_and_shared:
     push    r12
     mov     r12, rdi
@@ -3545,7 +3571,7 @@ pf_run_moe_and_shared:
     mov     ecx, [rel g_pf_B]
     mov     r8d, [rel g_cfg_hidden]
     shr     r8d, 5
-    call    run_quant_q8_rm
+    call    run_quant_q8_bm
 
     mark expert_conversion
     ; moe_gate_up_grouped_tc -> g_d_pf_moe_act [B*topk, moe_inter]
@@ -3572,17 +3598,15 @@ pf_run_moe_and_shared:
     mov     [rel g_kargs + 64], ecx
     mov     edx, [rel g_cfg_nexp]
     mov     [rel g_kargs + 72], edx
+    mov     ecx, [rel g_pf_B]
+    mov     [rel g_kargs + 80], ecx
     mov     rdi, [rel fn_moe_gu_tc]
     lea     esi, [eax + 63]
     shr     esi, 6
-    ; Split busy experts over four workers for large prompts.
-    cmp     dword [rel g_pf_B], 256
-    jb      .gu_grid
-    shl     edx, 2
-.gu_grid:
+    PF_EXPERT_GRID
     mov     ecx, 32
     mov     r8d, 4
-    mov     r9d, 10
+    mov     r9d, 11
     call    dispatch_kernel
 
     mark expert_gate_up
@@ -3594,7 +3618,7 @@ pf_run_moe_and_shared:
     imul    ecx, [rel g_cfg_topk]
     mov     r8d, [rel g_cfg_moe_inter]
     shr     r8d, 5
-    call    run_quant_q8_rm
+    call    run_quant_q8_bm
 
     mark expert_conversion
     ; Zero g_d_pf_y before red.global.add accumulation in moe_down_grouped_tc
@@ -3631,13 +3655,16 @@ pf_run_moe_and_shared:
     mov     [rel g_kargs + 72], ecx
     mov     edx, [rel g_cfg_nexp]
     mov     [rel g_kargs + 80], edx
+    mov     ecx, [rel g_pf_B]
+    imul    ecx, [rel g_cfg_topk]
+    mov     [rel g_kargs + 88], ecx
     mov     rdi, [rel fn_moe_dn_tc]
     lea     esi, [eax + 63]
     shr     esi, 6
-    ; edx already holds nexp
+    PF_EXPERT_GRID
     mov     ecx, 32
     mov     r8d, 4
-    mov     r9d, 11
+    mov     r9d, 12
     call    dispatch_kernel
 
     mark expert_down
@@ -3747,51 +3774,12 @@ qwen4_prefill_chunk:
     mov     eax, [rax + rbx * 4] ; tok = tok_ids[b]
     mov     [rsp + 24], eax
 
-    ; Decode FP16 embed_tokens[tok] -> g_host_pf_h + b * hc_d * 4
-    mov     ecx, [rel g_cfg_hidden]
-    imul    rax, rcx
-    shl     rax, 1
-    add     rax, [rel g_embed_base]
-    mov     r12, rax
-
+    mov     edi, eax
     mov     eax, [rel g_cfg_hc_d]
     imul    rax, rbx
-    shl     rax, 2
-    add     rax, [rel g_host_pf_h]
-    mov     r13, rax
-
-    xor     r14d, r14d
-.pf_emb_lp:
-    cmp     r14d, [rel g_cfg_hidden]
-    jge     .pf_emb_rep
-    movzx   edi, word [r12 + r14 * 2]
-    call    fp16_to_f32_scalar
-    movss   [r13 + r14 * 4], xmm0
-    inc     r14d
-    jmp     .pf_emb_lp
-
-.pf_emb_rep:
-    mov     r15d, [rel g_cfg_hidden]
-    mov     r14d, 1
-.pf_rep_s:
-    cmp     r14d, [rel g_cfg_hc]
-    jge     .pf_ple_tok
-    mov     eax, r14d
-    imul    eax, r15d
-    lea     rdi, [r13 + rax * 4]
-    xor     ecx, ecx
-.pf_rep_c:
-    cmp     ecx, r15d
-    jge     .pf_rep_next
-    mov     edx, [r13 + rcx * 4]
-    mov     [rdi + rcx * 4], edx
-    inc     ecx
-    jmp     .pf_rep_c
-.pf_rep_next:
-    inc     r14d
-    jmp     .pf_rep_s
-
-.pf_ple_tok:
+    mov     rsi, [rel g_host_pf_h]
+    lea     rsi, [rsi + rax*4]
+    call    stage_embedding
     cmp     qword [rel g_ple_base], 0
     je      .next_stage
     mov     eax, [rel g_cfg_hidden]

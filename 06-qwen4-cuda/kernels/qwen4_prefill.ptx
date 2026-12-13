@@ -233,7 +233,7 @@ RNGB_DONE:
 // ----------------------------------------------------------------------------
 // 3. gemm_f32_batched
 //    Y[B, M] = X[B, K] * W[M, K]^T (K multiple of 4, 8-token tiled + v4.f32)
-//    gridDim = ((M + 3) / 4, (B + 7) / 8, 1), blockDim = (32, 4, 1)
+//    gridDim = ((M + 3) / 4, M <= 4 ? B : (B + 7) / 8, 1), blockDim = (32, 4, 1)
 // ----------------------------------------------------------------------------
 .visible .entry gemm_f32_batched(
     .param .u64 p_w,
@@ -244,7 +244,7 @@ RNGB_DONE:
     .param .u32 p_K
 )
 {
-    .reg .pred %p<2>, %pt<8>;
+    .reg .pred %p<2>, %pt<8>, %single;
     .reg .u32  %lane, %warp, %row, %tok0, %tok, %M, %B, %K, %k;
     .reg .u64  %pw, %px, %py, %waddr, %xbase, %xaddr, %kbytes, %off, %addr, %ystr;
     .reg .f32  %w0, %w1, %w2, %w3, %x0, %x1, %x2, %x3, %tmp;
@@ -263,7 +263,8 @@ RNGB_DONE:
     shl.b32 %row,  %row, 2;
     add.u32 %row,  %row, %warp;
     mov.u32 %tok0, %ctaid.y;
-    shl.b32 %tok0, %tok0, 3;
+    setp.le.u32 %single, %M, 4;
+    @!%single shl.b32 %tok0, %tok0, 3;
 
     setp.ge.u32 %p0, %row,  %M; @%p0 bra GFB_DONE;
     setp.ge.u32 %p0, %tok0, %B; @%p0 bra GFB_DONE;
@@ -297,6 +298,7 @@ GFB_LP:
 
     @%pt0 ld.global.nc.v4.f32 {%x0, %x1, %x2, %x3}, [%xaddr];
     @%pt0 fma.rn.f32 %a0, %w0, %x0, %a0; @%pt0 fma.rn.f32 %a0, %w1, %x1, %a0; @%pt0 fma.rn.f32 %a0, %w2, %x2, %a0; @%pt0 fma.rn.f32 %a0, %w3, %x3, %a0;
+    @%single bra GFB_ADVANCE;
     add.u64 %xaddr, %xaddr, %kbytes;
 
     @%pt1 ld.global.nc.v4.f32 {%x0, %x1, %x2, %x3}, [%xaddr];
@@ -326,6 +328,7 @@ GFB_LP:
     @%pt7 ld.global.nc.v4.f32 {%x0, %x1, %x2, %x3}, [%xaddr];
     @%pt7 fma.rn.f32 %a7, %w0, %x0, %a7; @%pt7 fma.rn.f32 %a7, %w1, %x1, %a7; @%pt7 fma.rn.f32 %a7, %w2, %x2, %a7; @%pt7 fma.rn.f32 %a7, %w3, %x3, %a7;
 
+GFB_ADVANCE:
     add.u64 %waddr, %waddr, 512;
     add.u64 %xbase, %xbase, 512;
     add.u32 %k, %k, 128;
@@ -333,6 +336,7 @@ GFB_LP:
 
 GFB_RED:
     shfl.sync.bfly.b32 %tmp, %a0, 16, 31, 0xffffffff; add.f32 %a0, %a0, %tmp; shfl.sync.bfly.b32 %tmp, %a0, 8, 31, 0xffffffff; add.f32 %a0, %a0, %tmp; shfl.sync.bfly.b32 %tmp, %a0, 4, 31, 0xffffffff; add.f32 %a0, %a0, %tmp; shfl.sync.bfly.b32 %tmp, %a0, 2, 31, 0xffffffff; add.f32 %a0, %a0, %tmp; shfl.sync.bfly.b32 %tmp, %a0, 1, 31, 0xffffffff; add.f32 %a0, %a0, %tmp;
+    @%single bra GFB_STORE;
     shfl.sync.bfly.b32 %tmp, %a1, 16, 31, 0xffffffff; add.f32 %a1, %a1, %tmp; shfl.sync.bfly.b32 %tmp, %a1, 8, 31, 0xffffffff; add.f32 %a1, %a1, %tmp; shfl.sync.bfly.b32 %tmp, %a1, 4, 31, 0xffffffff; add.f32 %a1, %a1, %tmp; shfl.sync.bfly.b32 %tmp, %a1, 2, 31, 0xffffffff; add.f32 %a1, %a1, %tmp; shfl.sync.bfly.b32 %tmp, %a1, 1, 31, 0xffffffff; add.f32 %a1, %a1, %tmp;
     shfl.sync.bfly.b32 %tmp, %a2, 16, 31, 0xffffffff; add.f32 %a2, %a2, %tmp; shfl.sync.bfly.b32 %tmp, %a2, 8, 31, 0xffffffff; add.f32 %a2, %a2, %tmp; shfl.sync.bfly.b32 %tmp, %a2, 4, 31, 0xffffffff; add.f32 %a2, %a2, %tmp; shfl.sync.bfly.b32 %tmp, %a2, 2, 31, 0xffffffff; add.f32 %a2, %a2, %tmp; shfl.sync.bfly.b32 %tmp, %a2, 1, 31, 0xffffffff; add.f32 %a2, %a2, %tmp;
     shfl.sync.bfly.b32 %tmp, %a3, 16, 31, 0xffffffff; add.f32 %a3, %a3, %tmp; shfl.sync.bfly.b32 %tmp, %a3, 8, 31, 0xffffffff; add.f32 %a3, %a3, %tmp; shfl.sync.bfly.b32 %tmp, %a3, 4, 31, 0xffffffff; add.f32 %a3, %a3, %tmp; shfl.sync.bfly.b32 %tmp, %a3, 2, 31, 0xffffffff; add.f32 %a3, %a3, %tmp; shfl.sync.bfly.b32 %tmp, %a3, 1, 31, 0xffffffff; add.f32 %a3, %a3, %tmp;
@@ -341,12 +345,14 @@ GFB_RED:
     shfl.sync.bfly.b32 %tmp, %a6, 16, 31, 0xffffffff; add.f32 %a6, %a6, %tmp; shfl.sync.bfly.b32 %tmp, %a6, 8, 31, 0xffffffff; add.f32 %a6, %a6, %tmp; shfl.sync.bfly.b32 %tmp, %a6, 4, 31, 0xffffffff; add.f32 %a6, %a6, %tmp; shfl.sync.bfly.b32 %tmp, %a6, 2, 31, 0xffffffff; add.f32 %a6, %a6, %tmp; shfl.sync.bfly.b32 %tmp, %a6, 1, 31, 0xffffffff; add.f32 %a6, %a6, %tmp;
     shfl.sync.bfly.b32 %tmp, %a7, 16, 31, 0xffffffff; add.f32 %a7, %a7, %tmp; shfl.sync.bfly.b32 %tmp, %a7, 8, 31, 0xffffffff; add.f32 %a7, %a7, %tmp; shfl.sync.bfly.b32 %tmp, %a7, 4, 31, 0xffffffff; add.f32 %a7, %a7, %tmp; shfl.sync.bfly.b32 %tmp, %a7, 2, 31, 0xffffffff; add.f32 %a7, %a7, %tmp; shfl.sync.bfly.b32 %tmp, %a7, 1, 31, 0xffffffff; add.f32 %a7, %a7, %tmp;
 
+GFB_STORE:
     setp.ne.u32 %p1, %lane, 0;
     @%p1 bra GFB_DONE;
 
     cvt.u64.u32 %ystr, %M; shl.b64 %ystr, %ystr, 2;
     mul.wide.u32 %addr, %tok0, %M; cvt.u64.u32 %off, %row; add.u64 %addr, %addr, %off; shl.b64 %addr, %addr, 2; add.u64 %addr, %py, %addr;
     @%pt0 st.global.f32 [%addr], %a0; add.u64 %addr, %addr, %ystr;
+    @%single bra GFB_DONE;
     @%pt1 st.global.f32 [%addr], %a1; add.u64 %addr, %addr, %ystr;
     @%pt2 st.global.f32 [%addr], %a2; add.u64 %addr, %addr, %ystr;
     @%pt3 st.global.f32 [%addr], %a3; add.u64 %addr, %addr, %ystr;
@@ -924,6 +930,8 @@ CVB_DONE:
     @%p3 st.shared.f32 [smax], %mx;
     bar.sync 0;
     ld.shared.f32 %mx, [smax];
+    // All warps must read the maximum before smax is reused for partial sums.
+    bar.sync 0;
 
     mov.f32 %sum, 0f00000000;
     @!%p0 bra RTB_EXP_Z;
@@ -945,7 +953,7 @@ RTB_EXP_Z:
     @%p1 st.shared.f32 [%sptr], %v;
     bar.sync 0;
 
-    setp.ne.u32 %p3, %tx, 0;
+    setp.ne.u32 %p3, %warp, 0;
     @%p3 bra RTB_DONE;
 
     ld.shared.f32 %sum, [smax + 0];
@@ -959,54 +967,59 @@ RTB_EXP_Z:
     mov.f32 %tmp, 0f3F800000;
     div.rn.f32 %sum, %tmp, %sum;
 
-    mov.u32 %i, 0;
-RTB_NORM_P:
-    setp.ge.u32 %p4, %i, %nexp;
-    @%p4 bra RTB_TOPK;
-    shl.b32 %boff, %i, 2; mov.u32 %sptr, sprobs; add.u32 %sptr, %sptr, %boff;
-    ld.shared.f32 %v, [%sptr]; mul.rn.f32 %v, %v, %sum; st.shared.f32 [%sptr], %v;
-    add.u32 %i, %i, 1;
-    bra RTB_NORM_P;
-
-RTB_TOPK:
+    // Each lane owns every 32nd expert. Positive float bits sort as unsigned
+    // integers; a second reduction breaks ties by lowest original expert ID.
+    .reg .u32 %bits, %winner, %candidate;
     mov.f32 %wsum, 0f00000000;
     mov.u32 %k, 0;
 RTB_KLP:
     setp.ge.u32 %p4, %k, %topk;
     @%p4 bra RTB_WNORM;
     mov.f32 %best_v, 0fBF800000;
-    mov.u32 %best_i, 0;
-    mov.u32 %i, 0;
+    mov.u32 %best_i, 0xffffffff;
+    mov.u32 %i, %lane;
 RTB_ILP:
     setp.ge.u32 %p4, %i, %nexp;
     @%p4 bra RTB_KEND;
     shl.b32 %boff, %i, 2; mov.u32 %sptr, sprobs; add.u32 %sptr, %sptr, %boff; ld.shared.f32 %v, [%sptr];
+    mul.rn.f32 %v, %v, %sum;
     setp.gt.f32 %p4, %v, %best_v;
     @%p4 mov.f32 %best_v, %v;
     @%p4 mov.u32 %best_i, %i;
-    add.u32 %i, %i, 1;
+    add.u32 %i, %i, 32;
     bra RTB_ILP;
 
 RTB_KEND:
+    max.f32 %best_v, %best_v, 0f00000000;
+    mov.b32 %bits, %best_v;
+    redux.sync.max.u32 %winner, %bits, 0xffffffff;
+    setp.eq.u32 %p4, %bits, %winner;
+    selp.u32 %candidate, %best_i, 0xffffffff, %p4;
+    redux.sync.min.u32 %best_i, %candidate, 0xffffffff;
+    mov.b32 %best_v, %winner;
     shl.b32 %boff, %best_i, 2; mov.u32 %sptr, sprobs; add.u32 %sptr, %sptr, %boff;
-    mov.f32 %tmp, 0fC0000000; st.shared.f32 [%sptr], %tmp;
+    mov.f32 %tmp, 0fFF7FFFFF;
+    bar.warp.sync 0xffffffff;
+    @%p1 st.shared.f32 [%sptr], %tmp;
+    bar.warp.sync 0xffffffff;
     add.f32 %wsum, %wsum, %best_v;
 
     cvt.u64.u32 %off, %k; shl.b64 %off, %off, 2;
-    add.u64 %addr, %pids, %off; st.global.u32 [%addr], %best_i;
-    add.u64 %addr, %pw,   %off; st.global.f32 [%addr], %best_v;
+    add.u64 %addr, %pids, %off; @%p1 st.global.u32 [%addr], %best_i;
+    add.u64 %addr, %pw,   %off; @%p1 st.global.f32 [%addr], %best_v;
     add.u32 %k, %k, 1;
     bra RTB_KLP;
 
 RTB_WNORM:
-    mov.u32 %k, 0;
+    bar.warp.sync 0xffffffff;
+    mov.u32 %k, %lane;
 RTB_NLP:
     setp.ge.u32 %p4, %k, %topk;
     @%p4 bra RTB_DONE;
     cvt.u64.u32 %off, %k; shl.b64 %off, %off, 2;
     add.u64 %addr, %pw, %off;
     ld.global.f32 %v, [%addr]; div.rn.f32 %v, %v, %wsum; st.global.f32 [%addr], %v;
-    add.u32 %k, %k, 1;
+    add.u32 %k, %k, 32;
     bra RTB_NLP;
 
 RTB_DONE:

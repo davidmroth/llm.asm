@@ -112,7 +112,7 @@ rng = np.random.default_rng(2026)
 
 
 def test_gemm_q4_0_tc():
-    fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
+    fn_qr = get_fn(mod_tc, "quantize_q8_0_blockmajor")
     fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
 
     for B, M, K in [(256, 2048, 2048), (13, 512, 2048), (256, 8192, 2048),
@@ -139,11 +139,11 @@ def test_gemm_q4_0_tc():
 
 
 def test_moe_grouped_tc():
-    B, nexp, topk, hid, inter = 256, 256, 8, 2048, 512
+    B, nexp, topk, hid, inter = 257, 256, 8, 2048, 512
     nb_h, nb_i = hid // 32, inter // 32
     x = (rng.standard_normal((B, hid)) * 0.5).astype(np.float32)
     exp_ids = np.array([rng.choice(nexp, size=topk, replace=False) for _ in range(B)], dtype=np.uint32)
-    # Force one expert to span multiple passes of the four-worker schedule.
+    # Force one expert to span multiple passes of the eight-worker schedule.
     exp_ids[~(exp_ids == 0).any(axis=1), 0] = 0
     exp_w = rng.uniform(0.05, 0.3, size=(B, topk)).astype(np.float32)
     exp_w /= np.sum(exp_w, axis=1, keepdims=True)
@@ -180,19 +180,19 @@ def test_moe_grouped_tc():
     dout = alloc_empty(B * hid * 4)
     lib.cuMemsetD8_v2(dout, 0, B * hid * 4)
 
-    fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
+    fn_qr = get_fn(mod_tc, "quantize_q8_0_blockmajor")
     fn_bk = get_fn(mod_tc, "moe_bucket_tokens")
     fn_gu = get_fn(mod_tc, "moe_gate_up_grouped_tc")
     fn_dn = get_fn(mod_tc, "moe_down_grouped_tc")
 
-    launch(fn_qr, (nb_h, B, 1), (32, 1, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb_h)])
+    launch(fn_qr, ((nb_h + 3) // 4, B, 1), (32, 4, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb_h)])
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp)])
-    launch(fn_gu, ((inter + 63) // 64, 4 * nexp, 1), (32, 4, 1), [
-        dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(nexp)
+    launch(fn_gu, ((inter + 63) // 64, 8 * nexp, 1), (32, 4, 1), [
+        dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(nexp), ctypes.c_uint32(B)
     ])
-    launch(fn_qr, (nb_i, B * topk, 1), (32, 1, 1), [dact, daxq, daxm, ctypes.c_uint32(B * topk), ctypes.c_uint32(nb_i)])
-    launch(fn_dn, ((hid + 63) // 64, nexp, 1), (32, 4, 1), [
-        ddnq, ddns, daxq, daxm, doff, dtok, dsw, dout, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(nexp)
+    launch(fn_qr, ((nb_i + 3) // 4, B * topk, 1), (32, 4, 1), [dact, daxq, daxm, ctypes.c_uint32(B * topk), ctypes.c_uint32(nb_i)])
+    launch(fn_dn, ((hid + 63) // 64, 8 * nexp, 1), (32, 4, 1), [
+        ddnq, ddns, daxq, daxm, doff, dtok, dsw, dout, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(nexp), ctypes.c_uint32(B * topk)
     ])
 
     got = download(dout, (B, hid))
@@ -448,7 +448,7 @@ def bench_prefill(B: int = 1024):
         lib.cuEventElapsedTime(ctypes.byref(ms), ev0, ev1)
         return ms.value / iters
 
-    fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
+    fn_qr = get_fn(mod_tc, "quantize_q8_0_blockmajor")
     fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
     fn_bk = get_fn(mod_tc, "moe_bucket_tokens")
     fn_gu = get_fn(mod_tc, "moe_gate_up_grouped_tc")
@@ -485,9 +485,9 @@ def bench_prefill(B: int = 1024):
     dact, daxq, daxm = alloc_empty(B * 8 * 512 * 4), alloc_empty(B * 8 * 512), alloc_empty(B * 8 * 16 * 8)
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
     ms_bk = bench_call(fn_bk, 1, 1, 256, 1, [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
-    workers = 4 if B >= 256 else 1
-    ms_mgu = bench_call(fn_gu, 512 // 64, 256 * workers, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(256)])
-    ms_mdn = bench_call(fn_dn, 2048 // 64, 256, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(256)])
+    workers = 8 if B >= 256 else 1
+    ms_mgu = bench_call(fn_gu, 512 // 64, 256 * workers, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(256), ctypes.c_uint32(B)])
+    ms_mdn = bench_call(fn_dn, 2048 // 64, 256 * workers, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(256), ctypes.c_uint32(B * 8)])
 
     # 3. DeltaNet chunk B=256
     dqkv = alloc_upload(np.zeros((B, 8192), dtype=np.float32))
@@ -596,6 +596,37 @@ def test_gemm_f32_and_router_batched():
         max_w_err = max(max_w_err, float(np.max(np.abs(got_w[b] - w_ref))))
     assert err_g < 1e-3 and max_w_err < 1e-5
     print(f"  [PASS] gemm_f32_batched(B={B}) + moe_router_topk_batched err={err_g:.2e}, w_err={max_w_err:.2e}")
+
+
+def test_narrow_projections():
+    for m, k in [(1, 2048), (4, 8192)]:
+        batch = 23
+        x = rng.standard_normal((batch, k)).astype(np.float32)
+        w = (rng.standard_normal((m, k)) * 0.1).astype(np.float32)
+        dw, dx, dy = alloc_upload(w), alloc_upload(x), alloc_empty(batch * m * 4)
+        launch(get_fn(mod_pf, "gemm_f32_batched"), (1, batch, 1), (32, 4, 1), [
+            dw, dx, dy, ctypes.c_uint32(m), ctypes.c_uint32(batch), ctypes.c_uint32(k)
+        ])
+        result = download(dy, (batch, m))
+        free_dptr(dw, dx, dy)
+        np.testing.assert_allclose(result, x @ w.T, atol=1e-4)
+    print("  [PASS] narrow projections")
+
+
+def test_router_ties():
+    logits = np.zeros((2, 67), dtype=np.float32)
+    logits[1, [1, 33, 64]] = 1000
+    dx = alloc_upload(logits)
+    ids, weights = alloc_empty(2 * 8 * 4), alloc_empty(2 * 8 * 4)
+    launch(get_fn(mod_pf, "moe_router_topk_batched"), (2, 1, 1), (256, 1, 1), [
+        dx, ids, weights, ctypes.c_uint32(67), ctypes.c_uint32(8)
+    ])
+    selected = download(ids, (2, 8), dtype=np.uint32)
+    scores = download(weights, (2, 8))
+    free_dptr(dx, ids, weights)
+    np.testing.assert_array_equal(selected, [range(8), [1, 33, 64, 0, 2, 3, 4, 5]])
+    np.testing.assert_allclose(scores, [[1/8] * 8, [1/3] * 3 + [0] * 5])
+    print("  [PASS] router ties and zero probabilities")
 
 
 def test_gqa_flash_q4_sparse_tc():
@@ -753,5 +784,7 @@ if __name__ == "__main__":
     test_gqa_flash_q4_sparse_tc()
     test_deltanet_wy_tc()
     test_gemm_f32_and_router_batched()
+    test_narrow_projections()
+    test_router_ties()
     print("=== ALL PREFILL KERNEL PARITY TESTS PASSED! ===")
     bench_prefill(1024)
