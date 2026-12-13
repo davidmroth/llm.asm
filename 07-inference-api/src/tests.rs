@@ -32,6 +32,26 @@ async fn queue_heartbeats_and_disconnect() {
 }
 
 #[test]
+fn native_calls_after_prose() {
+    let tag = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(qwen::Qwen.pending_call("Reading.<tool_"), Some((8, false)));
+    let calls = qwen::Qwen
+        .parse_calls(
+            &format!("Reading.{tag}{tag}"),
+            &["read_file".into()],
+            1,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0]["function"]["arguments"],
+        r#"{"path":"src/main.rs"}"#
+    );
+}
+
+#[test]
 fn tool_output_must_be_complete_and_declared() {
     let names = ["lookup".to_string()];
     let call = r#"<tool_call>{"name":"lookup","arguments":{"lake":"Alder"}}"#;

@@ -142,7 +142,7 @@ impl Completion {
     fn stream(self, mut ticket: Ticket) -> Response {
         let events = async_stream::stream! {
             let mut buffer=String::new();
-            let mut deciding=!self.tools.is_empty();
+            let mut buffering_call=false;
             let mut started=false;
             loop {
                 let event=ticket.rx.recv().await;
@@ -153,9 +153,11 @@ impl Completion {
                             yield sse(self.chunk(json!({"role":"assistant"}), None));
                         }
                         buffer.push_str(&text);
-                        if deciding {
-                            if self.adapter.pending_call(&buffer) {continue;}
-                            deciding=false;
+                        if buffering_call {continue;}
+                        if !self.tools.is_empty() && let Some((start,complete))=self.adapter.pending_call(&buffer) {
+                            if start>0 {yield sse(self.text(&buffer[..start]));buffer.drain(..start);}
+                            buffering_call=complete;
+                            continue;
                         }
                         yield sse(self.text(&buffer));
                         buffer.clear();

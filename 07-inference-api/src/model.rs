@@ -3,7 +3,7 @@ use serde_json::Value;
 
 pub trait Adapter: Sync {
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str>;
-    fn pending_call(&self, text: &str) -> bool;
+    fn pending_call(&self, text: &str) -> Option<(usize, bool)>;
     fn parse_calls(
         &self,
         text: &str,

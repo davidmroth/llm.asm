@@ -48,6 +48,7 @@ arguments and authorize calls in the client; the server never executes them.
 Append the assistant message and a tool message with the matching
 `tool_call_id` and result for each call. Tool formatting is experimental,
 not schema-constrained. Streaming buffers tool calls until complete.
+Native Qwen parameter tags produce string arguments; JSON calls preserve types.
 
 Raw text: POST `/v1/completions` with a string `prompt` instead of messages.
 Both endpoints support streaming and `stream_options.include_usage`.

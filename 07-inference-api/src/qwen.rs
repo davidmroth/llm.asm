@@ -181,9 +181,12 @@ impl Adapter for Qwen {
         })
     }
 
-    fn pending_call(&self, text: &str) -> bool {
-        let head = text.trim_start();
-        "<tool_call>".starts_with(head) || head.starts_with("<tool_call>")
+    fn pending_call(&self, text: &str) -> Option<(usize, bool)> {
+        text.find("<tool_call>").map(|i| (i, true)).or_else(|| {
+            text.rfind('<')
+                .filter(|&i| "<tool_call>".starts_with(&text[i..]))
+                .map(|i| (i, false))
+        })
     }
 
     fn parse_calls(
@@ -193,10 +196,10 @@ impl Adapter for Qwen {
         id: u64,
         length: bool,
     ) -> Result<Option<Vec<Value>>, &'static str> {
-        let mut rest = text.trim();
-        if names.is_empty() || !rest.starts_with("<tool_call>") {
+        let Some(start) = text.find("<tool_call>").filter(|_| !names.is_empty()) else {
             return Ok(None);
-        }
+        };
+        let mut rest = text[start..].trim_end();
         if length {
             return Err("truncated tool call");
         }
@@ -209,12 +212,17 @@ impl Adapter for Qwen {
                 .ok_or("malformed tool call")?
                 .trim_start();
             let body = body.strip_prefix("<tool_call>").unwrap_or(body);
-            let mut parser = serde_json::Deserializer::from_str(body).into_iter::<Value>();
-            let call = parser
-                .next()
-                .ok_or("missing tool call")?
-                .map_err(|_| "invalid tool call JSON")?;
-            let tail = body[parser.byte_offset()..].trim_start();
+            let (call, tail) = if let Some(native) = body.trim_start().strip_prefix("<function=") {
+                native_call(native)?
+            } else {
+                let mut parser = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+                let call = parser
+                    .next()
+                    .ok_or("missing tool call")?
+                    .map_err(|_| "invalid tool call JSON")?;
+                (call, &body[parser.byte_offset()..])
+            };
+            let tail = tail.trim_start();
             let next = if tail.is_empty() {
                 tail
             } else {
@@ -233,4 +241,30 @@ impl Adapter for Qwen {
         }
         Ok(Some(calls))
     }
+}
+
+fn native_call(body: &str) -> Result<(Value, &str), &'static str> {
+    let (name, mut rest) = body.split_once('>').ok_or("invalid function tag")?;
+    let mut args = serde_json::Map::new();
+    while let Some(param) = rest.trim_start().strip_prefix("<parameter=") {
+        let (key, value) = param.split_once('>').ok_or("invalid parameter tag")?;
+        let (value, next) = value
+            .split_once("</parameter>")
+            .ok_or("missing parameter end")?;
+        if key.is_empty()
+            || key.contains('<')
+            || value.contains("<parameter=")
+            || args
+                .insert(key.to_owned(), json!(value.trim_matches('\n')))
+                .is_some()
+        {
+            return Err("invalid or duplicate parameter");
+        }
+        rest = next;
+    }
+    let tail = rest
+        .trim_start()
+        .strip_prefix("</function>")
+        .ok_or("missing function end")?;
+    Ok((json!({"name":name,"arguments":args}), tail))
 }
