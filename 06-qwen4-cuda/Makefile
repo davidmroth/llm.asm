@@ -20,6 +20,12 @@ bench: $(BENCH_TARGET)
 
 qwen4: $(QWEN4_TARGET)
 
+$(BUILD)/test_prompt_bpe.o: test_prompt_bpe.asm prompt_bpe.inc qwen4_format.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_prompt_bpe: $(BUILD)/test_prompt_bpe.o $(BUILD)/tokenizer.o $(BUILD)/syscalls.o
+	$(LD) -z noexecstack $^ -o $@
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
@@ -38,7 +44,7 @@ $(BUILD)/bench_gemv.o: bench_gemv.asm cuda_driver.inc $(SHARED)/constants.inc ke
 $(BUILD)/qwen4_engine.o: qwen4_engine.asm prefill_profile.inc cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/gemm_q4_0_tc.ptx kernels/qwen4_kernels.ptx kernels/qwen4_prefill.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/qwen4_main.o: qwen4_main.asm cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/qwen4_main.o: qwen4_main.asm prompt_bpe.inc cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BENCH_TARGET): $(BENCH_OBJS)

@@ -34,6 +34,7 @@ extern write_u64
 extern write_f64_2dp
 
 extern tok_encode_bpe
+extern g_ctx
 extern tok_write_stdout
 
 extern qwen4_init
@@ -52,6 +53,7 @@ msg_usage:      db "Usage: qwen4-gpu -m <model.asmbin> [--ple <ple.bin>] [-c <ct
 flag_file: db "--prompt-file",0
 flag_profile: db "--profile-prefill",0
 flag_reference: db "--reference-prefill",0
+msg_encode: db "Prompt encoding ms: ",0
 msg_input: db "[ERR] Cannot read prompt, empty input, or prompt exceeds 4 MiB or context capacity",10,0
 msg_gpu:        db "GPU 0       : ", 0
 msg_cfg:        db "Model       : layers=", 0
@@ -100,6 +102,7 @@ g_file_path: resq 1
 g_file_stat: resb STAT_SIZE
 g_prompt_toks:  resd PROMPT_BYTES + 16
 g_bp_chunk_toks: resd 1024
+%include "prompt_bpe.inc"
 
 section .text
 global _start
@@ -132,7 +135,7 @@ build_qwen4_prompt:
     mov     rsi, rbx
     lea     rdx, [r13 + 12]
     lea     rcx, [r14 - 16]
-    call    tok_encode_bpe
+    call    encode_prompt
     lea     rcx, [rax + 3]
 
     ; Suffix: <|im_end|> \n <|im_start|> assistant \n
@@ -159,7 +162,7 @@ build_qwen4_prompt:
     mov     rsi, rbx
     mov     rdx, r13
     mov     rcx, r14
-    call    tok_encode_bpe
+    call    encode_prompt
 
 .done:
     add     rsp, 8
@@ -437,6 +440,10 @@ _start:
     jz      .bad_input
     cmp     rcx, PROMPT_BYTES
     ja      .bad_input
+    mov     rbx, rcx
+    call    sys_clock_ns
+    mov     [rel g_t0_ns], rax
+    mov     rcx, rbx
 
     ; --- Text Prompt Mode (BPE encode -> prefill -> stream UTF-8 decode) ---
     mov     rdi, [rel g_prompt_str]
@@ -444,6 +451,19 @@ _start:
     mov     rdx, PROMPT_BYTES + 16
     call    build_qwen4_prompt
     mov     r12, rax            ; n_prompt
+    call    sys_clock_ns
+    sub     rax, [rel g_t0_ns]
+    mov     rbx, rax
+    mov     edi, 2
+    lea     rsi, [rel msg_encode]
+    call    write_cstr
+    mov     edi, 2
+    cvtsi2sd xmm0, rbx
+    divsd   xmm0, [rel f64_1e6]
+    call    write_f64_2dp
+    mov     edi, 2
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
     mov     ecx, [rel g_cfg_max_seq]
     sub     rcx, [rel g_n_tokens]
     jc      .bad_input

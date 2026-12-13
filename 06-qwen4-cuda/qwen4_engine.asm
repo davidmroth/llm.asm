@@ -776,10 +776,11 @@ run_quant_q8_rm:
     mov     [rel g_kargs + 24], ecx
     mov     [rel g_kargs + 32], r8d
     mov     rdi, [rel fn_quant_q8_rm]
-    mov     esi, r8d            ; gridX = nb
+    lea     esi, [r8 + 3]
+    shr     esi, 2
     mov     edx, ecx            ; gridY = B_rows
     mov     ecx, 32
-    mov     r8d, 1
+    mov     r8d, 4
     mov     r9d, 5
     jmp     dispatch_kernel
 
@@ -3574,7 +3575,11 @@ pf_run_moe_and_shared:
     mov     rdi, [rel fn_moe_gu_tc]
     lea     esi, [eax + 63]
     shr     esi, 6
-    ; edx already holds nexp
+    ; Split busy experts over four workers for large prompts.
+    cmp     dword [rel g_pf_B], 256
+    jb      .gu_grid
+    shl     edx, 2
+.gu_grid:
     mov     ecx, 32
     mov     r8d, 4
     mov     r9d, 10

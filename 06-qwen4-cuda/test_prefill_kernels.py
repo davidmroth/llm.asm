@@ -115,7 +115,8 @@ def test_gemm_q4_0_tc():
     fn_qr = get_fn(mod_tc, "quantize_q8_0_rowmajor")
     fn_gm = get_fn(mod_tc, "gemm_q4_0_tc")
 
-    for B, M, K in [(256, 2048, 2048), (13, 512, 2048), (256, 8192, 2048)]:
+    for B, M, K in [(256, 2048, 2048), (13, 512, 2048), (256, 8192, 2048),
+                    (109, 67, 288), (35, 256, 128)]:
         nb = K // 32
         x = (rng.standard_normal((B, K)) * 0.5).astype(np.float32)
         w = (rng.standard_normal((M, K)) * 0.05).astype(np.float32)
@@ -126,7 +127,7 @@ def test_gemm_q4_0_tc():
         dx, dwq, dws = alloc_upload(x), alloc_upload(wq), alloc_upload(ws)
         dxq, dxm, dy = alloc_empty(B * K), alloc_empty(B * nb * 8), alloc_empty(B * M * 4)
 
-        launch(fn_qr, (nb, B, 1), (32, 1, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb)])
+        launch(fn_qr, ((nb + 3) // 4, B, 1), (32, 4, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb)])
         launch(fn_gm, ((M + 63) // 64, (B + 31) // 32, 1), (32, 4, 1),
                [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(M), ctypes.c_uint32(B), ctypes.c_uint32(nb)])
 
@@ -142,6 +143,8 @@ def test_moe_grouped_tc():
     nb_h, nb_i = hid // 32, inter // 32
     x = (rng.standard_normal((B, hid)) * 0.5).astype(np.float32)
     exp_ids = np.array([rng.choice(nexp, size=topk, replace=False) for _ in range(B)], dtype=np.uint32)
+    # Force one expert to span multiple passes of the four-worker schedule.
+    exp_ids[~(exp_ids == 0).any(axis=1), 0] = 0
     exp_w = rng.uniform(0.05, 0.3, size=(B, topk)).astype(np.float32)
     exp_w /= np.sum(exp_w, axis=1, keepdims=True)
 
@@ -184,7 +187,7 @@ def test_moe_grouped_tc():
 
     launch(fn_qr, (nb_h, B, 1), (32, 1, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb_h)])
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp)])
-    launch(fn_gu, ((inter + 63) // 64, nexp, 1), (32, 4, 1), [
+    launch(fn_gu, ((inter + 63) // 64, 4 * nexp, 1), (32, 4, 1), [
         dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(nexp)
     ])
     launch(fn_qr, (nb_i, B * topk, 1), (32, 1, 1), [dact, daxq, daxm, ctypes.c_uint32(B * topk), ctypes.c_uint32(nb_i)])
@@ -472,7 +475,7 @@ def bench_prefill(B: int = 1024):
         bench_call(fn_gm, 256 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(256), ctypes.c_uint32(B), ctypes.c_uint32(256)])
         + bench_call(fn_gm, 8192 // 64, B // 32, 32, 4, [dwq, dws, dxq, dxm, dy, ctypes.c_uint32(8192), ctypes.c_uint32(B), ctypes.c_uint32(8)])
     )
-    ms_q = bench_call(fn_qr, 64, B, 32, 1, [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(64)])
+    ms_q = bench_call(fn_qr, 16, B, 32, 4, [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(64)])
 
     # 2. MoE grouped B=256
     exp_ids = np.array([rng.choice(256, size=8, replace=False) for _ in range(B)], dtype=np.uint32)
@@ -482,7 +485,8 @@ def bench_prefill(B: int = 1024):
     dact, daxq, daxm = alloc_empty(B * 8 * 512 * 4), alloc_empty(B * 8 * 512), alloc_empty(B * 8 * 16 * 8)
     launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
     ms_bk = bench_call(fn_bk, 1, 1, 256, 1, [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
-    ms_mgu = bench_call(fn_gu, 512 // 64, 256, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(256)])
+    workers = 4 if B >= 256 else 1
+    ms_mgu = bench_call(fn_gu, 512 // 64, 256 * workers, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(256)])
     ms_mdn = bench_call(fn_dn, 2048 // 64, 256, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(256)])
 
     # 3. DeltaNet chunk B=256
