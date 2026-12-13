@@ -23,6 +23,8 @@ default rel
 %define Q4_TOK_NL2          271
 
 extern sys_clock_ns
+extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close
+extern pf_profile, pf_reference
 extern sys_exit_group
 extern str_len
 extern str_eq
@@ -46,7 +48,11 @@ extern g_cfg_max_seq
 
 section .rodata
 msg_banner:     db "=== llm.asm Qwen4-35B-A3B Pure NASM + sm_86 PTX Engine ===", 10, 0
-msg_usage:      db "Usage: qwen4-gpu -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [-p <prompt>] [--bench-prefill <N>] [--raw] [--think] [-n <tokens>]", 10, 0
+msg_usage:      db "Usage: qwen4-gpu -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [-p <prompt> | --prompt-file <path> | --bench-prefill <N>] [--profile-prefill] [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
+flag_file: db "--prompt-file",0
+flag_profile: db "--profile-prefill",0
+flag_reference: db "--reference-prefill",0
+msg_input: db "[ERR] Cannot read prompt, empty input, or prompt exceeds 4 MiB or context capacity",10,0
 msg_gpu:        db "GPU 0       : ", 0
 msg_cfg:        db "Model       : layers=", 0
 msg_cfg2:       db " hidden=", 0
@@ -89,14 +95,17 @@ g_n_tokens:     resq 1
 g_raw_mode:     resq 1
 g_think_mode:   resq 1
 g_t0_ns:        resq 1
-g_prompt_toks:  resd MAX_PROMPT_TOKENS
+%define PROMPT_BYTES (4 * 1024 * 1024)
+g_file_path: resq 1
+g_file_stat: resb STAT_SIZE
+g_prompt_toks:  resd PROMPT_BYTES + 16
 g_bp_chunk_toks: resd 1024
 
 section .text
 global _start
 
 ; ----------------------------------------------------------------------------
-; uint64 build_qwen4_prompt(const char *prompt, uint32 *out_toks, uint64 max_toks)
+; build_qwen4_prompt(prompt, out_toks, capacity, byte_length)
 ; Encodes prompt using Qwen4 BPE + chat template (or raw if g_raw_mode != 0).
 ; ----------------------------------------------------------------------------
 build_qwen4_prompt:
@@ -109,9 +118,7 @@ build_qwen4_prompt:
     mov     r13, rsi            ; out_toks
     mov     r14, rdx            ; max_toks
 
-    mov     rdi, r12
-    call    str_len
-    mov     rbx, rax            ; byte len
+    mov     rbx, rcx
 
     cmp     qword [rel g_raw_mode], 0
     jne     .raw
@@ -206,6 +213,21 @@ _start:
     jnz     .opt_p
 
     mov     rdi, rbx
+    lea     rsi, [rel flag_profile]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_profile
+    mov     rdi, rbx
+    lea     rsi, [rel flag_reference]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_reference
+    mov     rdi, rbx
+    lea     rsi, [rel flag_file]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_file
+    mov     rdi, rbx
     lea     rsi, [rel flag_bench_pre]
     call    str_eq
     test    eax, eax
@@ -260,6 +282,22 @@ _start:
     inc     r14
     jmp     .arg_lp
 
+.opt_profile:
+    mov     byte [rel pf_profile], 1
+    inc     r14
+    jmp     .arg_lp
+.opt_reference:
+    mov     byte [rel pf_reference], 1
+    inc     r14
+    jmp     .arg_lp
+.opt_file:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rax, [r13 + r14 * 8]
+    mov     [rel g_file_path], rax
+    inc     r14
+    jmp     .arg_lp
 .opt_p:
     inc     r14
     cmp     r14, r12
@@ -300,6 +338,13 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    cmp     qword [rel g_file_path], 0
+    je      .check_model
+    cmp     qword [rel g_prompt_str], 0
+    jne     .usage
+    cmp     qword [rel g_bench_prefill], 0
+    jne     .usage
+.check_model:
     cmp     qword [rel g_model_path], 0
     je      .usage
 
@@ -357,15 +402,53 @@ _start:
     ; Check if --bench-prefill <N> or -p <prompt> was given
     cmp     qword [rel g_bench_prefill], 0
     jne     .bench_prefill_mode
-    cmp     qword [rel g_prompt_str], 0
-    je      .bench_mode
+    mov     rdi, [rel g_file_path]
+    test    rdi, rdi
+    jz      .inline_prompt
+    call    sys_openat_ro
+    test    rax, rax
+    js      .bad_input
+    mov     rbx, rax
+    mov     rdi, rbx
+    lea     rsi, [rel g_file_stat]
+    call    sys_fstat
+    test    rax, rax
+    jnz     .bad_input
+    mov     rdi, [rel g_file_stat + STAT_ST_SIZE]
+    cmp     rdi, PROMPT_BYTES
+    ja      .bad_input
+    mov     rsi, rbx
+    call    sys_mmap_file
+    test    rax, rax
+    js      .bad_input
+    mov     [rel g_prompt_str], rax
+    mov     rdi, rbx
+    call    sys_close
+    mov     rcx, [rel g_file_stat + STAT_ST_SIZE]
+    jmp     .encode
+.inline_prompt:
+    mov     rdi, [rel g_prompt_str]
+    test    rdi, rdi
+    jz      .bench_mode
+    call    str_len
+    mov     rcx, rax
+.encode:
+    test    rcx, rcx
+    jz      .bad_input
+    cmp     rcx, PROMPT_BYTES
+    ja      .bad_input
 
     ; --- Text Prompt Mode (BPE encode -> prefill -> stream UTF-8 decode) ---
     mov     rdi, [rel g_prompt_str]
     lea     rsi, [rel g_prompt_toks]
-    mov     rdx, MAX_PROMPT_TOKENS
+    mov     rdx, PROMPT_BYTES + 16
     call    build_qwen4_prompt
     mov     r12, rax            ; n_prompt
+    mov     ecx, [rel g_cfg_max_seq]
+    sub     rcx, [rel g_n_tokens]
+    jc      .bad_input
+    cmp     r12, rcx
+    ja      .bad_input
 
     ; Prefill prompt tokens 0..n_prompt-2 in batched chunks <= 1024, then last token with logits!
     call    sys_clock_ns
@@ -595,6 +678,12 @@ _start:
     xor     edi, edi
     call    sys_exit_group
 
+.bad_input:
+    mov     edi, 2
+    lea     rsi, [rel msg_input]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
 .usage:
     mov     edi, 2
     lea     rsi, [rel msg_usage]

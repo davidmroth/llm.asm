@@ -46,6 +46,7 @@ extern cuda_graph_end_instantiate
 extern cuda_graph_launch
 
 PF_MAX_B            equ 1024
+%include "prefill_profile.inc"
 QSA_SUB_B           equ 64
 SPLIT_K             equ 32
 
@@ -136,7 +137,7 @@ align 4
 f32_one:            dd 1.0
 
 section .bss
-align 16
+alignb 16
 
 ; --- CUDA Runtime & PTX Kernel Handles ---
 global g_q4_rt
@@ -913,6 +914,7 @@ run_hc_mix_b:
     xor     r9d, r9d
     call    run_rmsnorm_b
 
+    mark mix_normalize
     ; 2. g_d_pf_hc_lr = down_proj(g_d_pf_hnorm) [B, hc_lr]
     mov     rdi, r12
     mov     rsi, r13
@@ -922,6 +924,7 @@ run_hc_mix_b:
     mov     r9d, [rel g_cfg_hc_d]
     call    run_gemm_q4_tc
 
+    mark mix_down
     ; 3. hc_silu_scale_batched(g_d_pf_hc_lr, B, hc_lr, inv_hc)
     mov     rax, [rel g_d_pf_hc_lr]
     mov     [rel g_kargs + 0], rax
@@ -951,6 +954,7 @@ run_hc_mix_b:
     mov     r9d, [rel g_cfg_hc_lr]
     call    run_gemm_q4_tc
 
+    mark mix_up_and_scale
     ; 5. hc_mix_streams_batched(hnorm, hc_up, x, B, hc, hidden)
     mov     rax, [rel g_d_pf_hnorm]
     mov     [rel g_kargs + 0], rax
@@ -972,6 +976,7 @@ run_hc_mix_b:
     mov     r9d, 6
     call    dispatch_kernel
 
+    mark mix_streams
     ; 6. If inj_off != 0: g_d_pf_hc_inj = gemm_f32_batched(inj_w, hnorm)
     test    rbx, rbx
     jz      .done
@@ -2996,6 +3001,8 @@ pf_run_deltanet_chunks:
     mov     r15d, ecx
 
     ; Fast WY-Chunked Tensor Core DeltaNet path when hd == 128 && B >= 32
+    cmp     byte [rel pf_reference], 0
+    jne     .dn_serial
     ; Aliases W,U,Qd,Kd into dead g_d_pf_qkv and M,gexp into dead g_d_pf_hnorm (zero extra VRAM)
     cmp     dword [rel g_cfg_linhd], 128
     jne     .dn_serial
@@ -3211,6 +3218,8 @@ pf_run_qsa_indexer:
     mov     r14, rax            ; kcache_L
 
     ; Fast Tensor Core Q16-block path when idx_nh == 4 && idx_hd == 128 && GQA supports FlashTC
+    cmp     byte [rel pf_reference], 0
+    jne     .qsa_fallback
     cmp     dword [rel g_cfg_idx_nh], 4
     jne     .qsa_fallback
     cmp     dword [rel g_cfg_idx_hd], 128
@@ -3527,6 +3536,7 @@ pf_run_moe_and_shared:
     mov     r9d, 8
     call    dispatch_kernel
 
+    mark routing
     ; Quantize g_d_pf_x [B, hidden] once (reused by MoE gate_up and shared expert!)
     mov     rdi, [rel g_d_pf_x]
     mov     rsi, [rel g_d_pf_xq]
@@ -3536,6 +3546,7 @@ pf_run_moe_and_shared:
     shr     r8d, 5
     call    run_quant_q8_rm
 
+    mark expert_conversion
     ; moe_gate_up_grouped_tc -> g_d_pf_moe_act [B*topk, moe_inter]
     mov     rax, [rel g_d_slab]
     mov     rcx, rax
@@ -3569,6 +3580,7 @@ pf_run_moe_and_shared:
     mov     r9d, 10
     call    dispatch_kernel
 
+    mark expert_gate_up
     ; Quantize sorted g_d_pf_moe_act [B*topk, moe_inter]
     mov     rdi, [rel g_d_pf_moe_act]
     mov     rsi, [rel g_d_pf_moe_xq]
@@ -3579,6 +3591,7 @@ pf_run_moe_and_shared:
     shr     r8d, 5
     call    run_quant_q8_rm
 
+    mark expert_conversion
     ; Zero g_d_pf_y before red.global.add accumulation in moe_down_grouped_tc
     mov     rdi, [rel g_d_pf_y]
     mov     esi, [rel g_pf_B]
@@ -3622,6 +3635,7 @@ pf_run_moe_and_shared:
     mov     r9d, 11
     call    dispatch_kernel
 
+    mark expert_down
     ; Shared Expert + Sigmoid Gate (reuses g_d_pf_xq/g_d_pf_xmeta of g_d_pf_x)
     mov     rdi, [r12 + LD_SH_GATE_UP_WQ]
     mov     rsi, [r12 + LD_SH_GATE_UP_WS]
@@ -3709,6 +3723,14 @@ qwen4_prefill_chunk:
     mov     [rel g_pf_B], edx
     mov     qword [rsp + 8], 0  ; lin_idx
     mov     qword [rsp + 16], 0 ; full_idx
+    cmp     byte [rel pf_profile], 0
+    je      .stage_input
+    cmp     esi, 49152
+    jne     .stage_input
+    mov     byte [rel pf_active], 1
+    call    sys_clock_ns
+    mov     [rel pf_start], rax
+.stage_input:
 
     ; 1. Stage host FP32 embeddings + PLE embeddings for b = 0..B-1
     xor     ebx, ebx            ; b = 0
@@ -3780,6 +3802,15 @@ qwen4_prefill_chunk:
     jmp     .stage_lp
 
 .stage_up:
+    cmp     byte [rel pf_active], 0
+    je      .upload
+    call    sys_clock_ns
+    sub     rax, [rel pf_start]
+    cvtsi2sd xmm0, rax
+    divsd   xmm0, [rel pf_scale]
+    movsd   [rel pf_totals], xmm0
+    mark host_input
+.upload:
     mov     rdi, [rel g_d_pf_h]
     mov     rsi, [rel g_host_pf_h]
     mov     edx, [rel g_pf_B]
@@ -3799,6 +3830,7 @@ qwen4_prefill_chunk:
     call    cuda_htod_async
 
 .start_layers:
+    mark upload
     ; 2. Batched 40-layer forward pass
     xor     ebp, ebp            ; L = 0
 .layer_lp:
@@ -3816,6 +3848,7 @@ qwen4_prefill_chunk:
     cmp     qword [rel g_ple_base], 0
     je      .do_attn_hc
     call    pf_run_ple_layer
+    mark ple
 
 .do_attn_hc:
     mov     rdi, [r12 + LD_AHC_NORM]
@@ -3825,6 +3858,7 @@ qwen4_prefill_chunk:
     mov     r8,  [r12 + LD_AHC_UP_WS]
     mov     r9,  [r12 + LD_AHC_INJECT]
     call    run_hc_mix_b
+    mark mix_weights
 
     cmp     dword [r12 + LD_LAYER_TYPE], LAYER_FULL_ATTN
     je      .do_full_attn
@@ -3853,6 +3887,7 @@ qwen4_prefill_chunk:
     mov     r8d, r15d
     mov     r9d, [rel g_cfg_hidden]
     call    run_gemm_q4_tc_preq
+    mark projections
 
     mov     rdi, [r12 + LD_ATTN_A3]
     mov     rsi, [rel g_d_pf_x]
@@ -3869,6 +3904,7 @@ qwen4_prefill_chunk:
     call    run_gemm_f32_b
 
     ; conv1d_silu_batched(qkv, cstate, w, qkv_conv, B, qkv_dim, convk, 1)
+    mark linear_gates
     mov     rax, [rel g_d_pf_qkv]
     mov     [rel g_kargs + 0], rax
     mov     rax, [rsp + 8]      ; lin_idx
@@ -3900,6 +3936,7 @@ qwen4_prefill_chunk:
     mov     edx, r14d
     mov     ecx, r15d
     call    pf_run_deltanet_chunks
+    mark linear_attention
 
     ; rmsnorm_gated_sigmoid_batched(attn_out, z, norm, attn_out, B, linvh, linhd, eps)
     mov     rax, [rel g_d_pf_attn_out]
@@ -3963,6 +4000,7 @@ qwen4_prefill_chunk:
     mov     r8d, r15d
     mov     r9d, [rel g_cfg_hidden]
     call    run_gemm_q4_tc_preq
+    mark projections
 
     cmp     dword [rel g_cfg_idx_hd], 0
     je      .skip_pf_qsa
@@ -3971,6 +4009,7 @@ qwen4_prefill_chunk:
     mov     rdi, r12
     mov     rsi, [rsp + 16]
     call    pf_run_qsa_indexer
+    mark selection
 .skip_pf_qsa:
 
     ; In-place k_norm batched [B, nkvh, head_dim]
@@ -4075,6 +4114,8 @@ qwen4_prefill_chunk:
     mov     eax, [rel g_cfg_idx_gbudget]
     mov     [rel g_kargs + 104], eax
     ; Use Q16-block Tensor Core FlashAttention when idx_nh == 4 && idx_hd == 128 && nh%4==0 && grp%4==0 && hd<=256
+    cmp     byte [rel pf_reference], 0
+    jne     .pf_gqa_dp4a
     cmp     dword [rel g_cfg_idx_nh], 4
     jne     .pf_gqa_dp4a
     cmp     dword [rel g_cfg_idx_hd], 128
@@ -4110,6 +4151,7 @@ qwen4_prefill_chunk:
     mov     r9d, 14
     call    dispatch_kernel
 .pf_gqa_done:
+    mark full_attention
 
     mov     rdi, [r12 + LD_ATTN_A3]
     mov     rsi, [r12 + LD_ATTN_A4]
@@ -4121,7 +4163,9 @@ qwen4_prefill_chunk:
     inc     qword [rsp + 16]    ; full_idx++
 
 .attn_inject:
+    mark projections
     call    run_hc_inject_b
+    mark mix_inject
 
     mov     rdi, [r12 + LD_MHC_NORM]
     mov     rsi, [r12 + LD_MHC_DOWN_WQ]
@@ -4131,8 +4175,10 @@ qwen4_prefill_chunk:
     mov     r9,  [r12 + LD_MHC_INJECT]
     call    run_hc_mix_b
 
+    mark mix_weights
     mov     rdi, r12
     call    pf_run_moe_and_shared
+    mark shared_and_merge
 
     inc     ebp
     jmp     .layer_lp
@@ -4140,6 +4186,10 @@ qwen4_prefill_chunk:
 .finish:
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
+    cmp     byte [rel pf_active], 0
+    je      .pf_return
+    call    pf_report
+.pf_return:
 
     add     rsp, 40
     pop     r15
