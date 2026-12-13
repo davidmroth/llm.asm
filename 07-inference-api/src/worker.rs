@@ -12,8 +12,55 @@ use tokio::{
     process::{Child, Command},
 };
 
+#[derive(Default)]
+struct Discovery {
+    recent: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl Discovery {
+    fn observe(&mut self, tokens: Vec<u8>) -> (usize, usize, Vec<usize>) {
+        let mut common = 0;
+        let mut forks = Vec::new();
+        for prior in &self.recent {
+            let matched = tokens
+                .chunks_exact(4)
+                .zip(prior.chunks_exact(4))
+                .take_while(|(a, b)| a == b)
+                .count();
+            common = common.max(matched);
+            if matched * 4 < tokens.len().min(prior.len()) {
+                forks.push(matched);
+            }
+        }
+        let eligible = (tokens.len() / 4).saturating_sub(8);
+        let boundary = common.min(eligible) / 256 * 256;
+        if self.recent.len() == 16 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(tokens);
+        (common, boundary, forks)
+    }
+}
+
+#[test]
+fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
+    let mut history = Discovery::default();
+    let original = vec![0; 520 * 4];
+    assert_eq!(history.observe(original.clone()), (0, 0, vec![]));
+    history.observe(vec![1; 520 * 4]);
+    let mut branch = original.clone();
+    branch[512 * 4 + 3] = 1;
+    assert_eq!(history.observe(branch), (512, 512, vec![512, 0]));
+    for _ in 0..16 {
+        history.observe(vec![1; 520 * 4]);
+    }
+    assert_eq!(history.observe(original).0, 0);
+    assert_eq!(history.observe(vec![0; 519 * 4]), (519, 256, vec![0; 15]));
+}
+
 pub struct Worker {
     cache: bool,
+    discovery: Option<Discovery>,
     command: [OsString; 3],
     process: Child,
     socket: UnixStream,
@@ -26,12 +73,19 @@ impl Worker {
             Ok("1") | Err(std::env::VarError::NotPresent) => true,
             _ => return Err(io::Error::other("PREFIX_CACHE must be 0 or 1")),
         };
+        let discovery = match std::env::var("PREFIX_DISCOVERY").as_deref() {
+            Ok("0") | Err(std::env::VarError::NotPresent) => None,
+            Ok("1") if cache => Some(Discovery::default()),
+            Ok("1") => return Err(io::Error::other("PREFIX_DISCOVERY requires PREFIX_CACHE")),
+            _ => return Err(io::Error::other("PREFIX_DISCOVERY must be 0 or 1")),
+        };
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(server)?;
         let process = Command::new(&command[0])
             .env_remove("API_KEY")
             .args(&command[1..])
+            .args(discovery.as_ref().map(|_| "Q4D1"))
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(worker.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(worker)))
@@ -39,11 +93,17 @@ impl Worker {
             .spawn()?;
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
-        if &version != b"Q4W2" || socket.read_u32_le().await? != 524288 {
+        let expected = if discovery.is_some() {
+            b"Q4D1"
+        } else {
+            b"Q4W2"
+        };
+        if &version != expected || socket.read_u32_le().await? != 524288 {
             return Err(io::Error::other("incompatible Qwen4 worker"));
         }
         Ok(Self {
             cache,
+            discovery,
             command,
             process,
             socket,
@@ -83,8 +143,17 @@ impl Backend for Worker {
             return Ok(());
         }
         let cached = socket.read_u32_le().await?;
-        if cached >= prompt || (!self.cache && cached != 0) {
+        if prompt > 524288 || cached >= prompt || (!self.cache && cached != 0) {
             return Err(io::Error::other("invalid cached token count"));
+        }
+        if let Some(history) = &mut self.discovery {
+            let mut tokens = vec![0; prompt as usize * 4];
+            socket.read_exact(&mut tokens).await?;
+            let (common, boundary, branches) = history.observe(tokens);
+            let extra = boundary.saturating_sub(cached as usize);
+            eprintln!(
+                "prefix_discovery input={prompt} cached={cached} common={common} boundary={boundary} extra={extra} forks={branches:?}"
+            );
         }
         let mut generated = 0;
         let mut bytes = Vec::new();

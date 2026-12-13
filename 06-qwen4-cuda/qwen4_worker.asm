@@ -16,17 +16,31 @@ tokens: resd PROMPT_BYTES
 saved_tokens: resd 524288
 saved_len: resd 1
 boundary: resd 1
+discovery: resb 1
 
 section .text
 global _start
 _start:
+    cmp     qword [rsp], 4
+    jne     .normal
+    mov     rax, [rsp+32]
+    cmp     dword [rax], 'Q4D1'
+    jne     fail
+    mov     byte [discovery], 1
+    jmp     .init
+.normal:
     cmp     qword [rsp], 3
     jne     fail
+.init:
     mov     rdi, [rsp+16]
     mov     rsi, [rsp+24]
     mov     edx, 524288
     call    qwen4_init
     mov     eax, 'Q4W2'
+    cmp     byte [discovery], 0
+    je      .version
+    mov     eax, 'Q4D1'
+.version:
     call    send_word
     mov     eax, [g_cfg_max_seq]
     call    send_word
@@ -106,6 +120,15 @@ _start:
 .ready:
     mov     eax, r14d
     call    send_word
+    cmp     byte [discovery], 0
+    je      .generate
+    mov     edi, 1
+    lea     rsi, [tokens]
+    lea     rdx, [r12*4]
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+.generate:
     dec     r12
     mov     ebx, [tokens + r12*4]
 .step:

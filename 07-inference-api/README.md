@@ -126,6 +126,20 @@ Tokenization still runs; only the matched GPU prefill work is skipped.
 The worker reuses attention rows in place and saves the recurrent state,
 convolution buffers, index tails and two previous token IDs.
 
+Set `PREFIX_DISCOVERY=1` at API startup with a rebuilt worker to log overlap
+to stderr without changing GPU checkpoint selection. Use only with trusted
+clients: the API retains the last 16 accepted worker inputs across clients
+in RAM (up to 32 MiB, cleared on worker restart). No tokens are logged.
+This requires prefix caching and adds socket traffic and comparison time.
+
+`common` is the longest exact token prefix with any retained input.
+`boundary` rounds that overlap down to 256 tokens after reserving eight
+current input tokens; `extra` is potential reuse beyond actual `cached`
+tokens, not a measured saving. `forks` lists first differing token offsets
+in history order, excluding identical inputs and pure extensions. Repeated
+offsets suggest snapshot locations; run separate fresh chats to avoid
+counting retries or tool turns as independent sessions. No KV is persisted.
+
 Use `PREFIX_CACHE=0` at API startup to bypass reuse, for example when clients
 should not be able to infer shared prefixes from timing or cached counts.
 This does not release the worker's reserved checkpoint buffers. Rebuild
@@ -171,6 +185,8 @@ are little-endian u32. Startup sends ASCII `Q4W2` and context capacity.
 Send output limit (bit 31 disables reuse), then segments (byte count followed by text, or token ID
 with bit 31 set), terminated by zero. Receive input token count (zero rejects).
 For accepted inputs the next word is the number of reused tokens.
+Discovery adds a `Q4D1` worker argument, replaces the startup magic with
+`Q4D1`, and sends one u32 per input token after the reuse count.
 Send 1 per step or 0 to cancel. Replies: `0xffffffff` for prefill progress,
 zero for end, otherwise length plus one followed by token bytes. After the
 last permitted token send cancel before the next request.
