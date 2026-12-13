@@ -32,6 +32,11 @@ pub struct Job {
 
 #[derive(Default)]
 struct Telemetry {
+    prefill_us: u64,
+    decode_us: u64,
+    decode_tokens: u32,
+    complete: bool,
+    tool_error: bool,
     prompt: u32,
     cached: u32,
     generated: u32,
@@ -49,6 +54,11 @@ struct ToolOutput {
 }
 
 impl Job {
+    pub fn timings(&mut self, prefill: Duration, decode: Duration, decode_tokens: u32) {
+        self.telemetry.prefill_us += prefill.as_micros() as u64;
+        self.telemetry.decode_us += decode.as_micros() as u64;
+        self.telemetry.decode_tokens += decode_tokens;
+    }
     pub fn invalid_prefix(&self) -> bool {
         self.tools.as_ref().is_some_and(|tools| {
             tools.in_call && tools.adapter.invalid_prefix(&tools.buffer, &tools.names)
@@ -107,6 +117,7 @@ impl Job {
                 ) {
                     Ok(Some(calls)) => Some(Event::Calls(calls)),
                     Ok(None) if tools.previous.is_some() => {
+                        self.telemetry.tool_error = true;
                         return self.send(Event::Error(502, "incomplete tool call")).await;
                     }
                     Ok(None) if !tools.buffer.is_empty() => {
@@ -128,6 +139,7 @@ impl Job {
                             self.limit -= generated;
                             return true;
                         }
+                        self.telemetry.tool_error = true;
                         return self.send(Event::Error(502, reason)).await;
                     }
                 };
@@ -160,7 +172,7 @@ impl Job {
                 }
             }
             Event::Error(..) => self.telemetry.failed = true,
-            Event::Done { .. } => {}
+            Event::Done { .. } => self.telemetry.complete = true,
         }
         // Limit stalled output, not time waiting for the GPU.
         self.tx
@@ -187,6 +199,9 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    history: VecDeque<serde_json::Value>,
+    tool_errors: u64,
+    tool_batches: u64,
     prompt: u64,
     cached: u64,
     generated: u64,
@@ -330,6 +345,10 @@ impl Queue {
         self.state.lock().unwrap().client_errors += 1;
     }
 
+    pub fn history(&self) -> VecDeque<serde_json::Value> {
+        self.state.lock().unwrap().history.clone()
+    }
+
     pub fn stats(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap();
         serde_json::json!({
@@ -341,7 +360,8 @@ impl Queue {
             "prefix_hits_total":s.hits,"failed_total":s.errors,"http_4xx_total":s.client_errors,
             "queue_ms_total":s.queue_ms,"worker_ms_total":s.worker_ms,
             "first_output_ms_sum":s.first_ms,"first_output_ms_count":s.first_count,
-            "tool_calls_total":s.calls,"corrections_total":s.corrections
+            "tool_calls_total":s.calls,"corrections_total":s.corrections,
+            "tool_batches_total":s.tool_batches,"tool_errors_total":s.tool_errors
         })
     }
 
@@ -407,6 +427,25 @@ impl Queue {
                 s.hits += u64::from(t.cached > 0);
                 s.errors += u64::from(result.is_err() || t.failed);
                 s.calls += t.calls;
+                s.tool_batches += u64::from(t.calls > 0);
+                s.tool_errors += u64::from(t.tool_error);
+                if s.history.len() == 60 {
+                    s.history.pop_front();
+                }
+                let status = if result.is_err() || t.failed {
+                    "error"
+                } else if t.complete {
+                    "ok"
+                } else if job.cancelled() {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                };
+                s.history.push_back(serde_json::json!({
+                    "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
+                    "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
+                    "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
+                }));
                 s.corrections += u64::from(
                     job.tools
                         .as_ref()

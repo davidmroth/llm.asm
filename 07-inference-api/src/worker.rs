@@ -68,6 +68,9 @@ impl Backend for Worker {
     }
 
     async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
+        let start = tokio::time::Instant::now();
+        let mut first = None;
+        let mut last = start;
         let socket = &mut self.socket;
         socket
             .write_u32_le(job.limit | (u32::from(!self.cache) << 31))
@@ -100,6 +103,8 @@ impl Backend for Worker {
             let old = bytes.len();
             bytes.resize(old + size, 0);
             socket.read_exact(&mut bytes[old..]).await?;
+            last = tokio::time::Instant::now();
+            first.get_or_insert(last);
             generated += 1;
             // A single UTF-8 character may span several vocabulary entries.
             let end = match std::str::from_utf8(&bytes) {
@@ -120,6 +125,9 @@ impl Backend for Worker {
             }
         };
         if !job.cancelled() {
+            if let Some(first) = first {
+                job.timings(first - start, last - first, generated - 1);
+            }
             if !bytes.is_empty() {
                 job.emit(Event::Text(String::from_utf8_lossy(&bytes).into_owned()))
                     .await;

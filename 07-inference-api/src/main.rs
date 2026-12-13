@@ -1,3 +1,4 @@
+mod dashboard;
 mod model;
 mod qwen;
 mod scheduler;
@@ -282,6 +283,8 @@ async fn openapi() -> Json<Value> {
         "/queue",
         "/queue/{id}",
         "/metrics",
+        "/dashboard",
+        "/dashboard/data",
         "/openapi.json",
     ] {
         paths[path] = json!({"get":{"responses":{"200":{"description":"Successful request"}}}});
@@ -326,6 +329,8 @@ fn routes(app: App) -> Router {
         .route("/queue", get(queue))
         .route("/queue/{id}", get(status).delete(cancel))
         .route("/metrics", get(metrics))
+        .route("/dashboard", get(dashboard::page))
+        .route("/dashboard/data", get(dashboard::data))
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(app)
 }

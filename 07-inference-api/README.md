@@ -94,6 +94,19 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 
 ## Prefix reuse and telemetry
 
+Open `/dashboard` in a browser on the same host and port as the API.
+It polls `/dashboard/data` every two seconds and shows the last 60 finished
+jobs in memory, with the latest 12 in the table. Both routes use the same
+optional bearer authentication as the API. No external assets or analytics.
+GPU data requires `nvidia-smi` on the server. Unavailable values show a dash.
+
+Prefill speed counts uncached tokens through the worker's first generated
+token, including setup. Generation speed measures subsequent tokens only.
+Each chart headline shows its latest available sample. Estimated savings
+use the recent cold prefill rate for prompts of at least 1,024 tokens;
+they are not measured time savings. Tool formatting counts validated
+batches versus terminal parsing errors, not client-side execution results.
+
 The Qwen worker retains one in-memory checkpoint, shared by all clients.
 Send the full history each time. It compares token IDs exactly through the
 checkpoint, not just text or a hash. The checkpoint is the last 256-token

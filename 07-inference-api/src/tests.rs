@@ -3,6 +3,30 @@ use http_body_util::BodyExt;
 use model::Adapter;
 
 #[tokio::test(start_paused = true)]
+async fn dashboard_bounds_history_and_excludes_content() {
+    let queue = Queue::new(1, 256);
+    let app = App {
+        queue: queue.clone(),
+        model: "mock",
+        adapter: &model::PlainText,
+    };
+    tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
+    for _ in 0..61 {
+        let mut ticket = queue.submit(b"private input".to_vec(), 2).unwrap();
+        while ticket.rx.recv().await.is_some() {}
+    }
+    let Json(snapshot) = dashboard::data(State(app)).await;
+    let rows = snapshot["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 60);
+    assert_eq!(rows[0]["id"], 2);
+    assert_eq!(rows[59]["generated"], 2);
+    assert_eq!(rows[59]["status"], "ok");
+    assert_eq!(snapshot["stats"]["finished"], 61);
+    assert!(!snapshot.to_string().contains("private input"));
+    assert!(!snapshot.to_string().contains("Mock response"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn queue_heartbeats_and_disconnect() {
     let q = Queue::new(2, 128);
     let first = q.submit(vec![1], 1).unwrap();

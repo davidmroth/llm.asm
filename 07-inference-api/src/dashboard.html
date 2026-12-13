@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference · llm.asm</title>
+<style>
+:root{color-scheme:dark;--ink:#edf3fb;--dim:#a1afc3;--edge:#293442;--mint:#61e4be;--blue:#83b6ff;--amber:#ffbd78}
+*{box-sizing:border-box}
+body{margin:0;background:#0a1018;color:var(--ink);font:14px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1260px;margin:auto;padding:24px 4vw 50px}
+header,footer,.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:18px;border-bottom:1px solid var(--edge)}
+strong{font:700 18px monospace;letter-spacing:-.6px}
+strong span,a,#status{color:var(--mint)}
+#status{font-weight:600}
+.line{margin:22px 0}
+h1,h2,p{margin:0}
+h1{font-size:clamp(24px,4vw,34px);letter-spacing:-1px}
+h2{font-size:15px;margin-bottom:12px}
+p,footer,small,th{color:var(--dim);font-size:13px;font-weight:400}
+button{background:#192535;border:1px solid #354458;color:inherit;padding:7px 14px;border-radius:8px;cursor:pointer}
+section{display:grid;gap:14px;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px}
+article{background:#111b28;border:1px solid var(--edge);border-radius:14px;padding:18px;min-width:0}
+.half{grid-column:span 2}
+b{display:block;font-size:29px;letter-spacing:-1px;margin:6px 0}
+svg{display:block;width:100%;height:68px;margin:10px 0 6px;border-bottom:1px solid var(--edge);background:linear-gradient(transparent 49%,#263444 50%,transparent 51%)}
+dl{margin:0;display:grid;grid-template-columns:1fr auto;gap:10px;color:var(--dim)}
+dd{margin:0;text-align:right;color:var(--ink);font-weight:600}
+progress{width:100%;height:8px;accent-color:var(--mint)}
+.scroll{overflow:auto}
+table{border-collapse:collapse;white-space:nowrap;width:100%;text-align:right}
+td,th{padding:10px 12px;border-bottom:1px solid var(--edge)}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+td:nth-child(2){color:var(--mint)}
+footer{margin-top:18px}
+@media(max-width:900px){section{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){article{padding:12px}b{font-size:23px}section{gap:8px}.detail{grid-column:span 2}}
+</style>
+<main>
+<header><strong><span>▥</span> llm.asm</strong><div role="status" id="status">Connecting…</div></header>
+<div class="line"><div><h1>Inference overview</h1><p id="model">Waiting for server</p></div>
+<div><small id="updated"></small> &nbsp; <button id="pause">Pause</button></div></div>
+<section id="charts"></section>
+<section>
+<article class="half"><h2 id="gpu">GPU</h2><dl id="device"></dl><progress id="memory" aria-label="GPU memory used" hidden></progress></article>
+<article class="detail"><h2>Request queue</h2><dl id="queue"></dl></article>
+<article class="detail"><h2>Tool formatting</h2><dl id="tools"></dl></article>
+</section>
+<section>
+<article class="half"><h2>Prefix cache · since startup</h2><dl id="cache"></dl></article>
+<article class="half"><h2>Service · since startup</h2><dl id="service"></dl></article>
+</section>
+<article><h2>Recent requests</h2>
+<div class="scroll"><table><thead><tr><th>Request</th><th>Status</th><th>Queued</th><th>First output</th><th>Worker</th><th>Input</th><th>Reused</th><th>Output</th><th>Tools</th></tr></thead>
+<tbody id="rows"></tbody></table></div><p id="empty">Waiting for completed requests</p></article>
+<footer><span>Last 60 requests · No prompts or responses stored · Refreshes every 2 seconds</span><a href="/metrics">Raw metrics ↗</a></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const number=(x,d=0)=>Number.isFinite(x)?x.toLocaleString(undefined,{maximumFractionDigits:d}):'—';
+const unit=(x,u,d=0)=>Number.isFinite(x)?number(x,d)+u:'—';
+const ms=x=>x>=1000?unit(x/1000,' s',2):unit(x,' ms');
+const pct=(x,total)=>unit(100*x/total,'%',1);
+function node(tag,text){
+  const n=document.createElement(tag);
+  n.textContent=text;
+  return n;
+}
+function list(id,items){
+  el(id).replaceChildren(...Object.entries(items).flatMap(([k,v])=>[node('dt',k),node('dd',v)]));
+}
+const specs=[
+  ['Prefill · tok/s','mint',r=>1e6*(r.prompt-r.cached)/r.prefill_us,x=>number(x), 'Through first token, including setup'],
+  ['Generation · tok/s','blue',r=>1e6*r.decode_tokens/r.decode_us,x=>number(x,1),'After the first token'],
+  ['Input reused','mint',r=>100*r.cached/r.prompt,x=>unit(x,'%',1),'Cached share of prompt'],
+  ['First output','amber',r=>r.first_ms,ms,'Includes queue time']
+];
+for(const [title,color,,,note] of specs){
+  const card=node('article','');
+  const graph=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  graph.setAttribute('viewBox','0 0 300 68');
+  graph.setAttribute('preserveAspectRatio','none');
+  graph.style.color=`var(--${color})`;
+  card.append(node('p',title),node('b','—'),graph,node('small',note));
+  el('charts').append(card);
+}
+function chart(card,values,format){
+  const graph=card.querySelector('svg');
+  const valid=values.filter(Number.isFinite);
+  card.querySelector('b').textContent=format(valid.at(-1));
+  const scale=Math.max(1,...valid);
+  graph.replaceChildren();
+  values.forEach((v,i)=>{
+    if(!Number.isFinite(v))return;
+    const bar=document.createElementNS(graph.namespaceURI,'rect');
+    const height=Math.max(2,64*v/scale);
+    for(const [k,n] of Object.entries({x:300-5*(values.length-i),y:68-height,width:4,height,rx:1,fill:'currentColor'}))bar.setAttribute(k,n);
+    const title=document.createElementNS(graph.namespaceURI,'title');
+    title.textContent=format(v);
+    bar.append(title);
+    graph.append(bar);
+  });
+}
+function render({stats:s,queue:q,history:h,gpu:g,model,ready}){
+  el('model').textContent=model+'  /  Latest measured values · one bar per request';
+  el('status').textContent=ready?(s.busy?'● Generating':'● Ready'):'● Recovering';
+  el('status').style.color=ready?'var(--mint)':'var(--amber)';
+  el('updated').textContent=new Date().toLocaleTimeString();
+  specs.forEach(([, ,fn,format],i)=>chart(el('charts').children[i],h.map(fn),format));
+  el('gpu').textContent=g?.name||'GPU unavailable';
+  if(g?.name){
+    list('device',{'Utilization':unit(g.load,'%'),'Temperature':unit(g.temp,' °C'),'Power':unit(g.power,' W'),
+      'Memory':unit(g.used,' MiB')+' / '+unit(g.total,' MiB')});
+  }else el('device').textContent=g?.error||'No GPU telemetry for this backend';
+  el('memory').hidden=!g?.total||g.used==null;
+  if(!el('memory').hidden)el('memory').value=g.used/g.total;
+  list('queue',{'Active':q.active?'#'+q.active:'Idle','Waiting':q.pending,'Oldest wait':unit(q.oldest_wait_seconds,' s'),'Queued input':unit(q.queued_bytes/1048576,' MiB',2)});
+  list('tools',{'Valid batches':pct(s.tool_batches_total,s.tool_batches_total+s.tool_errors_total),'Calls returned':number(s.tool_calls_total),'Corrections':s.corrections_total,'Invalid batches':s.tool_errors_total});
+  const timed=h.filter(r=>r.prefill_us>0 && !r.cached && r.prompt>=1024);
+  const rate=timed.reduce((n,r)=>n+r.prompt,0)/timed.reduce((n,r)=>n+r.prefill_us,0);
+  list('cache',{'Requests with hits':number(s.prefix_hits_total),'Input tokens reused':number(s.cached_tokens_total)+' / '+number(s.prompt_tokens_total),'Input reuse':pct(s.cached_tokens_total,s.prompt_tokens_total),'Est. prefill saved at recent cold rate':ms(s.cached_tokens_total/rate/1000)});
+  list('service',{'Finished / failed':number(s.finished)+' / '+number(s.failed_total),'Cancelled / HTTP 4xx':number(s.cancelled)+' / '+number(s.http_4xx_total),'Worker restarts':s.worker_restarts,'Mean first output':ms(s.first_output_ms_sum/s.first_output_ms_count)});
+  el('empty').hidden=h.length>0;
+  el('rows').replaceChildren(...h.slice(-12).reverse().map(r=>{
+    const row=node('tr','');
+    for(const text of ['#'+r.id,r.status,ms(r.queue_ms),ms(r.first_ms),ms(r.worker_ms),number(r.prompt),number(r.cached),number(r.generated),r.calls])row.append(node('td',text));
+    if(r.status!=='ok')row.children[1].style.color='var(--amber)';
+    return row;
+  }));
+}
+let paused=false,timer,busy=false;
+async function refresh(){
+  if(paused||busy)return;
+  busy=true;
+  try{
+    const res=await fetch('/dashboard/data',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+    if(!res.ok)throw Error(`HTTP ${res.status}`);
+    const data=await res.json();
+    if(!paused)render(data);
+  }catch(e){
+    el('status').style.color='var(--amber)';
+    el('status').textContent='Disconnected · '+e.message;
+  }finally{
+    busy=false;
+    if(!paused)timer=setTimeout(refresh,2000);
+  }
+}
+el('pause').onclick=()=>{
+  paused=!paused;
+  clearTimeout(timer);
+  el('pause').textContent=paused?'Resume':'Pause';
+  if(paused)el('status').textContent='Paused';
+  else refresh();
+};
+refresh();
+</script>
+</html>
