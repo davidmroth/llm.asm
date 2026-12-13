@@ -359,10 +359,10 @@ async fn main() -> io::Result<()> {
         Ok(key) if !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()) => {
             Some(format!("Bearer {key}"))
         }
-        Err(env::VarError::NotPresent) if bind.is_loopback() => None,
+        Err(env::VarError::NotPresent) => None,
         _ => {
             return Err(io::Error::other(
-                "set API_KEY to a nonempty printable token or use BIND_ADDR=127.0.0.1 without API_KEY",
+                "unset API_KEY or set it to a nonempty printable ASCII token without spaces",
             ));
         }
     };

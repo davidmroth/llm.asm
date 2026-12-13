@@ -20,19 +20,19 @@ Qwen4 build prerequisites, weights and matching PLE file:
 make -C ../06-qwen4-cuda worker
 cargo build --release --locked
 M="$HOME/models/qwen4-35b-a3b-q4_0.asmbin"
-export API_KEY="$(openssl rand -hex 32)"
 CUDA_VISIBLE_DEVICES=0 ./target/release/inference-api \
   ../06-qwen4-cuda/build/qwen4-worker "$M" "$M.ple.bin"
 ```
 
-Defaults to `BIND_ADDR=0.0.0.0` and `PORT=8080`. All routes require the
-same bearer key, including queue management. Only loopback can omit API_KEY.
-Share the key securely with trusted clients. Use a firewall and TLS proxy or
-private tunnel: HTTP alone does not encrypt prompts or credentials.
+Defaults to `BIND_ADDR=0.0.0.0`, `PORT=8080` and no authentication.
+Restrict access to a trusted network: anyone who can reach the server can
+submit work and cancel requests. To require authentication on all routes,
+set `API_KEY` before startup and send `Authorization: Bearer <key>`.
+Unset it to disable authentication; an empty value is invalid.
+The Python SDK needs a placeholder key even when authentication is off.
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer $API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 6 times 7?"}],"stream":true}'
 ```
@@ -40,7 +40,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```python
 import os
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.environ["API_KEY"],
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.getenv("API_KEY", "local"),
                 timeout=None, max_retries=0)
 reply = client.chat.completions.create(
     model="qwen4-35b-a3b", messages=[{"role":"user","content":"Hello"}])
