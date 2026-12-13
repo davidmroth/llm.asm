@@ -20,6 +20,15 @@ bench: $(BENCH_TARGET)
 
 qwen4: $(QWEN4_TARGET)
 
+.PHONY: worker
+worker: $(BUILD)/qwen4-worker
+
+$(BUILD)/qwen4-worker: $(BUILD)/syscalls.o $(BUILD)/tokenizer.o $(BUILD)/cuda_driver.o $(BUILD)/worker_engine.o $(BUILD)/qwen4_worker.o
+	$(LD) $(LDFLAGS) $^ -lcuda -o $@
+
+$(BUILD)/qwen4_worker.o: qwen4_worker.asm prompt_bpe.inc $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
 $(BUILD)/test_prompt_bpe.o: test_prompt_bpe.asm prompt_bpe.inc qwen4_format.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
@@ -41,7 +50,8 @@ $(BUILD)/cuda_driver.o: cuda_driver.asm cuda_driver.inc $(SHARED)/constants.inc 
 $(BUILD)/bench_gemv.o: bench_gemv.asm cuda_driver.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/qwen4_engine.o: qwen4_engine.asm prefill_profile.inc cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/gemm_q4_0_tc.ptx kernels/qwen4_kernels.ptx kernels/qwen4_prefill.ptx | $(BUILD)
+$(BUILD)/worker_engine.o: AFLAGS += -DQWEN4_WORKER
+$(BUILD)/qwen4_engine.o $(BUILD)/worker_engine.o: qwen4_engine.asm prefill_profile.inc cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/gemm_q4_0_tc.ptx kernels/qwen4_kernels.ptx kernels/qwen4_prefill.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/qwen4_main.o: qwen4_main.asm prompt_bpe.inc cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)

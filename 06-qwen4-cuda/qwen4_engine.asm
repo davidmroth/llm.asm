@@ -1496,6 +1496,16 @@ qwen4_init:
 .up_done:
 
     ; 5. Allocate GPU scratch & persistent state buffers
+%assign reset_count 0
+%macro ZERO_STATE 0
+%ifdef QWEN4_WORKER
+    mov     [rel reset_table + reset_count * 16], rdi
+    mov     [rel reset_table + reset_count * 16 + 8], rsi
+    %assign reset_count reset_count + 1
+%endif
+    call    cuda_memset_zero
+%endmacro
+
 %macro ALLOC_ZERO 2
     mov     rdi, %1
     mov     [rsp + 8], rdi
@@ -1503,7 +1513,7 @@ qwen4_init:
     mov     [rel %2], rax
     mov     rdi, rax
     mov     rsi, [rsp + 8]
-    call    cuda_memset_zero
+    ZERO_STATE
     mov     rax, [rsp + 8]
 %endmacro
 
@@ -1939,7 +1949,7 @@ qwen4_init:
     mov     r15, rax
     mov     rdi, rax
     mov     rsi, rbx
-    call    cuda_memset_zero
+    ZERO_STATE
     lea     rsi, [rel pf_scratch_begin]
     lea     rdi, [rel pf_scratch_end]
 .bind_scratch:
@@ -2044,6 +2054,38 @@ qwen4_init:
     call    sys_exit_group
 
 ; ----------------------------------------------------------------------------
+%ifdef QWEN4_WORKER
+section .bss
+alignb 8
+reset_table: resq reset_count * 2
+section .text
+global qwen4_reset
+qwen4_reset:
+    push    rbx
+    mov     eax, [rel g_cfg_eos]
+    mov     [rel g_prev_tok1], rax
+    mov     [rel g_prev_tok2], rax
+    ; Cancelled prefill may still be queued. Reset in stream order, leaving
+    ; the model and captured graphs intact. Optional allocations can be absent.
+    lea     rbx, [rel reset_table]
+.clear:
+    mov     rdi, [rbx]
+    mov     rsi, [rbx + 8]
+    test    rsi, rsi
+    jz      .next
+    mov     rdx, [rel g_stream]
+    call    cuda_memset_zero_async
+.next:
+    add     rbx, 16
+    lea     rax, [rel reset_table + reset_count * 16]
+    cmp     rbx, rax
+    jb      .clear
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    pop     rbx
+    ret
+%endif
+
 ; Host helper: host_lookup_ple_into(uint32 token_id, float *dst)
 ; Computes 16 prime-modulo n-gram hashes and decodes hidden FP16 -> FP32 into dst.
 ; ----------------------------------------------------------------------------

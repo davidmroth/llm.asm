@@ -7,6 +7,10 @@ Assembled directly with `nasm` and linked with `ld`. Every math kernel (`expf`, 
 
 ## The Projects
 
+For OpenAI-compatible chat, streaming and tool calls, see the optional
+[Rust inference API](07-inference-api/README.md). The standalone Qwen4 CLI
+and GPU worker build without Rust.
+
 | Project | Binary | Size | Deps | Key Numbers |
 |---|---|---:|---:|---|
 | **[01-qwen3-inference/](01-qwen3-inference/)** | `build/asm-llm` | **14,712 B** *(14,008 B `FAST_Q8=0`)* | **0** | Pure x86-64 NASM static Linux ELF running `Qwen/Qwen3-0.6B` (Q8_0, built-in BPE tokenizer, GQA + QK-Norm + RoPE + SwiGLU, single-shot & `--chat` multi-turn KV-cache REPL). **`FAST_Q8=1` (default):** **126.8 tok/s** decode at 40T (**20.7 tok/s** at 1T), **+18% to +36% faster than `llama.cpp` CPU (`Q8_0`) across 1..40T**, **`0.99965`** cosine & **64/64** exact greedy tokens vs PyTorch FP32. |

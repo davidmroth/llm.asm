@@ -9,6 +9,7 @@
 *.r1m
 *.sqlite*
 build/
+/07-inference-api/target/
 runs/
 models/
 data/
