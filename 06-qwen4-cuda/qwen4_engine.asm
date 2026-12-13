@@ -1497,6 +1497,20 @@ qwen4_init:
 
     ; 5. Allocate GPU scratch & persistent state buffers
 %assign reset_count 0
+%assign prefix_count 0
+%macro ALLOC_RECURRENT 2
+    ALLOC_ZERO %1, %2
+%ifdef QWEN4_WORKER
+    mov     [rel prefix_table + prefix_count * 24 + 16], rax
+    mov     rdi, [rel %2]
+    mov     [rel prefix_table + prefix_count * 24], rdi
+    mov     rdi, rax
+    call    cuda_alloc
+    mov     [rel prefix_table + prefix_count * 24 + 8], rax
+    mov     rax, [rsp + 8]
+    %assign prefix_count prefix_count + 1
+%endif
+%endmacro
 %macro ZERO_STATE 0
 %ifdef QWEN4_WORKER
     mov     [rel reset_table + reset_count * 16], rdi
@@ -1535,7 +1549,7 @@ qwen4_init:
     dec     eax
     imul    eax, [rel g_cfg_ple_dil]
     imul    rax, r12
-    ALLOC_ZERO rax, g_d_ple_cstate
+    ALLOC_RECURRENT rax, g_d_ple_cstate
 
     mov     eax, [rel g_cfg_hc_lr]
     shl     rax, 2
@@ -1634,7 +1648,7 @@ qwen4_init:
     mov     [rel g_lin_cstate_stride], rax
     mov     ecx, [rel g_cfg_n_lin_layers]
     imul    rax, rcx
-    ALLOC_ZERO rax, g_d_lin_cstates
+    ALLOC_RECURRENT rax, g_d_lin_cstates
 
     mov     eax, [rel g_cfg_linhd]
     imul    eax, eax
@@ -1643,7 +1657,7 @@ qwen4_init:
     mov     [rel g_lin_ssm_stride], rax
     mov     ecx, [rel g_cfg_n_lin_layers]
     imul    rax, rcx
-    ALLOC_ZERO rax, g_d_lin_ssm
+    ALLOC_RECURRENT rax, g_d_lin_ssm
 
     ; Q4_0 KV caches (only for n_full_layers):
     ;   kvq_stride = max_seq * nkvh * (head_dim / 2)
@@ -1694,7 +1708,7 @@ qwen4_init:
     mov     [rel g_idx_tail_stride], rax
     mov     ecx, [rel g_cfg_n_full_layers]
     imul    rax, rcx
-    ALLOC_ZERO rax, g_d_idx_tails
+    ALLOC_RECURRENT rax, g_d_idx_tails
 
     ; max_groups = (max_seq + 3) >> 2
     mov     r13d, [rel g_cfg_max_seq]
@@ -2058,7 +2072,55 @@ qwen4_init:
 section .bss
 alignb 8
 reset_table: resq reset_count * 2
+prefix_table: resq prefix_count * 3
+prefix_history: resq 2
+section .rodata
+prefix_copy_op: db "cuMemcpyDtoDAsync_v2",0
 section .text
+extern cuMemcpyDtoDAsync_v2, cuda_check_or_die
+global qwen4_prefix
+; edi=0 saves, edi=1 restores. KV and completed index groups are
+; append-only. Order recurrent copies with prefill/decode on the same stream.
+qwen4_prefix:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12d, edi
+    xor     r13d, r13d
+    lea     rsi, [rel g_prev_tok1]
+    lea     rdi, [rel prefix_history]
+    test    r12d, r12d
+    jz      .history
+    xchg    rsi, rdi
+.history:
+    movsq
+    movsq
+    lea     rbx, [rel prefix_table]
+.copy:
+    mov     rdx, [rbx+16]
+    test    rdx, rdx
+    jz      .next
+    mov     rsi, [rbx]
+    mov     rdi, [rbx+8]
+    test    r12d, r12d
+    jz      .issue
+    xchg    rsi, rdi
+.issue:
+    mov     rcx, [rel g_stream]
+    call    cuMemcpyDtoDAsync_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel prefix_copy_op]
+    call    cuda_check_or_die
+.next:
+    add     rbx, 24
+    inc     r13d
+    cmp     r13d, prefix_count
+    jb      .copy
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 global qwen4_reset
 qwen4_reset:
     push    rbx

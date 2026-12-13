@@ -92,6 +92,44 @@ GET `/health`, `/ready`, `/metrics`, `/v1/models`, `/v1/models/{name}` and
 `/openapi.json` provide health, readiness, counters, discovery and a basic
 route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 
+## Prefix reuse and telemetry
+
+The Qwen worker retains one in-memory checkpoint, shared by all clients.
+Send the full history each time. It compares token IDs exactly through the
+checkpoint, not just text or a hash. The checkpoint is the last 256-token
+boundary leaving at least eight prompt tokens for the mutable suffix.
+Prompts under 264 tokens, earlier edits or another unrelated conversation
+reset it. A longer matching turn can advance it. A restart discards it.
+Tokenization still runs; only the matched GPU prefill work is skipped.
+The worker reuses attention rows in place and saves the recurrent state,
+convolution buffers, index tails and two previous token IDs.
+
+Use `PREFIX_CACHE=0` at API startup to bypass reuse, for example when clients
+should not be able to infer shared prefixes from timing or cached counts.
+This does not release the worker's reserved checkpoint buffers. Rebuild
+both the API and worker together. To test on an idle server:
+
+```sh
+python3 test_prefix.py http://127.0.0.1:8080/v1
+```
+
+`usage.prompt_tokens_details.cached_tokens` reports reuse, including in
+the final streaming usage chunk when requested. GET `/metrics` exposes
+process-local counters without request content. Compare two samples:
+
+- Divide the increase in `inference_cached_tokens_total` by the increase
+  in `inference_prompt_tokens_total` for the fraction of input reused.
+- Divide the increase in `inference_first_output_ms_sum` by the increase
+  in `inference_first_output_ms_count` for mean time from admission to
+  first text or validated tool call, including queue wait, excluding network.
+- Queue and worker times are cumulative milliseconds. Token counts cover
+  completed generation passes, including corrections. `inference_finished`
+  includes failed and cancelled active jobs, not just successful responses.
+- `inference_http_4xx_total` counts client errors including rejected requests;
+  stream errors after HTTP headers are not HTTP status errors.
+
+Counters reset on restart. Nothing is exported to a monitoring service.
+
 ## Extension points
 
 One model is selected per process. Pair a `model::Adapter` with a
@@ -107,9 +145,10 @@ Backends emit text and a final token count or error via `Job::emit`, check
 The queue handles the retry and delivers validated calls to both HTTP modes.
 
 The Qwen worker uses an inherited Unix socket on stdin/stdout. All words
-are little-endian u32. Startup sends ASCII `Q4W1` and context capacity.
-Send output limit, then segments (byte count followed by text, or token ID
+are little-endian u32. Startup sends ASCII `Q4W2` and context capacity.
+Send output limit (bit 31 disables reuse), then segments (byte count followed by text, or token ID
 with bit 31 set), terminated by zero. Receive input token count (zero rejects).
+For accepted inputs the next word is the number of reused tokens.
 Send 1 per step or 0 to cancel. Replies: `0xffffffff` for prefill progress,
 zero for end, otherwise length plus one followed by token bytes. After the
 last permitted token send cancel before the next request.

@@ -157,13 +157,13 @@ impl Completion {
                         yield sse(self.chunk(json!({"tool_calls":calls}),None));
                         called=true;
                     }
-                    Some(Event::Done{prompt,generated,length})=>{
+                    Some(Event::Done{prompt,cached,generated,length})=>{
                         let reason=if called {"tool_calls"} else if length {"length"} else {"stop"};
                         if self.chat && !started { yield sse(self.chunk(json!({"role":"assistant"}),None)); }
                         yield sse(self.chunk(if self.chat {json!({})} else {json!("")},Some(reason)));
                         if self.include_usage {
                             let mut tail=self.envelope(true,json!([]));
-                            tail["usage"]=usage(prompt,generated);
+                            tail["usage"]=usage(prompt,generated,cached);
                             yield sse(tail);
                         }
                         break;
@@ -192,6 +192,7 @@ impl Completion {
                 Event::Calls(calls) => tool_calls = Some(calls),
                 Event::Error(status, msg) => return failure(status, msg),
                 Event::Done {
+                    cached,
                     prompt,
                     generated,
                     length,
@@ -210,7 +211,7 @@ impl Completion {
                         choice["text"] = json!(text);
                     }
                     let mut body = self.envelope(false, json!([choice]));
-                    body["usage"] = usage(prompt, generated);
+                    body["usage"] = usage(prompt, generated, cached);
                     return Json(body).into_response();
                 }
             }
@@ -219,8 +220,8 @@ impl Completion {
     }
 }
 
-fn usage(prompt: u32, generated: u32) -> Value {
-    json!({"prompt_tokens":prompt,"completion_tokens":generated,"total_tokens":prompt+generated})
+fn usage(prompt: u32, generated: u32, cached: u32) -> Value {
+    json!({"prompt_tokens":prompt,"prompt_tokens_details":{"cached_tokens":cached},"completion_tokens":generated,"total_tokens":prompt+generated})
 }
 
 fn sse(value: Value) -> Result<SseEvent, Infallible> {
@@ -387,6 +388,7 @@ async fn main() -> io::Result<()> {
         }
     };
     eprintln!("serving {model} at http://{}", listener.local_addr()?);
+    let counters = queue.clone();
     axum::serve(
         listener,
         routes(App {
@@ -396,17 +398,22 @@ async fn main() -> io::Result<()> {
         })
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let counters = counters.clone();
                 let authorized = key.as_ref().is_none_or(|expected| {
                     req.headers()
                         .get("authorization")
                         .is_some_and(|value| value.as_bytes() == expected.as_bytes())
                 });
                 async move {
-                    if authorized {
+                    let response = if authorized {
                         next.run(req).await
                     } else {
                         failure(401, "invalid API key")
+                    };
+                    if response.status().is_client_error() {
+                        counters.client_error();
                     }
+                    response
                 }
             },
         )),

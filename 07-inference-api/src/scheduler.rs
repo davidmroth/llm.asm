@@ -13,6 +13,7 @@ pub enum Event {
     Text(String),
     Calls(Vec<serde_json::Value>),
     Done {
+        cached: u32,
         prompt: u32,
         generated: u32,
         length: bool,
@@ -21,11 +22,22 @@ pub enum Event {
 }
 
 pub struct Job {
+    telemetry: Telemetry,
     pub input: Vec<u8>,
     pub limit: u32,
     tx: mpsc::Sender<Event>,
     tools: Option<ToolOutput>,
     entry: Entry,
+}
+
+#[derive(Default)]
+struct Telemetry {
+    prompt: u32,
+    cached: u32,
+    generated: u32,
+    first_ms: Option<u64>,
+    failed: bool,
+    calls: u64,
 }
 
 struct ToolOutput {
@@ -47,6 +59,17 @@ impl Job {
     }
 
     pub async fn emit(&mut self, event: Event) -> bool {
+        if let Event::Done {
+            prompt,
+            cached,
+            generated,
+            ..
+        } = &event
+        {
+            self.telemetry.prompt += prompt;
+            self.telemetry.cached += cached;
+            self.telemetry.generated += generated;
+        }
         let Some(tools) = &mut self.tools else {
             return self.send(event).await;
         };
@@ -70,6 +93,7 @@ impl Job {
                 self.send(Event::Text(text)).await
             }
             Event::Done {
+                cached: _,
                 prompt,
                 generated,
                 length,
@@ -113,6 +137,7 @@ impl Job {
                     return false;
                 }
                 self.send(Event::Done {
+                    cached: self.telemetry.cached,
                     prompt: prompt + prev_prompt,
                     generated: generated + prev_generated,
                     length,
@@ -124,7 +149,19 @@ impl Job {
         }
     }
 
-    async fn send(&self, event: Event) -> bool {
+    async fn send(&mut self, event: Event) -> bool {
+        match &event {
+            Event::Text(_) | Event::Calls(_) => {
+                self.telemetry
+                    .first_ms
+                    .get_or_insert_with(|| self.entry.queued.elapsed().as_millis() as u64);
+                if let Event::Calls(calls) = &event {
+                    self.telemetry.calls += calls.len() as u64;
+                }
+            }
+            Event::Error(..) => self.telemetry.failed = true,
+            Event::Done { .. } => {}
+        }
         // Limit stalled output, not time waiting for the GPU.
         self.tx
             .send_timeout(event, Duration::from_secs(30))
@@ -150,6 +187,18 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    prompt: u64,
+    cached: u64,
+    generated: u64,
+    hits: u64,
+    errors: u64,
+    queue_ms: u64,
+    worker_ms: u64,
+    first_ms: u64,
+    first_count: u64,
+    calls: u64,
+    corrections: u64,
+    client_errors: u64,
     pending: VecDeque<Job>,
     bytes: usize,
     active: Option<Entry>,
@@ -226,6 +275,7 @@ impl Queue {
         };
         s.bytes += input.capacity();
         s.pending.push_back(Job {
+            telemetry: Telemetry::default(),
             tools: (!names.is_empty()).then_some(ToolOutput {
                 adapter,
                 names,
@@ -276,12 +326,22 @@ impl Queue {
             .map(|i| serde_json::json!({"id":id,"status":"queued","position":i+1}))
     }
 
+    pub fn client_error(&self) {
+        self.state.lock().unwrap().client_errors += 1;
+    }
+
     pub fn stats(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap();
         serde_json::json!({
             "pending":s.pending.len(), "queued_bytes":s.bytes, "busy":s.active.is_some(),
             "oldest_wait_seconds":s.pending.front().map_or(0, |j| j.entry.queued.elapsed().as_secs()),
-            "finished":s.finished, "cancelled":s.cancelled, "worker_restarts":s.restarts
+            "finished":s.finished, "cancelled":s.cancelled, "worker_restarts":s.restarts,
+            "prompt_tokens_total":s.prompt,"cached_tokens_total":s.cached,
+            "prefill_tokens_total":s.prompt-s.cached,"generated_tokens_total":s.generated,
+            "prefix_hits_total":s.hits,"failed_total":s.errors,"http_4xx_total":s.client_errors,
+            "queue_ms_total":s.queue_ms,"worker_ms_total":s.worker_ms,
+            "first_output_ms_sum":s.first_ms,"first_output_ms_count":s.first_count,
+            "tool_calls_total":s.calls,"corrections_total":s.corrections
         })
     }
 
@@ -332,16 +392,34 @@ impl Queue {
             {
                 result = backend.generate(&mut job).await;
             }
+            let queue_ms = start.duration_since(job.entry.queued).as_millis() as u64;
+            let worker_ms = start.elapsed().as_millis() as u64;
+            let t = &job.telemetry;
             {
                 let mut s = self.state.lock().unwrap();
                 s.active = None;
                 s.finished += 1;
+                s.queue_ms += queue_ms;
+                s.worker_ms += worker_ms;
+                s.prompt += u64::from(t.prompt);
+                s.generated += u64::from(t.generated);
+                s.cached += u64::from(t.cached);
+                s.hits += u64::from(t.cached > 0);
+                s.errors += u64::from(result.is_err() || t.failed);
+                s.calls += t.calls;
+                s.corrections += u64::from(
+                    job.tools
+                        .as_ref()
+                        .is_some_and(|tools| tools.previous.is_some()),
+                );
+                if let Some(ms) = t.first_ms {
+                    s.first_ms += ms;
+                    s.first_count += 1;
+                }
             }
             eprintln!(
-                "request={} queue_ms={} worker_ms={}",
-                job.entry.id,
-                start.duration_since(job.entry.queued).as_millis(),
-                start.elapsed().as_millis()
+                "request={} queue_ms={queue_ms} worker_ms={worker_ms} first_output_ms={:?} prompt={} cached={} generated={} calls={}",
+                job.entry.id, t.first_ms, t.prompt, t.cached, t.generated, t.calls
             );
             if let Err(e) = result {
                 let _ = job

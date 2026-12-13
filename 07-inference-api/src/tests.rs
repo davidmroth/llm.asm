@@ -60,6 +60,7 @@ impl scheduler::Backend for Scripted {
             }
         }
         job.emit(Event::Done {
+            cached: 10,
             prompt: 20,
             generated: 3,
             length: false,
@@ -102,6 +103,9 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
             );
         }
         assert_eq!(queue.stats()["finished"], 1);
+        assert_eq!(queue.stats()["cached_tokens_total"], 20);
+        assert_eq!(queue.stats()["prefill_tokens_total"], 20);
+        assert_eq!(queue.stats()["prefix_hits_total"], 1);
     }
 }
 
@@ -210,6 +214,7 @@ impl scheduler::Backend for CrashOnce {
             return Err(io::Error::other("test failure"));
         }
         job.emit(Event::Done {
+            cached: 0,
             prompt: 1,
             generated: 1,
             length: true,

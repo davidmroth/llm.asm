@@ -13,6 +13,7 @@ use tokio::{
 };
 
 pub struct Worker {
+    cache: bool,
     command: [OsString; 3],
     process: Child,
     socket: UnixStream,
@@ -20,6 +21,11 @@ pub struct Worker {
 
 impl Worker {
     pub async fn start(command: [OsString; 3]) -> io::Result<Self> {
+        let cache = match std::env::var("PREFIX_CACHE").as_deref() {
+            Ok("0") => false,
+            Ok("1") | Err(std::env::VarError::NotPresent) => true,
+            _ => return Err(io::Error::other("PREFIX_CACHE must be 0 or 1")),
+        };
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(server)?;
@@ -33,10 +39,11 @@ impl Worker {
             .spawn()?;
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
-        if &version != b"Q4W1" || socket.read_u32_le().await? != 524288 {
+        if &version != b"Q4W2" || socket.read_u32_le().await? != 524288 {
             return Err(io::Error::other("incompatible Qwen4 worker"));
         }
         Ok(Self {
+            cache,
             command,
             process,
             socket,
@@ -62,13 +69,19 @@ impl Backend for Worker {
 
     async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
         let socket = &mut self.socket;
-        socket.write_u32_le(job.limit).await?;
+        socket
+            .write_u32_le(job.limit | (u32::from(!self.cache) << 31))
+            .await?;
         socket.write_all(&job.input).await?;
         let prompt = socket.read_u32_le().await?;
         if prompt == 0 {
             job.emit(Event::Error(400, "empty input or context length exceeded"))
                 .await;
             return Ok(());
+        }
+        let cached = socket.read_u32_le().await?;
+        if cached >= prompt || (!self.cache && cached != 0) {
+            return Err(io::Error::other("invalid cached token count"));
         }
         let mut generated = 0;
         let mut bytes = Vec::new();
@@ -112,6 +125,7 @@ impl Backend for Worker {
                     .await;
             }
             job.emit(Event::Done {
+                cached,
                 prompt,
                 generated,
                 length,
@@ -139,6 +153,7 @@ impl Backend for Mock {
             }
         }
         job.emit(Event::Done {
+            cached: 0,
             prompt: 1,
             generated,
             length: generated == job.limit,

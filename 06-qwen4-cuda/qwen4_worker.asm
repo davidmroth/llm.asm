@@ -1,10 +1,10 @@
-; Linux worker v1. Framed binary stdin/stdout, no HTTP or conversation policy.
+; Linux worker v2. Framed binary stdin/stdout, no HTTP or conversation policy.
 bits 64
 default rel
 %include "constants.inc"
 %define PROMPT_BYTES (4 * 1024 * 1024)
 extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq, g_pf_capacity
-extern qwen4_init, qwen4_reset, qwen4_prefill_chunk, qwen4_forward_token
+extern qwen4_init, qwen4_reset, qwen4_prefix, qwen4_prefill_chunk, qwen4_forward_token
 extern tok_encode_bpe, sys_write_all, sys_exit_group
 %include "prompt_bpe.inc"
 
@@ -13,6 +13,9 @@ word_buf: resd 1
 limit: resd 1
 text: resb PROMPT_BYTES
 tokens: resd PROMPT_BYTES
+saved_tokens: resd 524288
+saved_len: resd 1
+boundary: resd 1
 
 section .text
 global _start
@@ -23,7 +26,7 @@ _start:
     mov     rsi, [rsp+24]
     mov     edx, 524288
     call    qwen4_init
-    mov     eax, 'Q4W1'
+    mov     eax, 'Q4W2'
     call    send_word
     mov     eax, [g_cfg_max_seq]
     call    send_word
@@ -65,14 +68,44 @@ _start:
     test    r12, r12
     jz      .stop
     mov     eax, [limit]
+    and     eax, 0x7fffffff
     add     rax, r12
     mov     ecx, [g_cfg_max_seq]
     cmp     rax, rcx
     ja      .stop
     mov     eax, r12d
     call    send_word
-    call    qwen4_reset
+    ; Leave a small, mutable generation suffix and align to complete
+    ; attention groups. Never restore a partial recurrent checkpoint.
+    xor     eax, eax
+    btr     dword [limit], 31
+    jc      .boundary
+    cmp     r12, 264
+    jb      .boundary
+    lea     eax, [r12-8]
+    and     eax, -256
+.boundary:
+    mov     [boundary], eax
+    mov     r14d, [saved_len]
+    test    r14, r14
+    jz      .miss
+    cmp     r14d, eax
+    ja      .miss
+    mov     rcx, r14
+    lea     rsi, [tokens]
+    lea     rdi, [saved_tokens]
+    repe cmpsd
+    jne     .miss
+    mov     edi, 1
+    call    qwen4_prefix
+    jmp     .ready
+.miss:
     xor     r14d, r14d
+    mov     [saved_len], r14d
+    call    qwen4_reset
+.ready:
+    mov     eax, r14d
+    call    send_word
     dec     r12
     mov     ebx, [tokens + r12*4]
 .step:
@@ -88,11 +121,27 @@ _start:
     sub     r13, r14
     cmp     r13, [g_pf_capacity]
     cmova   r13, [g_pf_capacity]
+    mov     eax, [boundary]
+    sub     rax, r14
+    jbe     .prefill
+    cmp     r13, rax
+    cmova   r13, rax
+.prefill:
     lea     rdi, [tokens + r14*4]
     mov     esi, r14d
     mov     edx, r13d
     call    qwen4_prefill_chunk
     add     r14, r13
+    cmp     r14d, [boundary]
+    jne     .progress
+    xor     edi, edi
+    call    qwen4_prefix
+    mov     rcx, r14
+    lea     rsi, [tokens]
+    lea     rdi, [saved_tokens]
+    rep movsd
+    mov     [saved_len], r14d
+.progress:
     mov     eax, -1
     call    send_word
     jmp     .step
