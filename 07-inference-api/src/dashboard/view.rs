@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 
 const GPU_THERMAL_CEILING_C: f64 = 90.0;
+const NOTABLE_ROW_DELTA_PCT: f64 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +51,7 @@ pub enum OutcomeCode {
 #[derive(Clone, Debug, Serialize)]
 pub struct ServiceBanner {
     pub code: ServiceCode,
+    pub icon: &'static str,
     pub tone: Tone,
     pub label: String,
 }
@@ -64,6 +66,7 @@ pub struct DeltaBadge {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BarMetric {
+    pub icon: &'static str,
     pub label: &'static str,
     pub pct: Option<f64>,
     pub display: String,
@@ -82,6 +85,7 @@ pub struct TrendPoint {
 #[derive(Clone, Debug, Serialize)]
 pub struct TrendCard {
     pub key: &'static str,
+    pub icon: &'static str,
     pub title: &'static str,
     pub primary: String,
     pub unit_hint: &'static str,
@@ -94,6 +98,7 @@ pub struct TrendCard {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SummaryCard {
+    pub icon: &'static str,
     pub title: String,
     pub badge: Option<String>,
     pub tone: Tone,
@@ -109,6 +114,7 @@ pub struct SummaryCard {
 #[derive(Clone, Debug, Serialize)]
 pub struct OutcomeBadge {
     pub code: OutcomeCode,
+    pub icon: &'static str,
     pub tone: Tone,
     pub label: &'static str,
 }
@@ -124,14 +130,17 @@ pub struct RequestRawView {
 pub struct RequestRowView {
     pub id: u64,
     pub outcome: OutcomeBadge,
+    pub is_cache_hit: bool,
+    pub has_tools: bool,
+    pub is_issue: bool,
     pub reuse_pct: Option<f64>,
     pub reuse_display: String,
     pub reuse_tone: Tone,
     pub context_pct: Option<f64>,
     pub context_display: String,
     pub context_kind: &'static str,
-    pub ttft_delta: Option<DeltaBadge>,
-    pub ttft_share_display: String,
+    pub first_token_display: String,
+    pub first_token_delta: Option<DeltaBadge>,
     pub queue_pct: f64,
     pub prefill_pct: f64,
     pub decode_pct: f64,
@@ -140,22 +149,33 @@ pub struct RequestRowView {
     pub split_tone: Tone,
     pub gen_peak_pct: Option<f64>,
     pub gen_display: String,
+    pub gen_sub: String,
     pub gen_delta: Option<DeltaBadge>,
     pub calls: u64,
-    pub output_share_pct: Option<f64>,
-    pub output_display: String,
+    pub output_tokens_display: String,
     pub raw: RequestRawView,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FilterCounts {
+    pub all: usize,
+    pub hits: usize,
+    pub cold: usize,
+    pub tools: usize,
+    pub issues: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DashboardView {
     pub banner: ServiceBanner,
     pub context_limit: Option<u32>,
+    pub context_label: Option<String>,
     pub trends: [TrendCard; 4],
     pub gpu: SummaryCard,
     pub queue: SummaryCard,
     pub cache: SummaryCard,
     pub service: SummaryCard,
+    pub filter_counts: FilterCounts,
     pub requests: Vec<RequestRowView>,
 }
 
@@ -196,6 +216,14 @@ impl Sample {
         pct_clamped(self.cached as f64, self.prompt as f64)
     }
 
+    fn first_token_ms(&self) -> Option<f64> {
+        if self.prefill_us > 0 {
+            Some(self.queue_ms as f64 + self.prefill_us as f64 / 1000.0)
+        } else {
+            self.first_ms.map(|ms| ms as f64)
+        }
+    }
+
     fn prefill_tps(&self) -> Option<f64> {
         let uncached = self.prompt.saturating_sub(self.cached);
         (self.prefill_us > 0 && uncached > 0)
@@ -219,15 +247,30 @@ pub fn build(
     let samples: Vec<Sample> = history.iter().map(Sample::from_value).collect();
     let busy = stats["busy"].as_bool().unwrap_or(false);
     let active = queue["active"].as_u64();
+    let requests = build_requests(&samples, context_limit);
+    let filter_counts = count_filters(&requests);
+    let context_label = context_limit.map(|c| format!("{}k ctx", c / 1024));
     DashboardView {
         banner: classify_banner(ready, busy, active),
         context_limit,
+        context_label,
         trends: build_trends(&samples, stats),
         gpu: build_gpu_card(gpu),
         queue: build_queue_card(queue, stats),
         cache: build_cache_card(stats, &samples),
         service: build_service_card(stats),
-        requests: build_requests(&samples, context_limit),
+        filter_counts,
+        requests,
+    }
+}
+
+fn count_filters(requests: &[RequestRowView]) -> FilterCounts {
+    FilterCounts {
+        all: requests.len(),
+        hits: requests.iter().filter(|r| r.is_cache_hit).count(),
+        cold: requests.iter().filter(|r| !r.is_cache_hit).count(),
+        tools: requests.iter().filter(|r| r.has_tools).count(),
+        issues: requests.iter().filter(|r| r.is_issue).count(),
     }
 }
 
@@ -235,6 +278,7 @@ fn classify_banner(ready: bool, busy: bool, active: Option<u64>) -> ServiceBanne
     if !ready {
         return ServiceBanner {
             code: ServiceCode::Recovering,
+            icon: "warning",
             tone: Tone::Warning,
             label: "Recovering worker".into(),
         };
@@ -246,12 +290,14 @@ fn classify_banner(ready: bool, busy: bool, active: Option<u64>) -> ServiceBanne
         };
         return ServiceBanner {
             code: ServiceCode::Generating,
+            icon: "bolt",
             tone: Tone::Active,
             label,
         };
     }
     ServiceBanner {
         code: ServiceCode::Ready,
+        icon: "ok",
         tone: Tone::Healthy,
         label: "Ready".into(),
     }
@@ -261,21 +307,25 @@ fn classify_outcome(status: &str) -> OutcomeBadge {
     match status {
         "ok" => OutcomeBadge {
             code: OutcomeCode::Ok,
+            icon: "ok",
             tone: Tone::Healthy,
             label: "OK",
         },
         "cancelled" => OutcomeBadge {
             code: OutcomeCode::Cancelled,
+            icon: "cancelled",
             tone: Tone::Neutral,
             label: "Cancelled",
         },
         "error" => OutcomeBadge {
             code: OutcomeCode::Error,
+            icon: "error",
             tone: Tone::Critical,
             label: "Error",
         },
         _ => OutcomeBadge {
             code: OutcomeCode::Interrupted,
+            icon: "warning",
             tone: Tone::Warning,
             label: "Interrupted",
         },
@@ -285,18 +335,16 @@ fn classify_outcome(status: &str) -> OutcomeBadge {
 fn build_trends(samples: &[Sample], stats: &Value) -> [TrendCard; 4] {
     [
         build_reuse_trend(samples, stats),
-        build_ttft_trend(samples),
+        build_first_token_trend(samples),
         build_speed_trend(
             samples,
-            "generation",
-            "Generation pace",
+            ("generation", "gauge", "Generation pace"),
             true,
             Sample::decode_tps,
         ),
         build_speed_trend(
             samples,
-            "prefill",
-            "Prefill pace",
+            ("prefill", "prefill", "Prefill pace"),
             false,
             Sample::prefill_tps,
         ),
@@ -319,7 +367,7 @@ fn build_reuse_trend(samples: &[Sample], stats: &Value) -> TrendCard {
         })
         .collect();
     let latest = series.last().map(|(_, p, _)| *p);
-    let (avg, count) = mean(series.iter().map(|(_, p, _)| *p));
+    let (med, count) = median(series.iter().map(|(_, p, _)| *p));
     let lifetime = pct_clamped(
         u64_at(stats, "cached_tokens_total") as f64,
         u64_at(stats, "prompt_tokens_total") as f64,
@@ -337,13 +385,14 @@ fn build_reuse_trend(samples: &[Sample], stats: &Value) -> TrendCard {
         .unwrap_or_else(|| "No completed prompts".into());
     TrendCard {
         key: "reuse",
+        icon: "layers",
         title: "Prompt cache reuse",
         primary: latest.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
         unit_hint: "of latest prompt",
         tone: latest.map_or(Tone::Neutral, reuse_tone),
         delta: latest
-            .zip(avg)
-            .and_then(|(v, m)| delta_points(v - m, count, true)),
+            .zip(med)
+            .and_then(|(v, m)| delta_points(v - m, None, count, true)),
         summary: lifetime.map_or_else(
             || "Waiting for first prompt".into(),
             |p| format!("{} lifetime token reuse", fmt_pct(p, 1)),
@@ -361,64 +410,74 @@ fn build_reuse_trend(samples: &[Sample], stats: &Value) -> TrendCard {
     }
 }
 
-fn build_ttft_trend(samples: &[Sample]) -> TrendCard {
-    let timed: Vec<&Sample> = samples.iter().filter(|s| s.first_ms.is_some()).collect();
-    let (avg, count) = mean(timed.iter().filter_map(|s| s.first_ms.map(|v| v as f64)));
-    let max_ms = peak(timed.iter().filter_map(|s| s.first_ms.map(|v| v as f64))).unwrap_or(1.0);
+fn build_first_token_trend(samples: &[Sample]) -> TrendCard {
+    let timed: Vec<(&Sample, f64)> = samples
+        .iter()
+        .filter_map(|s| Some((s, s.first_token_ms()?)))
+        .collect();
+    let (med, count) = median(timed.iter().map(|(_, ms)| *ms));
+    let (avg, _) = mean(timed.iter().map(|(_, ms)| *ms));
+    let max_ms = peak(timed.iter().map(|(_, ms)| *ms)).unwrap_or(1.0);
     let last = timed.last().copied();
     let latest_delta = last
-        .and_then(|s| s.first_ms)
-        .zip(avg)
-        .and_then(|(v, m)| delta(v as f64, m, count, false));
-    let latest_share = last
-        .and_then(|s| pct_clamped(s.first_ms? as f64, (s.queue_ms + s.worker_ms).max(1) as f64));
+        .zip(med)
+        .and_then(|((_, ms), m)| delta(ms, m, count, false));
+    let latest_share = last.and_then(|(s, ms)| {
+        let total = (s.queue_ms + s.worker_ms) as f64;
+        pct_clamped(ms, total.max(ms))
+    });
     let tone = latest_delta
         .as_ref()
         .map_or(Tone::Active, |d| sentiment_tone(d.sentiment));
-    let summary = match &latest_delta {
-        Some(d) if d.pct < -0.5 => format!("{:.0}% faster than rolling mean", d.pct.abs()),
-        Some(d) if d.pct > 0.5 => format!("{:.0}% slower than rolling mean", d.pct),
-        Some(_) => "Matches rolling mean".into(),
-        None => "Includes queue + prefill".into(),
+    let summary = match (med, latest_share) {
+        (Some(m), Some(sh)) => format!("Median {} · {} of request", fmt_ms(m), fmt_pct(sh, 0)),
+        (Some(m), None) => format!("Median {}", fmt_ms(m)),
+        _ => "Queue + prefill to 1st token".into(),
     };
     TrendCard {
         key: "ttft",
-        title: "First output share",
-        primary: latest_share.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
-        unit_hint: "of request time",
+        icon: "timer",
+        title: "First token",
+        primary: last.map_or_else(|| "—".into(), |(_, ms)| fmt_ms(ms)),
+        unit_hint: "queue + prefill",
         tone,
         delta: latest_delta,
         summary,
-        raw: match (last.and_then(|s| s.first_ms), avg) {
-            (Some(v), Some(m)) => format!("Latest {} · mean {}", fmt_ms(v as f64), fmt_ms(m)),
-            _ => "No first-output samples yet".into(),
+        raw: match (last, med, avg) {
+            (Some((_, v)), Some(m), Some(a)) => {
+                format!(
+                    "Latest {} · median {} · mean {}",
+                    fmt_ms(v),
+                    fmt_ms(m),
+                    fmt_ms(a)
+                )
+            }
+            _ => "No first-token samples yet".into(),
         },
         points: timed
             .into_iter()
-            .map(|s| ttft_point(s, avg, count, max_ms))
+            .map(|(s, ms)| first_token_point(s.id, ms, med, count, max_ms))
             .collect(),
     }
 }
 
-fn ttft_point(s: &Sample, avg: Option<f64>, count: usize, max_ms: f64) -> TrendPoint {
-    let ms = s.first_ms.unwrap_or(0) as f64;
-    let d = avg.and_then(|m| delta(ms, m, count, false));
+fn first_token_point(id: u64, ms: f64, med: Option<f64>, count: usize, max_ms: f64) -> TrendPoint {
+    let d = med.and_then(|m| delta(ms, m, count, false));
     let tone = d
         .as_ref()
         .map_or(Tone::Active, |x| sentiment_tone(x.sentiment));
-    let rel = d.map_or_else(String::new, |x| format!(" ({} vs avg)", x.text));
+    let rel = d.map_or_else(String::new, |x| format!(" ({} vs median)", x.text));
     TrendPoint {
-        id: s.id,
+        id,
         height_pct: (100.0 * ms / max_ms.max(1.0)).clamp(4.0, 100.0),
         tone,
-        tooltip: format!("#{} · {}{rel}", s.id, fmt_ms(ms)),
+        tooltip: format!("#{id} · {}{rel}", fmt_ms(ms)),
     }
 }
 
 fn build_speed_trend(
     samples: &[Sample],
-    key: &'static str,
-    title: &'static str,
+    (key, icon, title): (&'static str, &'static str, &'static str),
     decode: bool,
     extract: fn(&Sample) -> Option<f64>,
 ) -> TrendCard {
@@ -427,25 +486,28 @@ fn build_speed_trend(
         .filter_map(|s| Some((s.id, extract(s)?)))
         .collect();
     let max_tps = peak(series.iter().map(|(_, v)| *v));
-    let (avg, count) = mean(series.iter().map(|(_, v)| *v));
+    let (med, count) = median(series.iter().map(|(_, v)| *v));
     let latest = series.last().map(|(_, v)| *v);
     let peak_pct = latest.zip(max_tps).and_then(|(v, m)| pct_clamped(v, m));
-    let badge = latest.zip(avg).and_then(|(v, m)| delta(v, m, count, true));
+    let badge = latest.zip(med).and_then(|(v, m)| delta(v, m, count, true));
     let decimals = usize::from(decode);
     TrendCard {
         key,
+        icon,
         title,
         primary: peak_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
         unit_hint: "of session peak",
         tone: if decode { Tone::Active } else { Tone::Healthy },
         delta: badge,
-        summary: avg.zip(max_tps).map_or_else(
-            || "Waiting for timed tokens".into(),
-            |(m, p)| format!("Avg {} of peak", fmt_pct(100.0 * m / p.max(1e-9), 0)),
-        ),
-        raw: match (latest, avg, max_tps) {
+        summary: match (latest, max_tps) {
+            (Some(v), Some(p)) => {
+                format!("{} · peak {}", fmt_tps(v, decimals), fmt_tps(p, decimals))
+            }
+            _ => "Waiting for timed tokens".into(),
+        },
+        raw: match (latest, med, max_tps) {
             (Some(v), Some(m), Some(p)) => format!(
-                "{} · avg {} · peak {}",
+                "Latest {} · median {} · peak {}",
                 fmt_tps(v, decimals),
                 fmt_tps(m, decimals),
                 fmt_tps(p, decimals)
@@ -461,9 +523,9 @@ fn build_speed_trend(
                     height_pct: p.max(4.0),
                     tone: if decode { Tone::Active } else { Tone::Healthy },
                     tooltip: format!(
-                        "#{id} · {} of peak ({})",
-                        fmt_pct(p, 0),
-                        fmt_tps(v, decimals)
+                        "#{id} · {} ({} of peak)",
+                        fmt_tps(v, decimals),
+                        fmt_pct(p, 0)
                     ),
                 }
             })
@@ -478,6 +540,7 @@ fn build_gpu_card(gpu: &Value) -> SummaryCard {
             .unwrap_or("No GPU telemetry for this backend")
             .to_owned();
         return SummaryCard {
+            icon: "cpu",
             title: "GPU saturation".into(),
             badge: Some("Offline".into()),
             tone: Tone::Neutral,
@@ -497,6 +560,7 @@ fn build_gpu_card(gpu: &Value) -> SummaryCard {
         .map(|m| m.tone)
         .fold(load.map_or(Tone::Neutral, load_tone), worst_tone);
     SummaryCard {
+        icon: "cpu",
         title: name.to_owned(),
         badge: Some("Live GPU".into()),
         tone,
@@ -524,6 +588,7 @@ fn build_gpu_metrics(gpu: &Value) -> Vec<BarMetric> {
     let temp_pct = temp.and_then(|t| pct_clamped(t, GPU_THERMAL_CEILING_C));
     vec![
         BarMetric {
+            icon: "memory",
             label: "VRAM used",
             pct: vram_pct,
             display: vram_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -534,6 +599,7 @@ fn build_gpu_metrics(gpu: &Value) -> Vec<BarMetric> {
             },
         },
         BarMetric {
+            icon: "bolt",
             label: "Power budget",
             pct: power_pct,
             display: match (power_pct, power) {
@@ -549,6 +615,7 @@ fn build_gpu_metrics(gpu: &Value) -> Vec<BarMetric> {
             },
         },
         BarMetric {
+            icon: "thermometer",
             label: "Thermal load",
             pct: temp_pct,
             display: temp_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
@@ -586,6 +653,7 @@ fn build_queue_card(queue: &Value, stats: &Value) -> SummaryCard {
         Tone::Healthy
     };
     SummaryCard {
+        icon: "inbox",
         title: "Queue pressure".into(),
         badge: Some(active_badge),
         tone,
@@ -596,6 +664,7 @@ fn build_queue_card(queue: &Value, stats: &Value) -> SummaryCard {
         segments: None,
         metrics: vec![
             BarMetric {
+                icon: "memory",
                 label: "Input buffer",
                 pct: Some(mem_pct),
                 display: fmt_pct(mem_pct, 1),
@@ -607,6 +676,7 @@ fn build_queue_card(queue: &Value, stats: &Value) -> SummaryCard {
                 ),
             },
             BarMetric {
+                icon: "timer",
                 label: "Queue time share",
                 pct: Some(wait_share.unwrap_or(0.0)),
                 display: wait_share.map_or_else(|| "0%".into(), |p| fmt_pct(p, 1)),
@@ -628,6 +698,7 @@ fn build_cache_card(stats: &Value, samples: &[Sample]) -> SummaryCard {
     let (saved_pct, saved_raw) = estimate_prefill_saved(stats, samples, cached);
     let fresh_pct = reuse.map(|p| (100.0 - p).clamp(0.0, 100.0));
     SummaryCard {
+        icon: "layers",
         title: "Prefix cache".into(),
         badge: Some("Since startup".into()),
         tone: reuse.map_or(Tone::Neutral, reuse_tone),
@@ -638,6 +709,7 @@ fn build_cache_card(stats: &Value, samples: &[Sample]) -> SummaryCard {
         segments: None,
         metrics: vec![
             BarMetric {
+                icon: "target",
                 label: "Request hit rate",
                 pct: hit_rate,
                 display: hit_rate.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -645,6 +717,7 @@ fn build_cache_card(stats: &Value, samples: &[Sample]) -> SummaryCard {
                 raw: format!("{} of {} completed jobs", fmt_int(hits), fmt_int(finished)),
             },
             BarMetric {
+                icon: "timer",
                 label: "Est. prefill saved",
                 pct: saved_pct,
                 display: saved_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -652,6 +725,7 @@ fn build_cache_card(stats: &Value, samples: &[Sample]) -> SummaryCard {
                 raw: saved_raw,
             },
             BarMetric {
+                icon: "prefill",
                 label: "Uncached prefill",
                 pct: fresh_pct,
                 display: fresh_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -709,6 +783,7 @@ fn build_service_card(stats: &Value) -> SummaryCard {
         Tone::Neutral
     };
     SummaryCard {
+        icon: "shield",
         title: "Service & tools".into(),
         badge: Some("Since startup".into()),
         tone,
@@ -743,6 +818,7 @@ fn build_service_metrics(stats: &Value, ok: u64) -> Vec<BarMetric> {
         (ttft_count > 0).then(|| u64_at(stats, "first_output_ms_sum") as f64 / ttft_count as f64);
     vec![
         BarMetric {
+            icon: "ok",
             label: "Valid tool batches",
             pct: valid_pct,
             display: valid_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -758,6 +834,7 @@ fn build_service_metrics(stats: &Value, ok: u64) -> Vec<BarMetric> {
             raw: format!("{valid} valid · {invalid} invalid · {calls} calls · {retries} retried"),
         },
         BarMetric {
+            icon: "tool",
             label: "Responses with tools",
             pct: tool_share,
             display: tool_share.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
@@ -765,6 +842,7 @@ fn build_service_metrics(stats: &Value, ok: u64) -> Vec<BarMetric> {
             raw: format!("{valid} of {ok} successful responses"),
         },
         BarMetric {
+            icon: "split",
             label: "Decode compute share",
             pct: dec_pct,
             display: dec_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
@@ -778,8 +856,8 @@ fn build_service_metrics(stats: &Value, ok: u64) -> Vec<BarMetric> {
 }
 
 fn build_requests(samples: &[Sample], context_limit: Option<u32>) -> Vec<RequestRowView> {
-    let (ttft_avg, ttft_count) = mean(samples.iter().filter_map(|s| s.first_ms.map(|v| v as f64)));
-    let (gen_avg, gen_count) = mean(samples.iter().filter_map(Sample::decode_tps));
+    let (ttft_med, ttft_count) = median(samples.iter().filter_map(Sample::first_token_ms));
+    let (gen_med, gen_count) = median(samples.iter().filter_map(Sample::decode_tps));
     let gen_peak = peak(samples.iter().filter_map(Sample::decode_tps));
     let max_tokens = samples
         .iter()
@@ -794,8 +872,8 @@ fn build_requests(samples: &[Sample], context_limit: Option<u32>) -> Vec<Request
                 s,
                 context_limit,
                 max_tokens,
-                (ttft_avg, ttft_count),
-                (gen_avg, gen_count, gen_peak),
+                (ttft_med, ttft_count),
+                (gen_med, gen_count, gen_peak),
             )
         })
         .collect()
@@ -805,41 +883,42 @@ fn build_request_row(
     s: &Sample,
     context_limit: Option<u32>,
     max_tokens: u64,
-    (ttft_avg, ttft_count): (Option<f64>, usize),
-    (gen_avg, gen_count, gen_peak): (Option<f64>, usize, Option<f64>),
+    (ttft_med, ttft_count): (Option<f64>, usize),
+    (gen_med, gen_count, gen_peak): (Option<f64>, usize, Option<f64>),
 ) -> RequestRowView {
+    let outcome = classify_outcome(&s.status);
     let reuse_pct = s.reuse_pct();
     let total_tok = s.prompt + s.generated;
     let (context_pct, context_kind) = match context_limit {
-        Some(limit) => (pct_clamped(total_tok as f64, limit as f64), "of context"),
-        None => (
-            pct_clamped(total_tok as f64, max_tokens as f64),
-            "of max job",
-        ),
+        Some(limit) => (pct_clamped(total_tok as f64, limit as f64), "of ctx"),
+        None => (pct_clamped(total_tok as f64, max_tokens as f64), "of max"),
     };
     let (queue_pct, prefill_pct, decode_pct, has_timing) = latency_shares(s);
-    let ttft_delta = s
-        .first_ms
-        .zip(ttft_avg)
-        .and_then(|(v, m)| delta(v as f64, m, ttft_count, false));
-    let total_ms = (s.queue_ms + s.worker_ms) as f64;
-    let ttft_share = s.first_ms.and_then(|ms| pct_clamped(ms as f64, total_ms));
+    let first_tok = s.first_token_ms();
+    let first_token_delta = first_tok
+        .zip(ttft_med)
+        .and_then(|(v, m)| delta(v, m, ttft_count, false))
+        .filter(|d| d.pct.abs() >= NOTABLE_ROW_DELTA_PCT);
     let gen_tps = s.decode_tps();
     let gen_peak_pct = gen_tps.zip(gen_peak).and_then(|(v, p)| pct_clamped(v, p));
-    let uncached = s.prompt.saturating_sub(s.cached);
-    let out_share = pct_clamped(s.generated as f64, (uncached + s.generated) as f64);
+    let gen_delta = gen_tps
+        .zip(gen_med)
+        .and_then(|(v, m)| delta(v, m, gen_count, true))
+        .filter(|d| d.pct.abs() >= NOTABLE_ROW_DELTA_PCT);
     RequestRowView {
         id: s.id,
-        outcome: classify_outcome(&s.status),
+        is_issue: outcome.code != OutcomeCode::Ok,
+        outcome,
+        is_cache_hit: s.cached > 0,
+        has_tools: s.calls > 0,
         reuse_pct,
         reuse_display: reuse_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
         reuse_tone: reuse_pct.map_or(Tone::Neutral, reuse_tone),
         context_pct,
         context_display: context_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
         context_kind,
-        ttft_delta,
-        ttft_share_display: ttft_share
-            .map_or_else(|| "—".into(), |p| format!("{} of total", fmt_pct(p, 0))),
+        first_token_display: first_tok.map_or_else(|| "—".into(), fmt_ms),
+        first_token_delta,
         queue_pct,
         prefill_pct,
         decode_pct,
@@ -851,13 +930,11 @@ fn build_request_row(
             Tone::Healthy
         },
         gen_peak_pct,
-        gen_display: gen_peak_pct.map_or_else(|| "—".into(), |p| format!("{} peak", fmt_pct(p, 0))),
-        gen_delta: gen_tps
-            .zip(gen_avg)
-            .and_then(|(v, m)| delta(v, m, gen_count, true)),
+        gen_display: gen_peak_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
+        gen_sub: gen_tps.map_or_else(String::new, |v| fmt_tps(v, 0)),
+        gen_delta,
         calls: s.calls,
-        output_share_pct: out_share,
-        output_display: out_share.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
+        output_tokens_display: format!("{} tok", fmt_int(s.generated)),
         raw: build_request_raw(s, context_limit),
     }
 }
@@ -908,13 +985,13 @@ fn build_request_raw(s: &Sample, context_limit: Option<u32>) -> RequestRawView {
         fmt_int(uncached),
         fmt_int(s.generated)
     );
-    let first = s.first_ms.map_or_else(|| "—".into(), |v| fmt_ms(v as f64));
+    let first_tok = s.first_token_ms().map_or_else(|| "—".into(), fmt_ms);
+    let first_out = s.first_ms.map_or_else(|| "—".into(), |v| fmt_ms(v as f64));
     let timings = format!(
-        "Queued {} · First output {first} · Prefill {} · Decode {} · Worker {}",
+        "Queued {} · First token {first_tok} · First output {first_out} · Decode {} · Total {}",
         fmt_ms(s.queue_ms as f64),
-        fmt_ms(s.prefill_us as f64 / 1000.0),
         fmt_ms(s.decode_us as f64 / 1000.0),
-        fmt_ms(s.worker_ms as f64)
+        fmt_ms((s.queue_ms + s.worker_ms) as f64)
     );
     let pre_tps = s
         .prefill_tps()
@@ -940,14 +1017,16 @@ fn delta(value: f64, baseline: f64, count: usize, higher_is_better: bool) -> Opt
     if count < 2 || baseline <= 0.0 || !value.is_finite() || !baseline.is_finite() {
         return None;
     }
-    delta_points(
-        100.0 * (value - baseline) / baseline,
-        count,
-        higher_is_better,
-    )
+    let ratio = value / baseline;
+    delta_points(100.0 * (ratio - 1.0), Some(ratio), count, higher_is_better)
 }
 
-fn delta_points(pct: f64, count: usize, higher_is_better: bool) -> Option<DeltaBadge> {
+fn delta_points(
+    pct: f64,
+    ratio: Option<f64>,
+    count: usize,
+    higher_is_better: bool,
+) -> Option<DeltaBadge> {
     if count < 2 || !pct.is_finite() {
         return None;
     }
@@ -964,10 +1043,17 @@ fn delta_points(pct: f64, count: usize, higher_is_better: bool) -> Option<DeltaB
         Direction::Down if !higher_is_better => Sentiment::Positive,
         _ => Sentiment::Negative,
     };
-    let text = match direction {
-        Direction::Flat => "0%".into(),
-        Direction::Up => format!("+{}", fmt_pct(pct, 0)),
-        Direction::Down => fmt_pct(pct, 0),
+    let text = match (direction, ratio) {
+        (Direction::Flat, _) => "0%".into(),
+        (Direction::Up, Some(r)) if pct >= 200.0 => {
+            if r >= 10.0 {
+                format!("{r:.0}×")
+            } else {
+                format!("{r:.1}×")
+            }
+        }
+        (Direction::Up, _) => format!("+{}", fmt_pct(pct, 0)),
+        (Direction::Down, _) => fmt_pct(pct, 0),
     };
     Some(DeltaBadge {
         pct,
@@ -975,6 +1061,21 @@ fn delta_points(pct: f64, count: usize, higher_is_better: bool) -> Option<DeltaB
         sentiment,
         text,
     })
+}
+
+fn median(values: impl Iterator<Item = f64>) -> (Option<f64>, usize) {
+    let mut vals: Vec<f64> = values.filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return (None, 0);
+    }
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    let med = if vals.len().is_multiple_of(2) {
+        (vals[mid - 1] + vals[mid]) / 2.0
+    } else {
+        vals[mid]
+    };
+    (Some(med), vals.len())
 }
 
 fn mean(values: impl Iterator<Item = f64>) -> (Option<f64>, usize) {

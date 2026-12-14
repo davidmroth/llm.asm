@@ -88,7 +88,7 @@ impl scheduler::Backend for TelemetryBackend {
 async fn dashboard_view_computes_percentages_deltas_and_classifications() {
     let queue = Queue::new(10, 1024);
     tokio::spawn(queue.clone().run(TelemetryBackend));
-    for input in [&b"cold"[..], &b"warm"[..]] {
+    for input in [&b"cold"[..], &b"warm"[..], &b"warm"[..]] {
         let mut ticket = queue.submit(input.to_vec(), 128).unwrap();
         while ticket.rx.recv().await.is_some() {}
     }
@@ -99,21 +99,32 @@ async fn dashboard_view_computes_percentages_deltas_and_classifications() {
     };
     let Json(snapshot) = dashboard::data(State(app)).await;
     let view = &snapshot["view"];
+    assert_eq!(view["context_label"], "512k ctx");
+    assert_eq!(view["banner"]["icon"], "ok");
+    assert_eq!(view["trends"][0]["icon"], "layers");
     assert_eq!(view["trends"][0]["primary"], "99.6%");
-    assert_eq!(view["trends"][0]["delta"]["sentiment"], "positive");
-    assert_eq!(view["trends"][1]["delta"]["direction"], "down");
-    assert_eq!(view["trends"][1]["delta"]["sentiment"], "positive");
-    assert_eq!(view["cache"]["primary_display"], "50.1%");
-    assert_eq!(view["cache"]["metrics"][0]["display"], "50%");
-    assert!(view["cache"]["metrics"][1]["pct"].as_f64().unwrap() > 45.0);
+    assert_eq!(view["trends"][1]["icon"], "timer");
+    assert_eq!(view["trends"][1]["title"], "First token");
+    assert_eq!(view["trends"][1]["primary"], "120 ms");
+    assert_eq!(view["filter_counts"]["all"], 3);
+    assert_eq!(view["filter_counts"]["hits"], 2);
+    assert_eq!(view["filter_counts"]["cold"], 1);
 
     let latest = &view["requests"][0];
-    assert_eq!(latest["id"], 2);
+    assert_eq!(latest["id"], 3);
     assert_eq!(latest["outcome"]["code"], "ok");
+    assert_eq!(latest["outcome"]["icon"], "ok");
     assert_eq!(latest["outcome"]["tone"], "healthy");
     assert_eq!(latest["reuse_display"], "99.6%");
     assert_eq!(latest["context_display"], "7.9%");
-    assert_eq!(latest["context_kind"], "of context");
+    assert_eq!(latest["first_token_display"], "120 ms");
+    assert!(latest["first_token_delta"].is_null());
+
+    let cold_row = &view["requests"][2];
+    assert_eq!(cold_row["first_token_display"], "8.90 s");
+    assert_eq!(cold_row["first_token_delta"]["direction"], "up");
+    assert_eq!(cold_row["first_token_delta"]["sentiment"], "negative");
+
     let split_sum = latest["queue_pct"].as_f64().unwrap()
         + latest["prefill_pct"].as_f64().unwrap()
         + latest["decode_pct"].as_f64().unwrap();
