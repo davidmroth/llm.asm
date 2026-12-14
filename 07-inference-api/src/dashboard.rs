@@ -81,6 +81,7 @@ pub async fn data(State(app): State<App>) -> Json<Value> {
         "stats": stats,
         "queue": queue,
         "history": history,
+        "anchors": app.queue.comparison(),
         "gpu": gpu,
         "view": overview
     }))

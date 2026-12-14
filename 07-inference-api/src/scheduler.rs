@@ -23,6 +23,7 @@ pub enum Event {
 }
 
 pub struct Job {
+    pub anchor_reports: Vec<crate::anchors::Report>,
     telemetry: Telemetry,
     pub input: Vec<u8>,
     pub limit: u32,
@@ -222,6 +223,7 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    comparison: Option<crate::anchors::Comparison>,
     history: VecDeque<serde_json::Value>,
     tool_errors: u64,
     tool_batches: u64,
@@ -318,6 +320,7 @@ impl Queue {
         s.bytes += input.capacity();
         s.pending.push_back(Job {
             telemetry: Telemetry::default(),
+            anchor_reports: Vec::new(),
             tools: (!names.is_empty()).then_some(ToolOutput {
                 adapter,
                 names,
@@ -374,6 +377,10 @@ impl Queue {
 
     pub fn history(&self) -> VecDeque<serde_json::Value> {
         self.state.lock().unwrap().history.clone()
+    }
+
+    pub fn comparison(&self) -> Option<crate::anchors::Comparison> {
+        self.state.lock().unwrap().comparison.clone()
     }
 
     pub fn stats(&self) -> serde_json::Value {
@@ -449,6 +456,9 @@ impl Queue {
             {
                 let mut s = self.state.lock().unwrap();
                 s.active = None;
+                for report in &job.anchor_reports {
+                    s.comparison.get_or_insert_default().record(report);
+                }
                 s.finished += 1;
                 s.queue_ms += queue_ms;
                 s.worker_ms += worker_ms;

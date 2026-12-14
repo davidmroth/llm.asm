@@ -1,3 +1,4 @@
+mod anchors;
 mod dashboard;
 mod model;
 mod qwen;

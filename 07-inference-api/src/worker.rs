@@ -14,6 +14,7 @@ use tokio::{
 
 #[derive(Default)]
 struct Discovery {
+    anchors: Option<crate::anchors::History>,
     recent: std::collections::VecDeque<Vec<u8>>,
 }
 
@@ -73,12 +74,28 @@ impl Worker {
             Ok("1") | Err(std::env::VarError::NotPresent) => true,
             _ => return Err(io::Error::other("PREFIX_CACHE must be 0 or 1")),
         };
-        let discovery = match std::env::var("PREFIX_DISCOVERY").as_deref() {
+        let mut discovery = match std::env::var("PREFIX_DISCOVERY").as_deref() {
             Ok("0") | Err(std::env::VarError::NotPresent) => None,
             Ok("1") if cache => Some(Discovery::default()),
             Ok("1") => return Err(io::Error::other("PREFIX_DISCOVERY requires PREFIX_CACHE")),
             _ => return Err(io::Error::other("PREFIX_DISCOVERY must be 0 or 1")),
         };
+        match std::env::var("PREFIX_ANCHORS").as_deref() {
+            Ok("0") | Err(std::env::VarError::NotPresent) => {}
+            Ok("1") => {
+                let state = discovery.as_mut().ok_or_else(|| {
+                    io::Error::other("PREFIX_ANCHORS requires PREFIX_DISCOVERY=1")
+                })?;
+                state.anchors = Some(match std::env::var_os("PREFIX_ANCHOR_DIR") {
+                    Some(dir) if dir.is_empty() => {
+                        return Err(io::Error::other("empty PREFIX_ANCHOR_DIR"));
+                    }
+                    Some(dir) => crate::anchors::History::open(dir, &command)?,
+                    None => Default::default(),
+                });
+            }
+            _ => return Err(io::Error::other("PREFIX_ANCHORS must be 0 or 1")),
+        }
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(server)?;
@@ -146,9 +163,15 @@ impl Backend for Worker {
         if prompt > 524288 || cached >= prompt || (!self.cache && cached != 0) {
             return Err(io::Error::other("invalid cached token count"));
         }
+        let mut pending = None;
         if let Some(history) = &mut self.discovery {
             let mut tokens = vec![0; prompt as usize * 4];
             socket.read_exact(&mut tokens).await?;
+            if let Some(anchors) = &mut history.anchors {
+                let report =
+                    anchors.observe(&tokens, cached as usize, std::time::SystemTime::now());
+                pending = Some(report);
+            }
             let (common, boundary, branches) = history.observe(tokens);
             let extra = boundary.saturating_sub(cached as usize);
             eprintln!(
@@ -156,6 +179,7 @@ impl Backend for Worker {
             );
         }
         let mut generated = 0;
+        let mut disconnected = false;
         let mut bytes = Vec::new();
         let length = loop {
             if job.cancelled() || generated == job.limit {
@@ -185,7 +209,8 @@ impl Backend for Worker {
                 bytes.drain(..end);
                 if !job.emit(Event::Text(text)).await {
                     socket.write_u32_le(0).await?;
-                    return Ok(());
+                    disconnected = true;
+                    break true;
                 }
                 if job.invalid_prefix() {
                     socket.write_u32_le(0).await?;
@@ -193,7 +218,7 @@ impl Backend for Worker {
                 }
             }
         };
-        if !job.cancelled() {
+        if !disconnected && !job.cancelled() {
             if let Some(first) = first {
                 job.timings(first - start, last - first, generated - 1);
             }
@@ -209,6 +234,14 @@ impl Backend for Worker {
                 length,
             })
             .await;
+        }
+        if let Some(mut report) = pending
+            && let Some(anchors) = self.discovery.as_mut().and_then(|d| d.anchors.as_mut())
+        {
+            if let Err(error) = anchors.finish(&mut report, generated > 0 || !length) {
+                eprintln!("anchor telemetry failed: {error}");
+            }
+            job.anchor_reports.push(report);
         }
         Ok(())
     }

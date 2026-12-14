@@ -148,6 +148,19 @@ in history order, excluding identical inputs and pure extensions. Repeated
 offsets suggest snapshot locations; run separate fresh chats to avoid
 counting retries or tool turns as independent sessions. No KV is persisted.
 
+Set `PREFIX_ANCHORS=1` alongside `PREFIX_DISCOVERY=1` for optional
+[adaptive prefix anchor telemetry](./anchors.md). Set `PREFIX_ANCHOR_DIR`
+to an existing private directory to persist the bounded fingerprint history
+across restarts. Without it, history stays in memory. Neither mode stores KV. After the first simulation
+report, the Cache Intelligence tab compares adaptive, fixed and terminal LRU policies.
+The recovery chart and fork depth bars cover up to 60 completed prefills.
+The trend compares the last ten with the previous ten in percentage points.
+Expand the inventory for remaining TTL and lifetime simulated recovery per
+checkpoint. Inventory can survive restarts; session counters do not.
+Recovery and simulated write volume both use total uncached input tokens
+as the denominator. Hover or show raw values for exact counts. Totals cover
+completed prefills since API startup, including separate correction passes.
+
 Use `PREFIX_CACHE=0` at API startup to bypass reuse, for example when clients
 should not be able to infer shared prefixes from timing or cached counts.
 This does not release the worker's reserved checkpoint buffers. Rebuild

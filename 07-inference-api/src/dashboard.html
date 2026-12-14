@@ -155,6 +155,13 @@ article {
   padding: 16px 18px;
   min-width: 0;
 }
+#anchors { margin-bottom: 14px; }
+#cache-panel article, nav { margin-bottom: 14px; }
+#learning { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); gap: 14px; }
+#inventory summary { cursor: pointer; font-weight: 600; }
+#cache-panel .row-between { flex-wrap: wrap; }
+#policies { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); gap: 22px; margin-top: 16px; }
+#policies .meter { margin-bottom: 6px; }
 .card-head-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .card-title { color: var(--dim); font-size: 13px; font-weight: 550; }
 .hero {
@@ -326,6 +333,48 @@ footer { margin-top: 18px; }
     </div>
   </div>
 
+  <nav aria-label="Dashboard views">
+    <button id="overview-tab" aria-controls="overview-panel" aria-pressed="true">Overview</button>
+    <button id="cache-tab" aria-controls="cache-panel" aria-pressed="false">Cache Intelligence</button>
+  </nav>
+
+  <section id="cache-panel" hidden aria-labelledby="cache-tab">
+  <article id="cache-empty">No simulation reports yet. Enable PREFIX_DISCOVERY=1 and PREFIX_ANCHORS=1, then run a prompt.</article>
+  <div id="cache-content" hidden>
+  <article id="anchors" hidden aria-labelledby="anchor-title">
+    <div class="row-between">
+      <h2 id="anchor-title">Checkpoint simulation</h2>
+      <span class="chip" id="anchor-samples"></span>
+    </div>
+    <small>Recovery and write volume are relative to uncached input. No KV is written.</small>
+    <div id="policies"></div>
+  </article>
+  <div id="learning">
+    <article>
+      <h2>Adaptive recovery</h2>
+      <div id="recovery"></div>
+    </article>
+    <article>
+      <h2>Recurring fork depths</h2>
+      <small>Most frequent deepest forks in the last 60 prefills. Depth alone does not identify a prefix.</small>
+      <div id="forks" class="metric-list"></div>
+    </article>
+  </div>
+  <article id="activity">
+    <h2>Anchor activity</h2>
+    <p class="subtitle" id="lifecycle"></p>
+    <details id="inventory">
+      <summary id="inventory-label"></summary>
+      <div class="scroll"><table>
+        <thead><tr><th>Depth (tokens)</th><th>Tokens recovered</th><th>TTL remaining</th></tr></thead>
+        <tbody id="inventory-rows"></tbody>
+      </table></div>
+    </details>
+  </article>
+  </div>
+  </section>
+
+  <section id="overview-panel" aria-labelledby="overview-tab">
   <section class="grid-4" id="trends" aria-label="Key performance trends"></section>
   <section class="grid-4" id="summaries" aria-label="System and cache percentages"></section>
 
@@ -360,6 +409,7 @@ footer { margin-top: 18px; }
     </div>
     <div class="empty-note" id="empty"></div>
   </article>
+  </section>
 
   <footer>
     <span>Last 60 requests in memory · No prompts or responses stored · Auto-refreshes every 2s</span>
@@ -872,6 +922,98 @@ footer { margin-top: 18px; }
     }
   }
 
+  function selectView(cache) {
+    el('overview-panel').hidden = cache;
+    el('cache-panel').hidden = !cache;
+    el('overview-tab').setAttribute('aria-pressed', String(!cache));
+    el('cache-tab').setAttribute('aria-pressed', String(cache));
+    document.querySelector('.toolbar .subtitle').textContent = cache
+      ? 'Shadow simulation · 524,288 token slots per strategy · six-hour lifetime'
+      : 'Percentages for utilization & cache · actual time to first token · click rows for raw breakdown';
+    if (cache && latestSnapshot) renderAnchors(latestSnapshot.anchors);
+  }
+  el('overview-tab').onclick = () => selectView(false);
+  el('cache-tab').onclick = () => selectView(true);
+
+  function renderLearning(data) {
+    const recent = data.recent;
+    const rate = rows => 100 * rows.reduce((n, r) => n + r[1], 0) / rows.reduce((n, r) => n + r[0], 0);
+    const latest = rate(recent.slice(-10));
+    const hero = make('div', 'hero');
+    hero.append(make('b', '', `${latest.toFixed(1)}%`), make('span', '', `last ${Math.min(10, recent.length)} prefills`));
+    if (recent.length >= 20) {
+      const delta = latest - rate(recent.slice(-20, -10));
+      hero.append(make('span', 'chip', `${delta > 0 ? '+' : ''}${delta.toFixed(1)} pp vs prior 10`));
+    }
+    const counts = new Map();
+    const points = recent.map(([input, recovered, fork]) => {
+      if (fork) counts.set(fork, (counts.get(fork) || 0) + 1);
+      return {height_pct: 100 * recovered / input, tone: recovered ? 'healthy' : 'neutral',
+        tooltip: `${recovered.toLocaleString()} of ${input.toLocaleString()} uncached tokens`};
+    });
+    el('recovery').replaceChildren(hero, createSparkline(points),
+      make('small', '', `Recovery per prefill · oldest to newest · ${recent.length} samples`));
+    const forks = [...counts].sort((a,b) => b[1] - a[1]).slice(0, 5).map(([depth, count]) => {
+      const row = make('div');
+      const pct = 100 * count / recent.length;
+      const label = make('div', 'row-between');
+      label.append(make('strong', '', `${depth.toLocaleString()} tokens`), make('small', '', `${count} of ${recent.length} · ${pct.toFixed(0)}%`));
+      row.append(label, createMeter(pct, 'active'));
+      return row;
+    });
+    el('forks').replaceChildren(...(forks.length ? forks : [make('small', '', 'No full-block divergence observed yet.')]));
+    el('lifecycle').textContent = `${data.armed} prefills matched armed anchors · ${data.captures} captures · ${data.adaptive.hits} recoveries · ${data.expired} observed expirations`;
+    const now = Date.now() / 1000;
+    const active = data.inventory.filter(c => c.expires > now);
+    el('inventory-label').textContent = `${active.length} active checkpoints · most recently used first`;
+    el('inventory-rows').replaceChildren(...active.map(c => {
+      const row = make('tr');
+      const minutes = Math.ceil((c.expires - now) / 60);
+      row.append(make('td', '', c.depth.toLocaleString()), make('td', '', c.recovered.toLocaleString()),
+        make('td', '', `${Math.floor(minutes / 60)}h ${minutes % 60}m`));
+      return row;
+    }));
+  }
+
+  function renderAnchors(data) {
+    el('cache-empty').hidden = Boolean(data);
+    el('cache-content').hidden = !data;
+    el('anchors').hidden = !data;
+    if (!data) return;
+    el('activity').hidden = !data.samples;
+    el('learning').style.display = data.samples ? '' : 'none';
+    el('anchor-samples').textContent = `${data.samples.toLocaleString()} completed prefills since startup`;
+    if (!data.uncached) {
+      el('policies').replaceChildren(make('small', '', 'Waiting for a completed prefill.'));
+      return;
+    }
+    renderLearning(data);
+    const policies = [
+      ['Adaptive anchors', data.adaptive],
+      ['Fixed · every 2,048 tokens', data.fixed],
+      ['Terminal LRU', data.terminal]
+    ];
+    const best = Math.max(...policies.map(([, p]) => p.recovered));
+    el('policies').replaceChildren(...policies.map(([name, p]) => {
+      const pct = 100 * p.recovered / data.uncached;
+      const column = make('div');
+      const heading = make('div', 'row-between');
+      heading.append(make('strong', '', name));
+      const top = best > 0 && p.recovered === best && policies.some(([, other]) => other.recovered < best);
+      if (top) heading.append(make('span', 'chip', 'Top recovery'));
+      const hero = make('div', 'hero');
+      hero.append(make('b', '', `${pct.toFixed(1)}%`), make('span', '', 'recoverable'));
+      const raw = `${p.recovered.toLocaleString()} of ${data.uncached.toLocaleString()} uncached tokens · ${p.hits.toLocaleString()} hits · ${p.written.toLocaleString()} token-equivalents written`;
+      column.title = raw;
+      const cost = p.written ? `${(p.written / data.uncached).toFixed(2)}× write volume` : 'No simulated writes';
+      const efficiency = p.written ? `${(p.recovered / p.written).toFixed(2)} tokens recovered per token written` : 'Write efficiency unavailable';
+      column.append(heading, hero, createMeter(pct, top ? 'healthy' : 'active'),
+        make('small', '', `${(100 * p.hits / data.samples).toFixed(1)}% of prefills helped · ${cost}`),
+        make('div', 'metric-list', efficiency), make('div', 'raw-line', raw));
+      return column;
+    }));
+  }
+
   function render(snapshot) {
     latestSnapshot = snapshot;
     const { model, view } = snapshot;
@@ -887,6 +1029,7 @@ footer { margin-top: 18px; }
     el('summaries').replaceChildren(
       ...[view.gpu, view.queue, view.cache, view.service].map(buildSummaryCard)
     );
+    if (!el('cache-panel').hidden) renderAnchors(snapshot.anchors);
     renderRequests(view);
   }
 
