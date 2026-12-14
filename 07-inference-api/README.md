@@ -1,5 +1,11 @@
 # Local inference API
 
+Qwen chat defaults to thinking off. Set `"enable_thinking": true` to
+open the native thinking block. Read `message.content` (SSE: `delta.content`)
+for answers and keep `reasoning_content` separate from display and history.
+No `<final>` wrapper is required. Reasoning consumes the generation budget.
+Reasoning without an answer or tool call produces HTTP 502 or an SSE error.
+
 The optional Rust server handles HTTP and scheduling. The separate Linux
 assembly worker loads Qwen4 once and processes one conversation at a time.
 The CLI does not depend on either server component.

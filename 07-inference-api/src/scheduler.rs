@@ -10,6 +10,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 pub enum Event {
+    Reasoning(String),
     Text(String),
     Calls(Vec<serde_json::Value>),
     Done {
@@ -23,6 +24,9 @@ pub enum Event {
 }
 
 pub struct Job {
+    thinking: Option<bool>,
+    had_reasoning: bool,
+    answered: bool,
     pub anchor_reports: Vec<crate::anchors::Report>,
     telemetry: Telemetry,
     pub input: Vec<u8>,
@@ -88,6 +92,18 @@ impl Job {
     }
 
     pub async fn emit(&mut self, event: Event) -> bool {
+        // The worker emits one vocabulary entry per frame, not arbitrary text chunks.
+        if let (Some(active), Event::Text(text)) = (&mut self.thinking, &event) {
+            match text.as_str() {
+                "<think>" | "</think>" => {
+                    *active = text == "<think>";
+                    self.had_reasoning = true;
+                    return true;
+                }
+                _ if *active => return self.send(Event::Reasoning(text.clone())).await,
+                _ => {}
+            }
+        }
         if let Event::Done {
             prompt,
             cached,
@@ -177,14 +193,22 @@ impl Job {
                 })
                 .await
             }
-            Event::Error(..) => self.send(event).await,
+            Event::Reasoning(_) | Event::Error(..) => self.send(event).await,
             Event::Calls(_) => self.send(Event::Error(502, "unexpected tool event")).await,
         }
     }
 
     async fn send(&mut self, mut event: Event) -> bool {
+        if matches!(event, Event::Done { .. })
+            && (self.had_reasoning || self.thinking == Some(true))
+            && !self.answered
+        {
+            event = Event::Error(502, "reasoning ended without an answer or tool call");
+        }
         match &mut event {
+            Event::Reasoning(_) => self.had_reasoning = true,
             Event::Text(_) | Event::Calls(_) => {
+                self.answered |= !matches!(&event, Event::Text(s) if s.trim().is_empty());
                 self.telemetry
                     .first_ms
                     .get_or_insert_with(|| self.entry.queued.elapsed().as_millis() as u64);
@@ -340,6 +364,7 @@ impl Queue {
     pub fn submit(self: &Arc<Self>, input: Vec<u8>, limit: u32) -> Option<Ticket> {
         self.enqueue(
             crate::model::Prepared {
+                thinking: None,
                 input,
                 limit,
                 names: vec![],
@@ -354,6 +379,7 @@ impl Queue {
         adapter: &'static dyn crate::model::Adapter,
     ) -> Option<Ticket> {
         let crate::model::Prepared {
+            thinking,
             input,
             limit,
             names,
@@ -372,6 +398,9 @@ impl Queue {
         };
         s.bytes += input.capacity();
         s.pending.push_back(Job {
+            thinking,
+            had_reasoning: false,
+            answered: false,
             telemetry: Telemetry::default(),
             anchor_reports: Vec::new(),
             tools: (!names.is_empty()).then_some(ToolOutput {

@@ -155,6 +155,10 @@ impl Completion {
             loop {
                 let event=ticket.rx.recv().await;
                 match event {
+                    Some(Event::Reasoning(text))=>{
+                        if !started {yield sse(self.chunk(json!({"role":"assistant"}),None));started=true;}
+                        yield sse(self.chunk(json!({"reasoning_content":text}),None));
+                    }
                     Some(Event::Text(text))=>{
                         if self.chat && !started {
                             started=true;
@@ -199,8 +203,10 @@ impl Completion {
     async fn collect(self, mut ticket: Ticket) -> Response {
         let mut text = String::new();
         let mut tool_calls = None;
+        let mut reasoning = String::new();
         while let Some(event) = ticket.rx.recv().await {
             match event {
+                Event::Reasoning(part) => reasoning.push_str(&part),
                 Event::Text(part) => text.push_str(&part),
                 Event::Calls(calls) => tool_calls = Some(calls),
                 Event::Error(status, msg) => return failure(status, msg),
@@ -221,6 +227,9 @@ impl Completion {
                             }
                             None => json!({"role":"assistant","content":text}),
                         };
+                        if !reasoning.is_empty() {
+                            choice["message"]["reasoning_content"] = json!(reasoning);
+                        }
                     } else {
                         choice["text"] = json!(text);
                     }
@@ -325,6 +334,11 @@ async fn openapi() -> Json<Value> {
             "type":"object","required":["model",input],"properties":{"model":{"type":"string"},input:schema,
             "stream":{"type":"boolean"},"max_tokens":{"type":"integer","minimum":1}}
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
+        if input == "messages" {
+            paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+                ["enable_thinking"] =
+                json!({"type":"boolean","default":false,"description":"Qwen chat only"});
+        }
     }
     Json(
         json!({"openapi":"3.1.0","info":{"title":"Inference API","version":env!("CARGO_PKG_VERSION")},"paths":paths}),

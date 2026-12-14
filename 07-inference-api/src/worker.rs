@@ -199,6 +199,16 @@ impl Backend for Worker {
             last = tokio::time::Instant::now();
             first.get_or_insert(last);
             generated += 1;
+            if old != 0 && matches!(&bytes[old..], b"<think>" | b"</think>") {
+                // Flush an incomplete character on its original side of the boundary.
+                let partial = String::from_utf8_lossy(&bytes[..old]).into_owned();
+                bytes.drain(..old);
+                if !job.emit(Event::Text(partial)).await {
+                    socket.write_u32_le(0).await?;
+                    disconnected = true;
+                    break true;
+                }
+            }
             // A single UTF-8 character may span several vocabulary entries.
             let end = match std::str::from_utf8(&bytes) {
                 Err(e) if e.error_len().is_none() => e.valid_up_to(),

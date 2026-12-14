@@ -181,6 +181,68 @@ async fn queue_heartbeats_and_disconnect() {
     assert!(q.submit(vec![1; 128], 1).is_some());
 }
 
+struct ThinkingBackend(bool);
+
+impl scheduler::Backend for ThinkingBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        assert!(
+            job.input
+                .ends_with(&[0x80000000u32 | 248068, 0].map(u32::to_le_bytes).concat())
+        );
+        job.emit(Event::Text("<tool_call>private".into())).await;
+        if self.0 {
+            job.emit(Event::Text("</think>".into())).await;
+            job.emit(Event::Text("answer".into())).await;
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 0,
+            prompt: 20,
+            generated: if self.0 { 3 } else { 1 },
+            length: !self.0,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn reasoning_is_separate_before_tool_parsing() {
+    for stream in [false, true] {
+        for answer in [false, true] {
+            let queue = Queue::new(1, 4096);
+            tokio::spawn(queue.clone().run(ThinkingBackend(answer)));
+            let app = App {
+                queue,
+                model: "test",
+                adapter: &qwen::Qwen,
+            };
+            let request = serde_json::from_value(json!({
+                "model":"test","messages":[{"role":"user","content":"hi"}],
+                "tools":[{"type":"function","function":{"name":"lookup"}}],
+                "stream":stream,"enable_thinking":true
+            }))
+            .unwrap();
+            let response = generate::<true>(State(app), Ok(Json(request))).await;
+            assert_eq!(
+                response.status().as_u16(),
+                if stream || answer { 200 } else { 502 }
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            if answer || stream {
+                assert!(body.contains(r#""reasoning_content":"<tool_call>private""#));
+            }
+            assert!(!body.contains(r#""content":"<tool_call>"#));
+            assert_eq!(body.contains(r#""content":"answer""#), answer);
+            assert_eq!(body.contains("reasoning ended without"), !answer);
+        }
+    }
+}
+
 struct Scripted {
     attempts: u8,
     fail_again: bool,

@@ -176,10 +176,16 @@ impl Adapter for Qwen {
                 return Err("missing tool results");
             }
             p.start("assistant");
-            for id in [248068, 271, 248069, 271] {
-                p.token(id);
+            p.token(248068);
+            if !request.enable_thinking {
+                for id in [271, 248069, 271] {
+                    p.token(id);
+                }
             }
         } else {
+            if request.enable_thinking {
+                return Err("thinking requires Qwen chat");
+            }
             if request.messages.is_some()
                 || request.tools.is_some()
                 || request.tool_choice.is_some()
@@ -194,6 +200,7 @@ impl Adapter for Qwen {
         p.0.extend(0u32.to_le_bytes());
         p.0.shrink_to_fit();
         Ok(Prepared {
+            thinking: chat.then_some(request.enable_thinking),
             input: p.0,
             names,
             limit,

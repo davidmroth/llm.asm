@@ -33,6 +33,9 @@ pub struct PlainText;
 
 impl Adapter for PlainText {
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
+        if request.enable_thinking {
+            return Err("thinking requires Qwen chat");
+        }
         let limit = request.greedy_limit()?;
         if request.tools.as_ref().is_some_and(|t| !t.is_empty()) || request.tool_choice.is_some() {
             return Err("this model does not support tools");
@@ -63,6 +66,7 @@ impl Adapter for PlainText {
             _ => return Err("expected a nonempty prompt or chat messages for this endpoint"),
         };
         Ok(Prepared {
+            thinking: None,
             input,
             limit,
             names: vec![],
@@ -91,6 +95,8 @@ impl Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    #[serde(default)]
+    pub enable_thinking: bool,
     pub model: String,
     pub prompt: Option<String>,
     pub messages: Option<Vec<Message>>,
@@ -143,6 +149,7 @@ pub struct Tool {
 }
 
 pub struct Prepared {
+    pub thinking: Option<bool>,
     pub input: Vec<u8>,
     pub names: Vec<String>,
     pub limit: u32,
