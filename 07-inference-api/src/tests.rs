@@ -30,25 +30,40 @@ async fn model_discovery_reports_adapter_capabilities() {
 
 #[tokio::test(start_paused = true)]
 async fn dashboard_bounds_history_and_excludes_content() {
-    let queue = Queue::new(1, 256);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    let queue = Queue::open(1, 256, &db).unwrap();
+    let worker = tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
+    for _ in 0..1_001 {
+        let mut ticket = queue.submit(b"private input".to_vec(), 2).unwrap();
+        while ticket.rx.recv().await.is_some() {}
+    }
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    drop(queue);
+    let queue = Queue::open(1, 256, &db).unwrap();
     let app = App {
         queue: queue.clone(),
         model: "mock",
         adapter: &model::PlainText,
     };
-    tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
-    for _ in 0..61 {
-        let mut ticket = queue.submit(b"private input".to_vec(), 2).unwrap();
-        while ticket.rx.recv().await.is_some() {}
-    }
-    let Json(snapshot) = dashboard::data(State(app)).await;
+    let Json(snapshot) = dashboard::data(State(app.clone()), axum::extract::Query::default()).await;
+    assert_eq!(queue.submit(vec![], 2).unwrap().id, 1_002);
     let rows = snapshot["history"].as_array().unwrap();
-    assert_eq!(rows.len(), 60);
-    assert_eq!(rows[0]["id"], 2);
-    assert_eq!(rows[59]["generated"], 2);
-    assert_eq!(rows[59]["status"], "ok");
-    assert_eq!(snapshot["stats"]["finished"], 61);
-    assert_eq!(snapshot["view"]["requests"].as_array().unwrap().len(), 60);
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0]["id"], 990);
+    assert_eq!(rows[11]["id"], 1_001);
+    assert_eq!(rows[11]["generated"], 2);
+    assert_eq!(rows[11]["status"], "ok");
+    assert_eq!(snapshot["view"]["filter_counts"]["all"], 1_000);
+    assert_eq!(snapshot["view"]["pages"], 84);
+    let query = axum::extract::Query::try_from_uri(&"/?page=999".parse().unwrap()).unwrap();
+    let Json(last) = dashboard::data(State(app), query).await;
+    assert_eq!(last["view"]["page"], 84);
+    assert_eq!(last["view"]["requests"].as_array().unwrap().len(), 4);
+    assert_eq!(last["history"][0]["id"], 2);
+    assert_eq!(snapshot["stats"]["finished"], 1_001);
+    assert_eq!(snapshot["view"]["requests"].as_array().unwrap().len(), 12);
     assert_eq!(snapshot["view"]["service"]["primary_display"], "100%");
     assert_eq!(snapshot["view"]["banner"]["code"], "ready");
     assert!(!snapshot.to_string().contains("private input"));
@@ -97,7 +112,12 @@ async fn dashboard_view_computes_percentages_deltas_and_classifications() {
         model: "mock",
         adapter: &qwen::Qwen,
     };
-    let Json(snapshot) = dashboard::data(State(app)).await;
+    let query = axum::extract::Query::try_from_uri(&"/?filter=cold".parse().unwrap()).unwrap();
+    let Json(cold) = dashboard::data(State(app.clone()), query).await;
+    assert_eq!(cold["view"]["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(cold["history"][0]["id"], 1);
+    assert_eq!(cold["view"]["filter_counts"]["hits"], 2);
+    let Json(snapshot) = dashboard::data(State(app), axum::extract::Query::default()).await;
     let view = &snapshot["view"];
     assert_eq!(view["context_label"], "512k ctx");
     assert_eq!(view["banner"]["icon"], "ok");

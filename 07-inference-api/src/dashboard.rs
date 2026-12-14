@@ -57,7 +57,10 @@ async fn gpu() -> Value {
     value
 }
 
-pub async fn data(State(app): State<App>) -> Json<Value> {
+pub async fn data(
+    State(app): State<App>,
+    axum::extract::Query(query): axum::extract::Query<view::PageQuery>,
+) -> Json<Value> {
     let gpu = if app.model == "mock" {
         Value::Null
     } else {
@@ -67,13 +70,14 @@ pub async fn data(State(app): State<App>) -> Json<Value> {
     let stats = app.queue.stats();
     let queue = app.queue.snapshot();
     let history = app.queue.history();
-    let overview = view::build(
+    let (overview, history) = view::build(
         ready,
         app.adapter.context_limit(),
         &stats,
         &queue,
         &history,
         &gpu,
+        query,
     );
     Json(json!({
         "model": app.model,

@@ -412,7 +412,7 @@ footer { margin-top: 18px; }
   </section>
 
   <footer>
-    <span>Last 60 requests in memory · No prompts or responses stored · Auto-refreshes every 2s</span>
+    <span>Last 1,000 finished requests · No prompts or responses stored · Auto-refreshes every 2s</span>
     <a href="/metrics" class="inline-icon" id="metrics-link">Raw metrics</a>
   </footer>
 </main>
@@ -482,11 +482,11 @@ footer { margin-top: 18px; }
   };
 
   const FILTERS = [
-    { key: 'all', icon: 'list', label: 'All', match: () => true },
-    { key: 'hits', icon: 'bolt', label: 'Cache hits', match: r => r.is_cache_hit },
-    { key: 'cold', icon: 'cold', label: 'Cold', match: r => !r.is_cache_hit },
-    { key: 'tools', icon: 'tool', label: 'With tools', match: r => r.has_tools },
-    { key: 'issues', icon: 'warning', label: 'Issues', match: r => r.is_issue }
+    { key: 'all', icon: 'list', label: 'All' },
+    { key: 'hits', icon: 'bolt', label: 'Cache hits' },
+    { key: 'cold', icon: 'cold', label: 'Cold' },
+    { key: 'tools', icon: 'tool', label: 'With tools' },
+    { key: 'issues', icon: 'warning', label: 'Issues' }
   ];
 
   const COLUMNS = [
@@ -502,11 +502,9 @@ footer { margin-top: 18px; }
 
   const el = id => document.getElementById(id);
   const expandedIds = new Set();
-  let activeFilter = 'all';
-  let showAllRows = false;
   let showRaw = false;
   let paused = false;
-  let busy = false;
+  let requestId = 0;
   let timer = null;
   let lastUpdated = '';
   let latestSnapshot = null;
@@ -692,7 +690,7 @@ footer { margin-top: 18px; }
     return box;
   }
 
-  function renderFilterBar(counts, total) {
+  function renderFilterBar({filter: activeFilter, filter_counts: counts, page, pages}) {
     el('filters').replaceChildren(
       ...FILTERS.map(f => {
         const btn = make('button');
@@ -703,28 +701,21 @@ footer { margin-top: 18px; }
           document.createTextNode(f.label),
           make('span', 'count-tag', String(counts[f.key] ?? 0))
         );
-        btn.onclick = () => {
-          activeFilter = f.key;
-          if (latestSnapshot) render(latestSnapshot);
-        };
+        btn.onclick = () => poll(1, f.key);
         return btn;
       })
     );
+    const nav = (label, target) => {
+      const button = make('button', '', label);
+      button.type = 'button';
+      button.disabled = target === page || target < 1 || target > pages;
+      button.onclick = () => poll(target, activeFilter);
+      return button;
+    };
     el('window-options').replaceChildren(
-      ...[
-        { all: false, label: 'Latest 12' },
-        { all: true, label: `All (${total})` }
-      ].map(opt => {
-        const btn = make('button');
-        btn.type = 'button';
-        btn.setAttribute('aria-pressed', String(showAllRows === opt.all));
-        btn.append(icon('list', true), document.createTextNode(opt.label));
-        btn.onclick = () => {
-          showAllRows = opt.all;
-          if (latestSnapshot) render(latestSnapshot);
-        };
-        return btn;
-      })
+      nav('Latest', 1), nav('Previous', page - 1),
+      make('span', '', `${page} / ${pages}`),
+      nav('Next', page + 1), nav('Oldest', pages)
     );
   }
 
@@ -891,32 +882,29 @@ footer { margin-top: 18px; }
   }
 
   function renderRequests(view) {
-    renderFilterBar(view.filter_counts, view.requests.length);
+    renderFilterBar(view);
+    const {filter: activeFilter, requests: visible, filter_counts: counts} = view;
     const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
-    const matching = view.requests.filter(active.match);
-    const visible = showAllRows ? matching : matching.slice(0, 12);
+    const start = (view.page - 1) * view.page_size;
     el('rows').replaceChildren(...visible.flatMap(createRequestRows));
-    el('filter-status').textContent = view.requests.length === 0
+    el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
-      : `Showing ${visible.length} of ${matching.length} matching (${active.label.toLowerCase()}) · click row for raw values`;
+      : `${visible.length ? `${start + 1}-${start + visible.length}` : 0} of ${counts[activeFilter]} (${active.label.toLowerCase()}) · click row for raw values`;
     const empty = el('empty');
     empty.hidden = visible.length > 0;
     if (!empty.hidden) {
       empty.replaceChildren(
         icon('inbox'),
         document.createTextNode(
-          view.requests.length === 0
+          counts.all === 0
             ? 'Waiting for completed requests'
             : `No requests match "${active.label}"`
         )
       );
-      if (view.requests.length > 0 && activeFilter !== 'all') {
+      if (counts.all > 0 && activeFilter !== 'all') {
         const reset = make('button', '', 'Show all');
         reset.type = 'button';
-        reset.onclick = () => {
-          activeFilter = 'all';
-          render(latestSnapshot);
-        };
+        reset.onclick = () => poll(1, 'all');
         empty.append(reset);
       }
     }
@@ -982,7 +970,7 @@ footer { margin-top: 18px; }
     if (!data) return;
     el('activity').hidden = !data.samples;
     el('learning').style.display = data.samples ? '' : 'none';
-    el('anchor-samples').textContent = `${data.samples.toLocaleString()} completed prefills since startup`;
+    el('anchor-samples').textContent = `${data.samples.toLocaleString()} completed prefills total`;
     if (!data.uncached) {
       el('policies').replaceChildren(make('small', '', 'Waiting for a completed prefill.'));
       return;
@@ -1033,19 +1021,25 @@ footer { margin-top: 18px; }
     renderRequests(view);
   }
 
-  async function poll() {
-    if (paused || busy) return;
-    busy = true;
+  async function poll(page = latestSnapshot?.view.page ?? 1, filter = latestSnapshot?.view.filter ?? 'all') {
+    clearTimeout(timer);
+    const id = ++requestId;
+    if (page !== latestSnapshot?.view.page || filter !== latestSnapshot?.view.filter) {
+      el('filter-status').textContent = 'Loading requests...';
+    }
     try {
-      const res = await fetch('/dashboard/data', {
+      const res = await fetch(`/dashboard/data?${new URLSearchParams({page, filter})}`, {
         cache: 'no-store',
         signal: AbortSignal.timeout(6000)
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const snapshot = await res.json();
+      if (id !== requestId) return;
       lastUpdated = new Date().toLocaleTimeString();
-      if (!paused) render(snapshot);
+      render(snapshot);
     } catch (err) {
+      if (id !== requestId) return;
+      el('filter-status').textContent = 'Could not refresh requests';
       const pill = el('status');
       pill.dataset.tone = 'warning';
       pill.replaceChildren(
@@ -1053,8 +1047,7 @@ footer { margin-top: 18px; }
         document.createTextNode(`Disconnected · ${err.message}`)
       );
     } finally {
-      busy = false;
-      if (!paused) timer = setTimeout(poll, 2000);
+      if (id === requestId && !paused) timer = setTimeout(poll, 2000);
     }
   }
 
@@ -1066,6 +1059,7 @@ footer { margin-top: 18px; }
 
   el('pause').onclick = () => {
     paused = !paused;
+    requestId++;
     clearTimeout(timer);
     syncControlButtons();
     if (paused && latestSnapshot) renderBanner(latestSnapshot.view.banner);

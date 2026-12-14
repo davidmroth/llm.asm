@@ -221,8 +221,10 @@ struct Entry {
     cancelled: Arc<AtomicBool>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct State {
+    #[serde(skip)]
+    db: Option<rusqlite::Connection>,
     comparison: Option<crate::anchors::Comparison>,
     history: VecDeque<serde_json::Value>,
     tool_errors: u64,
@@ -241,8 +243,11 @@ struct State {
     calls: u64,
     corrections: u64,
     client_errors: u64,
+    #[serde(skip)]
     pending: VecDeque<Job>,
+    #[serde(skip)]
     bytes: usize,
+    #[serde(skip)]
     active: Option<Entry>,
     next: u64,
     finished: u64,
@@ -250,6 +255,25 @@ struct State {
     interrupted: u64,
     cancelled: u64,
     restarts: u64,
+}
+
+impl State {
+    fn save(&self) {
+        if let Some(db) = &self.db {
+            let result = serde_json::to_string(self)
+                .map_err(std::io::Error::other)
+                .and_then(|snapshot| {
+                    db.execute(
+                        "INSERT OR REPLACE INTO dashboard VALUES (1, ?1)",
+                        [snapshot],
+                    )
+                    .map_err(std::io::Error::other)
+                });
+            if let Err(err) = result {
+                eprintln!("dashboard persistence failed: {err}");
+            }
+        }
+    }
 }
 
 pub struct Queue {
@@ -273,6 +297,35 @@ impl Drop for Ticket {
 }
 
 impl Queue {
+    pub fn open(
+        capacity: usize,
+        memory: usize,
+        path: &std::path::Path,
+    ) -> std::io::Result<Arc<Self>> {
+        use rusqlite::OptionalExtension;
+        use std::io::Error;
+        let db = rusqlite::Connection::open(path).map_err(Error::other)?;
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS dashboard (id INTEGER PRIMARY KEY CHECK(id=1), snapshot TEXT NOT NULL)",
+            [],
+        ).map_err(Error::other)?;
+        let snapshot: Option<String> = db
+            .query_row("SELECT snapshot FROM dashboard WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(Error::other)?;
+        let mut state: State = snapshot
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        state.db = Some(db);
+        let queue = Self::new(capacity, memory);
+        *queue.state.lock().unwrap() = state;
+        Ok(queue)
+    }
+
     pub fn new(capacity: usize, memory: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
@@ -355,6 +408,7 @@ impl Queue {
             return false;
         }
         s.cancelled += 1;
+        s.save();
         true
     }
 
@@ -372,7 +426,9 @@ impl Queue {
     }
 
     pub fn client_error(&self) {
-        self.state.lock().unwrap().client_errors += 1;
+        let mut s = self.state.lock().unwrap();
+        s.client_errors += 1;
+        s.save();
     }
 
     pub fn history(&self) -> VecDeque<serde_json::Value> {
@@ -429,7 +485,9 @@ impl Queue {
             eprintln!("worker restart failed: {e}");
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        self.state.lock().unwrap().restarts += 1;
+        let mut s = self.state.lock().unwrap();
+        s.restarts += 1;
+        s.save();
         self.ready.store(true, Ordering::Relaxed);
     }
 
@@ -472,7 +530,7 @@ impl Queue {
                 s.calls += t.calls;
                 s.tool_batches += u64::from(t.calls > 0);
                 s.tool_errors += u64::from(t.tool_error);
-                if s.history.len() == 60 {
+                if s.history.len() == 1_000 {
                     s.history.pop_front();
                 }
                 let status = if result.is_err() || t.failed {
@@ -500,6 +558,7 @@ impl Queue {
                     s.first_ms += ms;
                     s.first_count += 1;
                 }
+                s.save();
             }
             eprintln!(
                 "request={} queue_ms={queue_ms} worker_ms={worker_ms} first_output_ms={:?} prompt={} cached={} generated={} calls={}",

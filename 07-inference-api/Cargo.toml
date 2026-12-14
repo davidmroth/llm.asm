@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 async-stream = "0.3"
 blake3 = { version = "1", features = ["serde"] }
 rmp-serde = "1"

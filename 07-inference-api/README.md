@@ -110,10 +110,20 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 ## Prefix reuse and telemetry
 
 Open `/dashboard` in a browser on the same host and port as the API.
-It polls `/dashboard/data` every two seconds and shows the last 60 finished
-jobs in memory, with the latest 12 in the table. Both routes use the same
+It polls `/dashboard/data` every two seconds and shows the last 1,000 finished
+jobs, loading 12 rows per page on demand. `/dashboard/data?page=1&filter=all`
+starts with the newest page. Filters (`all`, `hits`, `cold`, `tools`, `issues`)
+apply before pagination. `history` and `view.requests` contain only that page;
+charts and filter counts use the full retained window. Both routes use the same
 optional bearer authentication as the API. No external assets or analytics.
 GPU data requires `nvidia-smi` on the server. Unavailable values show a dash.
+
+SQLite stores the last 1,000 finished jobs' metrics, cumulative counters and
+anchor comparisons in `dashboard.sqlite` (`dashboard-mock.sqlite` for mock)
+in the working directory. Set `DASHBOARD_DB` to a stable writable path per
+server instance, or `:memory:` for temporary runs. No prompts, responses,
+queued jobs or live GPU readings are saved. Startup fails if the database
+cannot be opened or decoded; later write failures are logged.
 
 Prefill speed counts uncached tokens through the worker's first generated
 token, including setup. Generation speed measures subsequent tokens only.

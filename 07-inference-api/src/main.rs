@@ -362,10 +362,18 @@ fn setting(name: &str, default: usize) -> io::Result<usize> {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let queue = Queue::new(
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let default_db = if matches!(args.as_slice(), [arg] if arg == "--mock") {
+        "dashboard-mock.sqlite"
+    } else {
+        "dashboard.sqlite"
+    };
+    let db = env::var_os("DASHBOARD_DB").unwrap_or_else(|| default_db.into());
+    let queue = Queue::open(
         setting("QUEUE_CAPACITY", 256)?,
         setting("QUEUE_BYTES", 4 * 1024 * 1024 * 1024)?,
-    );
+        std::path::Path::new(&db),
+    )?;
     let port =
         u16::try_from(setting("PORT", 8080)?).map_err(|_| io::Error::other("invalid PORT"))?;
     let bind = env::var("BIND_ADDR")
@@ -387,7 +395,6 @@ async fn main() -> io::Result<()> {
         }
     };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    let args: Vec<_> = env::args_os().skip(1).collect();
     let (model, adapter): (&str, &'static dyn model::Adapter) = match args.as_slice() {
         [arg] if arg == "--mock" => {
             let delay = Duration::from_millis(setting("MOCK_DELAY_MS", 10)? as u64);

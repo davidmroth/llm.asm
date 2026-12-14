@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 
@@ -165,8 +165,42 @@ pub struct FilterCounts {
     pub issues: usize,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct PageQuery {
+    page: usize,
+    filter: Filter,
+}
+
+#[derive(Default, Deserialize, Serialize, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Filter {
+    #[default]
+    All,
+    Hits,
+    Cold,
+    Tools,
+    Issues,
+}
+
+impl Filter {
+    fn matches(self, s: &Sample) -> bool {
+        match self {
+            Self::All => true,
+            Self::Hits => s.cached > 0,
+            Self::Cold => s.cached == 0,
+            Self::Tools => s.calls > 0,
+            Self::Issues => s.status != "ok",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DashboardView {
+    filter: Filter,
+    page: usize,
+    pages: usize,
+    page_size: usize,
     pub banner: ServiceBanner,
     pub context_limit: Option<u32>,
     pub context_label: Option<String>,
@@ -236,41 +270,59 @@ impl Sample {
     }
 }
 
-pub fn build(
+pub fn build<'a>(
     ready: bool,
     context_limit: Option<u32>,
     stats: &Value,
     queue: &Value,
-    history: &VecDeque<Value>,
+    history: &'a VecDeque<Value>,
     gpu: &Value,
-) -> DashboardView {
+    query: PageQuery,
+) -> (DashboardView, Vec<&'a Value>) {
+    const PAGE_SIZE: usize = 12;
     let samples: Vec<Sample> = history.iter().map(Sample::from_value).collect();
     let busy = stats["busy"].as_bool().unwrap_or(false);
     let active = queue["active"].as_u64();
-    let requests = build_requests(&samples, context_limit);
-    let filter_counts = count_filters(&requests);
+    let matching: Vec<_> = (0..samples.len())
+        .rev()
+        .filter(|&i| query.filter.matches(&samples[i]))
+        .collect();
+    let pages = matching.len().div_ceil(PAGE_SIZE).max(1);
+    let page = query.page.clamp(1, pages);
+    let start = (page - 1) * PAGE_SIZE;
+    let indices = &matching[start..matching.len().min(start + PAGE_SIZE)];
+    let requests = build_requests(&samples, context_limit, indices);
+    let rows = indices.iter().rev().map(|&i| &history[i]).collect();
     let context_label = context_limit.map(|c| format!("{}k ctx", c / 1024));
-    DashboardView {
-        banner: classify_banner(ready, busy, active),
-        context_limit,
-        context_label,
-        trends: build_trends(&samples, stats),
-        gpu: build_gpu_card(gpu),
-        queue: build_queue_card(queue, stats),
-        cache: build_cache_card(stats, &samples),
-        service: build_service_card(stats),
-        filter_counts,
-        requests,
-    }
+    (
+        DashboardView {
+            page,
+            pages,
+            page_size: PAGE_SIZE,
+            filter: query.filter,
+            banner: classify_banner(ready, busy, active),
+            context_limit,
+            context_label,
+            trends: build_trends(&samples, stats),
+            gpu: build_gpu_card(gpu),
+            queue: build_queue_card(queue, stats),
+            cache: build_cache_card(stats, &samples),
+            service: build_service_card(stats),
+            filter_counts: count_filters(&samples),
+            requests,
+        },
+        rows,
+    )
 }
 
-fn count_filters(requests: &[RequestRowView]) -> FilterCounts {
+fn count_filters(requests: &[Sample]) -> FilterCounts {
+    let count = |filter: Filter| requests.iter().filter(|s| filter.matches(s)).count();
     FilterCounts {
         all: requests.len(),
-        hits: requests.iter().filter(|r| r.is_cache_hit).count(),
-        cold: requests.iter().filter(|r| !r.is_cache_hit).count(),
-        tools: requests.iter().filter(|r| r.has_tools).count(),
-        issues: requests.iter().filter(|r| r.is_issue).count(),
+        hits: count(Filter::Hits),
+        cold: count(Filter::Cold),
+        tools: count(Filter::Tools),
+        issues: count(Filter::Issues),
     }
 }
 
@@ -700,7 +752,7 @@ fn build_cache_card(stats: &Value, samples: &[Sample]) -> SummaryCard {
     SummaryCard {
         icon: "layers",
         title: "Prefix cache".into(),
-        badge: Some("Since startup".into()),
+        badge: Some("All time".into()),
         tone: reuse.map_or(Tone::Neutral, reuse_tone),
         primary_pct: reuse,
         primary_display: reuse.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -785,7 +837,7 @@ fn build_service_card(stats: &Value) -> SummaryCard {
     SummaryCard {
         icon: "shield",
         title: "Service & tools".into(),
-        badge: Some("Since startup".into()),
+        badge: Some("All time".into()),
         tone,
         primary_pct: ok_pct,
         primary_display: ok_pct.map_or_else(|| "—".into(), |p| fmt_pct(p, 1)),
@@ -855,7 +907,11 @@ fn build_service_metrics(stats: &Value, ok: u64) -> Vec<BarMetric> {
     ]
 }
 
-fn build_requests(samples: &[Sample], context_limit: Option<u32>) -> Vec<RequestRowView> {
+fn build_requests(
+    samples: &[Sample],
+    context_limit: Option<u32>,
+    indices: &[usize],
+) -> Vec<RequestRowView> {
     let (ttft_med, ttft_count) = median(samples.iter().filter_map(Sample::first_token_ms));
     let (gen_med, gen_count) = median(samples.iter().filter_map(Sample::decode_tps));
     let gen_peak = peak(samples.iter().filter_map(Sample::decode_tps));
@@ -864,12 +920,11 @@ fn build_requests(samples: &[Sample], context_limit: Option<u32>) -> Vec<Request
         .map(|s| s.prompt + s.generated)
         .max()
         .unwrap_or(0);
-    samples
+    indices
         .iter()
-        .rev()
-        .map(|s| {
+        .map(|&i| {
             build_request_row(
-                s,
+                &samples[i],
                 context_limit,
                 max_tokens,
                 (ttft_med, ttft_count),

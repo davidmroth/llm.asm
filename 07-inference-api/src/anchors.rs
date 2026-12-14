@@ -113,14 +113,14 @@ pub struct Report {
     inventory: Vec<InventoryRow>,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct InventoryRow {
     depth: usize,
     recovered: u64,
     expires: u64,
 }
 
-#[derive(Default, Clone, serde::Serialize)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Comparison {
     recent: VecDeque<(usize, usize, usize)>,
     armed: u64,
@@ -134,7 +134,7 @@ pub struct Comparison {
     terminal: Policy,
 }
 
-#[derive(Default, Clone, serde::Serialize)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Policy {
     recovered: u64,
     written: u64,
