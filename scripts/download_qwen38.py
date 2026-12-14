@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 import subprocess
 from urllib.parse import quote
@@ -68,6 +70,7 @@ if __name__ == "__main__":
     api = f"{HOST}/api/models/Qwen/{MODEL}?blobs=true"
     snapshot = json.loads(subprocess.check_output(CURL + ["-H", "@-", api], input=headers))
     print("Revision", snapshot["sha"])
-    for item in snapshot["siblings"]:
-        download(item, snapshot["sha"], headers)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(partial(download, revision=snapshot["sha"], headers=headers),
+                      snapshot["siblings"]))
     print("Verified", len(snapshot["siblings"]), "files in", ROOT)
