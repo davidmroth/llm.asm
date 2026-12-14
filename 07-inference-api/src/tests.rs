@@ -2,6 +2,32 @@ use super::*;
 use http_body_util::BodyExt;
 use model::Adapter;
 
+#[tokio::test]
+async fn model_discovery_reports_adapter_capabilities() {
+    let adapters: [(&str, &dyn Adapter, bool); 2] = [
+        ("mock", &model::PlainText, false),
+        (qwen::MODEL, &qwen::Qwen, true),
+    ];
+    for (name, adapter, tools) in adapters {
+        let app = App {
+            queue: Queue::new(1, 256),
+            model: name,
+            adapter,
+        };
+        let Json(list) = models(State(app.clone())).await;
+        let response = one_model(State(app), Path(name.to_owned())).await;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list["data"][0], detail);
+        assert_eq!(detail["input_modalities"], json!(["text"]));
+        assert_eq!(detail["output_modalities"], json!(["text"]));
+        assert_eq!(
+            detail["capabilities"],
+            json!({"vision":false,"tool_calling":tools,"streaming":true})
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn dashboard_bounds_history_and_excludes_content() {
     let queue = Queue::new(1, 256);

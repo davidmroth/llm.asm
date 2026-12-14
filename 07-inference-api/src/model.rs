@@ -2,6 +2,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub trait Adapter: Sync {
+    fn supports_tools(&self) -> bool {
+        false
+    }
     fn context_limit(&self) -> Option<u32> {
         None
     }

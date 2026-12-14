@@ -57,6 +57,12 @@ print(reply.choices[0].message.content)
 ```
 
 Use Chat Completions, not Responses. Send the complete history each turn.
+`GET /v1/models` and `GET /v1/models/{name}` extend OpenAI model metadata
+with `input_modalities` and `output_modalities` (both `["text"]`) and a
+`capabilities` object. Both backends report `vision: false` and
+`streaming: true`. `tool_calling` is true for Qwen and false for the mock.
+Clients should keep screenshot image data out of model requests.
+
 Text and function tools (`tool_choice` auto or none) are supported. Validate
 arguments and authorize calls in the client; the server never executes them.
 Append the assistant message and a tool message with the matching

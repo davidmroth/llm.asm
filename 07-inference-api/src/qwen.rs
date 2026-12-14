@@ -56,6 +56,10 @@ impl Prompt {
 }
 
 impl Adapter for Qwen {
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
     fn context_limit(&self) -> Option<u32> {
         Some(CONTEXT_TOKENS)
     }

@@ -45,7 +45,16 @@ fn failure(status: u16, message: &str) -> Response {
 }
 
 fn model(app: &App) -> Value {
-    json!({"object":"model","id":app.model,"created":0,"owned_by":"local"})
+    json!({
+        "object":"model","id":app.model,"created":0,"owned_by":"local",
+        "input_modalities":["text"],
+        "output_modalities":["text"],
+        "capabilities":{
+            "vision":false,
+            "tool_calling":app.adapter.supports_tools(),
+            "streaming":true
+        }
+    })
 }
 
 async fn models(State(app): State<App>) -> Json<Value> {
