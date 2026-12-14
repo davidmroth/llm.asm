@@ -232,6 +232,8 @@ struct State {
     errors: u64,
     queue_ms: u64,
     worker_ms: u64,
+    prefill_us: u64,
+    decode_us: u64,
     first_ms: u64,
     first_count: u64,
     calls: u64,
@@ -242,6 +244,8 @@ struct State {
     active: Option<Entry>,
     next: u64,
     finished: u64,
+    succeeded: u64,
+    interrupted: u64,
     cancelled: u64,
     restarts: u64,
 }
@@ -377,11 +381,13 @@ impl Queue {
         serde_json::json!({
             "pending":s.pending.len(), "queued_bytes":s.bytes, "busy":s.active.is_some(),
             "oldest_wait_seconds":s.pending.front().map_or(0, |j| j.entry.queued.elapsed().as_secs()),
-            "finished":s.finished, "cancelled":s.cancelled, "worker_restarts":s.restarts,
+            "finished":s.finished, "succeeded_total":s.succeeded,
+            "interrupted_total":s.interrupted, "cancelled":s.cancelled, "worker_restarts":s.restarts,
             "prompt_tokens_total":s.prompt,"cached_tokens_total":s.cached,
             "prefill_tokens_total":s.prompt-s.cached,"generated_tokens_total":s.generated,
             "prefix_hits_total":s.hits,"failed_total":s.errors,"http_4xx_total":s.client_errors,
             "queue_ms_total":s.queue_ms,"worker_ms_total":s.worker_ms,
+            "prefill_us_total":s.prefill_us,"decode_us_total":s.decode_us,
             "first_output_ms_sum":s.first_ms,"first_output_ms_count":s.first_count,
             "tool_calls_total":s.calls,"corrections_total":s.corrections,
             "tool_batches_total":s.tool_batches,"tool_errors_total":s.tool_errors
@@ -393,8 +399,10 @@ impl Queue {
         serde_json::json!({
             "active":s.active.as_ref().map(|a|a.id),
             "pending":s.pending.len(),
+            "capacity":self.capacity,
             "ids":s.pending.iter().map(|j|j.entry.id).collect::<Vec<_>>(),
             "queued_bytes":s.bytes,
+            "memory_limit":self.memory,
             "oldest_wait_seconds":s.pending.front().map_or(0, |j| j.entry.queued.elapsed().as_secs())
         })
     }
@@ -444,6 +452,8 @@ impl Queue {
                 s.finished += 1;
                 s.queue_ms += queue_ms;
                 s.worker_ms += worker_ms;
+                s.prefill_us += t.prefill_us;
+                s.decode_us += t.decode_us;
                 s.prompt += u64::from(t.prompt);
                 s.generated += u64::from(t.generated);
                 s.cached += u64::from(t.cached);
@@ -458,10 +468,12 @@ impl Queue {
                 let status = if result.is_err() || t.failed {
                     "error"
                 } else if t.complete {
+                    s.succeeded += 1;
                     "ok"
                 } else if job.cancelled() {
                     "cancelled"
                 } else {
+                    s.interrupted += 1;
                     "interrupted"
                 };
                 s.history.push_back(serde_json::json!({

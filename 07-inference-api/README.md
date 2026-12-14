@@ -111,7 +111,9 @@ GPU data requires `nvidia-smi` on the server. Unavailable values show a dash.
 
 Prefill speed counts uncached tokens through the worker's first generated
 token, including setup. Generation speed measures subsequent tokens only.
-Each chart headline shows its latest available sample. Estimated savings
+Each chart headline shows its latest available sample, normalized as a
+percentage or relative delta with exact raw counts on hover or row expansion.
+Estimated savings
 use the recent cold prefill rate for prompts of at least 1,024 tokens;
 they are not measured time savings. Tool formatting counts validated
 batches versus terminal parsing errors, not client-side execution results.

@@ -22,8 +22,76 @@ async fn dashboard_bounds_history_and_excludes_content() {
     assert_eq!(rows[59]["generated"], 2);
     assert_eq!(rows[59]["status"], "ok");
     assert_eq!(snapshot["stats"]["finished"], 61);
+    assert_eq!(snapshot["view"]["requests"].as_array().unwrap().len(), 60);
+    assert_eq!(snapshot["view"]["service"]["primary_display"], "100%");
+    assert_eq!(snapshot["view"]["banner"]["code"], "ready");
     assert!(!snapshot.to_string().contains("private input"));
     assert!(!snapshot.to_string().contains("Mock response"));
+}
+
+struct TelemetryBackend;
+impl scheduler::Backend for TelemetryBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        let cold = job.input == b"cold";
+        let prefill_ms = if cold { 8900 } else { 120 };
+        let decode_ms = if cold { 0 } else { 174 };
+        tokio::time::sleep(Duration::from_millis(prefill_ms)).await;
+        job.emit(Event::Text("ok".into())).await;
+        tokio::time::sleep(Duration::from_millis(decode_ms)).await;
+        job.timings(
+            Duration::from_millis(prefill_ms),
+            Duration::from_millis(decode_ms),
+            if cold { 0 } else { 20 },
+        );
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: if cold { 0 } else { 41_216 },
+            prompt: if cold { 40_884 } else { 41_399 },
+            generated: if cold { 110 } else { 20 },
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_view_computes_percentages_deltas_and_classifications() {
+    let queue = Queue::new(10, 1024);
+    tokio::spawn(queue.clone().run(TelemetryBackend));
+    for input in [&b"cold"[..], &b"warm"[..]] {
+        let mut ticket = queue.submit(input.to_vec(), 128).unwrap();
+        while ticket.rx.recv().await.is_some() {}
+    }
+    let app = App {
+        queue,
+        model: "mock",
+        adapter: &qwen::Qwen,
+    };
+    let Json(snapshot) = dashboard::data(State(app)).await;
+    let view = &snapshot["view"];
+    assert_eq!(view["trends"][0]["primary"], "99.6%");
+    assert_eq!(view["trends"][0]["delta"]["sentiment"], "positive");
+    assert_eq!(view["trends"][1]["delta"]["direction"], "down");
+    assert_eq!(view["trends"][1]["delta"]["sentiment"], "positive");
+    assert_eq!(view["cache"]["primary_display"], "50.1%");
+    assert_eq!(view["cache"]["metrics"][0]["display"], "50%");
+    assert!(view["cache"]["metrics"][1]["pct"].as_f64().unwrap() > 45.0);
+
+    let latest = &view["requests"][0];
+    assert_eq!(latest["id"], 2);
+    assert_eq!(latest["outcome"]["code"], "ok");
+    assert_eq!(latest["outcome"]["tone"], "healthy");
+    assert_eq!(latest["reuse_display"], "99.6%");
+    assert_eq!(latest["context_display"], "7.9%");
+    assert_eq!(latest["context_kind"], "of context");
+    let split_sum = latest["queue_pct"].as_f64().unwrap()
+        + latest["prefill_pct"].as_f64().unwrap()
+        + latest["decode_pct"].as_f64().unwrap();
+    assert!((split_sum - 100.0).abs() < 0.01);
 }
 
 #[tokio::test(start_paused = true)]

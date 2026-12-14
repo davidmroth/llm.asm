@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const MAX_INPUT: usize = 4 * 1024 * 1024;
+pub const CONTEXT_TOKENS: u32 = 524_288;
 pub const MODEL: &str = "qwen4-35b-a3b";
 
 pub struct Qwen;
@@ -55,9 +56,13 @@ impl Prompt {
 }
 
 impl Adapter for Qwen {
+    fn context_limit(&self) -> Option<u32> {
+        Some(CONTEXT_TOKENS)
+    }
+
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
         let limit = request.greedy_limit()?;
-        if !(1..524288).contains(&limit) {
+        if !(1..CONTEXT_TOKENS).contains(&limit) {
             return Err("invalid max_tokens");
         }
         let mut p = Prompt::default();

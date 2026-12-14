@@ -2,6 +2,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub trait Adapter: Sync {
+    fn context_limit(&self) -> Option<u32> {
+        None
+    }
     fn invalid_prefix(&self, _text: &str, _names: &[String]) -> bool {
         false
     }
