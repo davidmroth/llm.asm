@@ -46,7 +46,8 @@ fn failure(status: u16, message: &str) -> Response {
 }
 
 fn model(app: &App) -> Value {
-    json!({
+    let efforts = app.adapter.reasoning_efforts();
+    let mut metadata = json!({
         "object":"model","id":app.model,"created":0,"owned_by":"local",
         "input_modalities":["text"],
         "output_modalities":["text"],
@@ -54,9 +55,15 @@ fn model(app: &App) -> Value {
             "vision":false,
             "tool_calling":app.adapter.supports_tools(),
             "streaming":true,
-            "conversation_id":true
+            "conversation_id":true,
+            "reasoning":!efforts.is_empty()
         }
-    })
+    });
+    if let Some(default) = efforts.first() {
+        metadata["capabilities"]["reasoning_efforts"] = json!(efforts);
+        metadata["capabilities"]["default_reasoning_effort"] = json!(default);
+    }
+    metadata
 }
 
 async fn models(State(app): State<App>) -> Json<Value> {

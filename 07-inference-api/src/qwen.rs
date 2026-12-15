@@ -56,6 +56,10 @@ impl Prompt {
 }
 
 impl Adapter for Qwen {
+    fn reasoning_efforts(&self) -> &'static [Effort] {
+        &[Effort::Off, Effort::Low, Effort::High, Effort::Xhigh]
+    }
+
     fn supports_tools(&self) -> bool {
         true
     }

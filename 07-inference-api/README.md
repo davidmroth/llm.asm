@@ -72,6 +72,10 @@ with `input_modalities` and `output_modalities` (both `["text"]`) and a
 `streaming: true`, and `conversation_id: true`. `tool_calling` is true for
 Qwen and false for the mock. `conversation_id` means this API accepts the
 optional request field; it is not a conversation identifier.
+Qwen advertises `reasoning: true`, `reasoning_efforts: ["off", "low", "high", "xhigh"]`
+and `default_reasoning_effort: "off"` under `capabilities`. Populate the
+reasoning menu from this list and send the selected `reasoning_effort`
+on chat requests. Default omits the field. The mock reports `reasoning: false`.
 Clients should keep screenshot image data out of model requests.
 
 Text and function tools (`tool_choice` auto or none) are supported. Validate

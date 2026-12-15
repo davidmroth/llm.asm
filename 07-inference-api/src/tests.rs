@@ -21,10 +21,13 @@ async fn model_discovery_reports_adapter_capabilities() {
         assert_eq!(list["data"][0], detail);
         assert_eq!(detail["input_modalities"], json!(["text"]));
         assert_eq!(detail["output_modalities"], json!(["text"]));
-        assert_eq!(
-            detail["capabilities"],
-            json!({"vision":false,"tool_calling":tools,"streaming":true,"conversation_id":true})
-        );
+        let mut expected = json!({"vision":false,"tool_calling":tools,"streaming":true,
+            "conversation_id":true,"reasoning":name==qwen::MODEL});
+        if name == qwen::MODEL {
+            expected["reasoning_efforts"] = json!(["off", "low", "high", "xhigh"]);
+            expected["default_reasoning_effort"] = json!("off");
+        }
+        assert_eq!(detail["capabilities"], expected);
     }
 }
 

@@ -2,6 +2,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub trait Adapter: Sync {
+    fn reasoning_efforts(&self) -> &'static [Effort] {
+        &[]
+    }
     fn supports_tools(&self) -> bool {
         false
     }
