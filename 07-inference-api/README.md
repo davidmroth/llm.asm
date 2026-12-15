@@ -191,6 +191,11 @@ Recovery and simulated write volume both use total uncached input tokens
 as the denominator. Hover or show raw values for exact counts. Totals cover
 completed prefills since API startup, including separate correction passes.
 
+The CUDA worker sums prefill expert contributions in router rank order,
+independent of GPU scheduling. It reuses projection scratch space for
+`batch * top_k * hidden` FP32 values. Rebuild the worker to pick up this
+change; no API or model format changes are required.
+
 Use `PREFIX_CACHE=0` at API startup to bypass reuse, for example when clients
 should not be able to infer shared prefixes from timing or cached counts.
 This does not release the worker's reserved checkpoint buffers. Rebuild

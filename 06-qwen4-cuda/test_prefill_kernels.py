@@ -252,9 +252,10 @@ def test_expert_schedule():
     d_weights = alloc_upload(np.ones(total, dtype=np.float32))
     tasks = alloc_empty((1 + len(counts) + total // 32) * 16)
     tokens, weights = alloc_empty(total * 4), alloc_empty(total * 4)
+    original = alloc_empty(total * 4)
     launch(get_fn(mod_tc, "moe_bucket_tokens"), (1, 1, 1), (256, 1, 1), [
         d_ids, d_weights, tasks, tokens, weights, ctypes.c_uint32(total),
-        ctypes.c_uint32(1), ctypes.c_uint32(len(counts))
+        ctypes.c_uint32(1), ctypes.c_uint32(len(counts)), original
     ])
     expected = []
     start = 0
@@ -265,7 +266,8 @@ def test_expert_schedule():
     table = download(tasks, (1 + len(expected), 4), np.uint32)
     assert table[0, 0] == len(expected)
     np.testing.assert_array_equal(table[1:, :3], expected)
-    free_dptr(d_ids, d_weights, tasks, tokens, weights)
+    np.testing.assert_array_equal(np.sort(download(original, (total,), np.uint32)), np.arange(total))
+    free_dptr(d_ids, d_weights, tasks, tokens, weights, original)
     print("  [PASS] load-balanced expert schedule")
 
 
@@ -309,7 +311,8 @@ def test_moe_grouped_tc(hid=2048, inter=512):
     dact = alloc_empty(B * topk * inter * 4)
     daxq, daxm = alloc_blockmajor(B * topk, inter)
     dout = alloc_empty(B * hid * 4)
-    lib.cuMemsetD8_v2(dout, 0, B * hid * 4)
+    original = alloc_empty(B * topk * 4)
+    partials = alloc_empty(B * topk * hid * 4)
 
     fn_qr = get_fn(mod_tc, "quantize_q8_0_blockmajor")
     fn_bk = get_fn(mod_tc, "moe_bucket_tokens")
@@ -317,16 +320,22 @@ def test_moe_grouped_tc(hid=2048, inter=512):
     fn_dn = get_fn(mod_tc, "moe_down_grouped_tc")
 
     launch(fn_qr, ((nb_h + 3) // 4, B, 1), (32, 4, 1), [dx, dxq, dxm, ctypes.c_uint32(B), ctypes.c_uint32(nb_h), ctypes.c_float(0)])
-    launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp)])
+    launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp), original])
     launch(fn_gu, ((inter + 63) // 64, nexp + B * topk // 32, 1), (32, 4, 1), [
         dguq, dgus, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(inter), ctypes.c_uint32(nb_h), ctypes.c_uint32(B)
     ])
     launch(fn_qr, ((nb_i + 3) // 4, B * topk, 1), (32, 4, 1), [dact, daxq, daxm, ctypes.c_uint32(B * topk), ctypes.c_uint32(nb_i), ctypes.c_float(0)])
     launch(fn_dn, ((hid + 63) // 64, nexp + B * topk // 32, 1), (32, 4, 1), [
-        ddnq, ddns, daxq, daxm, doff, dtok, dsw, dout, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(B * topk)
+        ddnq, ddns, daxq, daxm, doff, original, dsw, partials, ctypes.c_uint32(hid), ctypes.c_uint32(nb_i), ctypes.c_uint32(B * topk)
+    ])
+    launch(get_fn(mod_tc, "sum_experts"), ((hid + 255) // 256, B, 1), (256, 1, 1), [
+        partials, dout, ctypes.c_uint32(hid), ctypes.c_uint32(topk)
     ])
 
     got = download(dout, (B, hid))
+    ordered = download(partials, (B, topk, hid))
+    np.testing.assert_array_equal(got, np.add.accumulate(ordered, axis=1)[:, -1])
+    free_dptr(original, partials)
     free_dptr(dx, deids, dew, dguq, dgus, ddnq, ddns, dxq, dxm, doff, dtok, dsw, dact, daxq, daxm, dout)
     err = float(np.max(np.abs(got - ref)))
     assert err < 1e-3, f"moe_grouped_tc err={err}"
@@ -614,10 +623,15 @@ def bench_prefill(B: int = 1024):
     doff, dtok, dsw = alloc_empty((257 + B * 8 // 32) * 16), alloc_empty(B * 8 * 4), alloc_empty(B * 8 * 4)
     dact = alloc_empty(B * 8 * 512 * 4)
     daxq, daxm = alloc_blockmajor(B * 8, 512)
-    launch(fn_bk, (1, 1, 1), (256, 1, 1), [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
-    ms_bk = bench_call(fn_bk, 1, 1, 256, 1, [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256)])
+    original = alloc_empty(B * 8 * 4)
+    partials = alloc_empty(B * 8 * 2048 * 4)
+    bucket_args = [deids, dew, doff, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(8), ctypes.c_uint32(256), original]
+    launch(fn_bk, (1, 1, 1), (256, 1, 1), bucket_args)
+    ms_bk = bench_call(fn_bk, 1, 1, 256, 1, bucket_args)
     ms_mgu = bench_call(fn_gu, 512 // 64, 256 + B * 8 // 32, 32, 4, [dwq, dws, dxq, dxm, doff, dtok, dact, ctypes.c_uint32(512), ctypes.c_uint32(64), ctypes.c_uint32(B)])
-    ms_mdn = bench_call(fn_dn, 2048 // 64, 256 + B * 8 // 32, 32, 4, [dwq, dws, daxq, daxm, doff, dtok, dsw, dy, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(B * 8)])
+    ms_mdn = bench_call(fn_dn, 2048 // 64, 256 + B * 8 // 32, 32, 4, [dwq, dws, daxq, daxm, doff, original, dsw, partials, ctypes.c_uint32(2048), ctypes.c_uint32(16), ctypes.c_uint32(B * 8)])
+    ms_mdn += bench_call(get_fn(mod_tc, "sum_experts"), 8, B, 256, 1, [partials, dy, ctypes.c_uint32(2048), ctypes.c_uint32(8)])
+    free_dptr(original, partials)
 
     # 3. DeltaNet chunk B=256
     dqkv = alloc_upload(np.zeros((B, 8192), dtype=np.float32))

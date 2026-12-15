@@ -105,6 +105,7 @@ kn_hc_up_mix_b:       db "hc_up_mix_q4", 0
 kn_gemm_q4_narrow:  db "gemm_q4_0_narrow", 0
 kn_moe_bucket:      db "moe_bucket_tokens", 0
 kn_moe_gu_tc:       db "moe_gate_up_grouped_tc", 0
+kn_sum:             db "sum_experts", 0
 kn_moe_dn_tc:       db "moe_down_grouped_tc", 0
 
 kn_rmsnorm_b:       db "rmsnorm_zero_centered_batched", 0
@@ -191,6 +192,7 @@ fn_hc_up_mix_b:       resq 1
 fn_gemm_q4_narrow:  resq 1
 fn_moe_bucket:      resq 1
 fn_moe_gu_tc:       resq 1
+fn_sum:             resq 1
 fn_moe_dn_tc:       resq 1
 
 fn_rmsnorm_b:       resq 1
@@ -1436,6 +1438,7 @@ qwen4_init:
     LOAD_Q4_FN kn_gemm_q4_narrow, fn_gemm_q4_narrow
     LOAD_Q4_FN kn_moe_bucket,    fn_moe_bucket
     LOAD_Q4_FN kn_moe_gu_tc,     fn_moe_gu_tc
+    LOAD_Q4_FN kn_sum, fn_sum
     LOAD_Q4_FN kn_moe_dn_tc,     fn_moe_dn_tc
 
     lea     rdi, [rel ptx_pf_mod]
@@ -1803,6 +1806,12 @@ qwen4_init:
     cmovb   rax, rcx
     mov     ecx, [rel g_cfg_topk]
     imul    ecx, [rel g_cfg_moe_inter]
+    shl     rcx, 2
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    ; Expert down reuses QKV after the gate activations have been quantized.
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, [rel g_cfg_hidden]
     shl     rcx, 2
     cmp     rax, rcx
     cmovb   rax, rcx
@@ -3798,7 +3807,7 @@ pf_run_moe_and_shared:
     mov     r9d, 5
     call    dispatch_kernel
 
-    ; moe_bucket_tokens(exp_ids, exp_w, tasks, tok_idx, sorted_w, B, topk, nexp)
+    ; Reuse dead router scores for sorted slot -> original token * topk + rank.
     mov     rax, [rel g_d_pf_exp_ids]
     mov     [rel g_kargs + 0], rax
     mov     rax, [rel g_d_pf_exp_w]
@@ -3815,12 +3824,14 @@ pf_run_moe_and_shared:
     mov     [rel g_kargs + 48], eax
     mov     eax, [rel g_cfg_nexp]
     mov     [rel g_kargs + 56], eax
+    mov     rax, [rel g_d_pf_router]
+    mov     [rel g_kargs + 64], rax
     mov     rdi, [rel fn_moe_bucket]
     mov     esi, 1
     mov     edx, 1
     mov     ecx, 256
     mov     r8d, 1
-    mov     r9d, 8
+    mov     r9d, 9
     call    dispatch_kernel
 
     mark routing
@@ -3880,15 +3891,7 @@ pf_run_moe_and_shared:
     call    run_quant_q8_bm
 
     mark expert_conversion
-    ; Zero g_d_pf_y before red.global.add accumulation in moe_down_grouped_tc
-    mov     rdi, [rel g_d_pf_y]
-    mov     esi, [rel g_pf_B]
-    imul    esi, [rel g_cfg_hidden]
-    shl     rsi, 2
-    mov     rdx, [rel g_stream]
-    call    cuda_memset_zero_async
-
-    ; moe_down_grouped_tc -> g_d_pf_y [B, hidden]
+    ; moe_down_grouped_tc -> g_d_pf_qkv [B, topk, hidden]
     mov     rax, [rel g_d_slab]
     mov     rcx, rax
     add     rax, [r12 + LD_MOE_DOWN_WQ]
@@ -3901,11 +3904,11 @@ pf_run_moe_and_shared:
     mov     [rel g_kargs + 24], rax
     mov     rax, [rel g_d_pf_moe_tasks]
     mov     [rel g_kargs + 32], rax
-    mov     rax, [rel g_d_pf_moe_tok_idx]
+    mov     rax, [rel g_d_pf_router]
     mov     [rel g_kargs + 40], rax
     mov     rax, [rel g_d_pf_moe_sorted_w]
     mov     [rel g_kargs + 48], rax
-    mov     rax, [rel g_d_pf_y]
+    mov     rax, [rel g_d_pf_qkv]
     mov     [rel g_kargs + 56], rax
     mov     eax, [rel g_cfg_hidden]
     mov     [rel g_kargs + 64], eax
@@ -3925,6 +3928,22 @@ pf_run_moe_and_shared:
     mov     r9d, 11
     call    dispatch_kernel
 
+    mov     rax, [rel g_d_pf_qkv]
+    mov     [rel g_kargs], rax
+    mov     rax, [rel g_d_pf_y]
+    mov     [rel g_kargs + 8], rax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 16], eax
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     eax, [rel g_cfg_topk]
+    mov     [rel g_kargs + 24], eax
+    mov     rdi, [rel fn_sum]
+    mov     edx, [rel g_pf_B]
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 4
+    call    dispatch_kernel
     mark expert_down
     ; Shared Expert + Sigmoid Gate (reuses g_d_pf_xq/g_d_pf_xmeta of g_d_pf_x)
     mov     rdi, [r12 + LD_SH_GATE_UP_WQ]

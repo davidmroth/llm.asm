@@ -556,7 +556,8 @@ NARROW_K:
     .param .u64 p_sorted_w,
     .param .u32 p_B,
     .param .u32 p_topk,
-    .param .u32 p_nexp
+    .param .u32 p_nexp,
+    .param .u64 p_orig
 )
 {
     .shared .u32 scount[256];
@@ -664,6 +665,9 @@ MB_SCAT:
 
     cvt.u64.u32 %off64, %slot; shl.b64 %off64, %off64, 2;
     add.u64 %addr, %ptok, %off64; st.global.u32 [%addr], %tok;
+    ld.param.u64 %addr, [p_orig];
+    add.u64 %addr, %addr, %off64;
+    st.global.u32 [%addr], %i;
     add.u64 %addr, %psw,  %off64; st.global.f32 [%addr], %w;
 
     add.u32 %i, %i, 256;
@@ -1062,7 +1066,7 @@ MGT_DONE:
 
 // ----------------------------------------------------------------------------
 // 5. moe_down_grouped_tc
-//    Grouped Tensor-Core Q4_0 MoE down_proj + weighted scatter-add -> out[B, hidden]
+//    Grouped Tensor-Core Q4_0 MoE down_proj -> weighted out[B, topk, hidden]
 //    K4 staging, contiguous 32-token tiles per expert.
 //    gridDim = ((hidden + 63) / 64, nexp + ntot / 32, 1), blockDim = (32, 4, 1)
 // ----------------------------------------------------------------------------
@@ -1335,46 +1339,46 @@ MDT_OUTER_NEXT:
     @%pk bra MDT_OUTER;
 
 MDT_STORE:
-    // Helper macro-like inline scatter-add per slot (handles up to 8 slots across tid4)
+    // %tokv indexes the original token/rank pair, not the sorted expert slot.
     @!%pc0 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot0; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc0, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc2, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc0, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc2, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc1 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot1; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc1, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc3, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc1, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc3, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc2 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot2; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc4, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc6, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc4, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc6, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc3 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot3; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc5, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc7, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc5, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc7, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc4 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot4; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc8,  %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc10, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc8,  %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc10, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc5 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot5; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc9,  %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc11, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc9,  %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc11, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc6 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot6; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc12, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc14, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc12, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc14, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
     @!%pc7 bra MDT_DONE;
     cvt.u64.u32 %off64, %slot7; shl.b64 %off64, %off64, 2; add.u64 %addr, %ptok, %off64; ld.global.nc.u32 %tokv, [%addr]; add.u64 %addr, %psw, %off64; ld.global.nc.f32 %wv, [%addr];
-    @%pr0 mul.rn.f32 %fval, %acc13, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 red.global.add.f32 [%addr], %fval;
-    @%pr1 mul.rn.f32 %fval, %acc15, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 red.global.add.f32 [%addr], %fval;
+    @%pr0 mul.rn.f32 %fval, %acc13, %wv; @%pr0 mad.lo.u32 %t0, %tokv, %hid, %row0; @%pr0 cvt.u64.u32 %off64, %t0; @%pr0 shl.b64 %off64, %off64, 2; @%pr0 add.u64 %addr, %pout, %off64; @%pr0 st.global.f32 [%addr], %fval;
+    @%pr1 mul.rn.f32 %fval, %acc15, %wv; @%pr1 mad.lo.u32 %t0, %tokv, %hid, %row1; @%pr1 cvt.u64.u32 %off64, %t0; @%pr1 shl.b64 %off64, %off64, 2; @%pr1 add.u64 %addr, %pout, %off64; @%pr1 st.global.f32 [%addr], %fval;
 
 
 MDT_DONE:
@@ -1603,5 +1607,46 @@ MIX_LOOP:
     st.global.f32 [%y_base+32], %acc2;
     mul.rn.f32 %acc3, %acc3, 0f3E800000;
     st.global.f32 [%y_base+8224], %acc3;
+    ret;
+}
+
+// One thread per output element. Accumulate in router rank order regardless
+// of the order in which expert CTAs finished.
+.visible .entry sum_experts(
+    .param .u64 src, .param .u64 dst, .param .u32 hidden, .param .u32 k
+)
+{
+    .reg .u32 %hid, %left, %col, %token, %idx;
+    .reg .u64 %in, %out, %offset, %stride;
+    .reg .pred %p;
+    .reg .f32 %sum, %val;
+
+    ld.param.u64 %in, [src];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %hid, [hidden];
+    ld.param.u32 %left, [k];
+    mov.u32 %col, %ctaid.x;
+    mov.u32 %idx, %tid.x;
+    mad.lo.u32 %col, %col, 256, %idx;
+    setp.ge.u32 %p, %col, %hid;
+    @%p ret;
+    mov.u32 %token, %ctaid.y;
+    mad.lo.u32 %idx, %token, %hid, %col;
+    mul.wide.u32 %offset, %idx, 4;
+    add.u64 %out, %out, %offset;
+    mul.lo.u32 %token, %token, %left;
+    mad.lo.u32 %idx, %token, %hid, %col;
+    mul.wide.u32 %offset, %idx, 4;
+    add.u64 %in, %in, %offset;
+    mul.wide.u32 %stride, %hid, 4;
+    mov.f32 %sum, 0f00000000;
+SUM_RANK:
+    ld.global.f32 %val, [%in];
+    add.rn.f32 %sum, %sum, %val;
+    add.u64 %in, %in, %stride;
+    sub.u32 %left, %left, 1;
+    setp.ne.u32 %p, %left, 0;
+    @%p bra SUM_RANK;
+    st.global.f32 [%out], %sum;
     ret;
 }
