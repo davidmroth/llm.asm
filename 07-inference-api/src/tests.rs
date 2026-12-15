@@ -183,6 +183,110 @@ async fn queue_heartbeats_and_disconnect() {
 
 struct ThinkingBackend(bool);
 
+fn post_tool_request(stream: bool) -> model::Request {
+    serde_json::from_value(json!({
+        "model":"test","stream":stream,
+        "tools":[{"type":"function","function":{"name":"lookup"}}],
+        "messages":[
+            {"role":"user","content":"Compare records"},
+            {"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"key\":1}"}},
+                {"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"b","content":"second"},
+            {"role":"tool","tool_call_id":"a","content":"first"}
+        ]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn qwen_post_tool_framing() {
+    let input = qwen::Qwen
+        .prepare(&post_tool_request(false), true)
+        .unwrap()
+        .input;
+    let mut bytes = input.as_slice();
+    let mut prompt = String::new();
+    loop {
+        let word = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        bytes = &bytes[4..];
+        if word == 0 {
+            break;
+        }
+        if word < 0x80000000 {
+            let (text, rest) = bytes.split_at(word as usize);
+            prompt.push_str(std::str::from_utf8(text).unwrap());
+            bytes = rest;
+        } else {
+            prompt.push_str(match word & 0x7fffffff {
+                198 => "\n",
+                846 => "user",
+                74455 => "assistant",
+                248045 => "<|im_start|>",
+                248046 => "<|im_end|>",
+                248058 => "<tool_call>",
+                248059 => "</tool_call>",
+                248068 => "<think>",
+                248069 => "</think>",
+                id => panic!("unexpected token {id}"),
+            });
+        }
+    }
+    assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools"));
+    assert!(prompt.contains("\"type\":\"function\""));
+    assert!(prompt.ends_with(concat!(
+        "<|im_start|>assistant\n<think></think><tool_call>\n<function=lookup>\n",
+        "<parameter=key>\n1\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>\n",
+        "<|im_start|>tool\nfirst\n<|im_end|>\n<|im_start|>tool\nsecond\n<|im_end|>\n",
+        "<|im_start|>assistant\n<think></think>"
+    )));
+}
+
+struct EmptyBackend(bool);
+impl scheduler::Backend for EmptyBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        if self.0 {
+            job.emit(Event::Text(" \n".into())).await;
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 0,
+            prompt: 100,
+            generated: 1,
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn empty_post_tool_stop_is_not_success() {
+    for stream in [false, true] {
+        for whitespace in [false, true] {
+            let queue = Queue::new(1, 4096);
+            tokio::spawn(queue.clone().run(EmptyBackend(whitespace)));
+            let app = App {
+                queue: queue.clone(),
+                model: "test",
+                adapter: &qwen::Qwen,
+            };
+            let response = generate::<true>(State(app), Ok(Json(post_tool_request(stream)))).await;
+            assert_eq!(response.status().as_u16(), if stream { 200 } else { 502 });
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.contains("generation ended without an answer or tool call"));
+            assert!(!body.contains("\"finish_reason\":\"stop\""));
+            assert_eq!(queue.history().back().unwrap()["status"], "error");
+        }
+    }
+}
+
 impl scheduler::Backend for ThinkingBackend {
     async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
         assert!(

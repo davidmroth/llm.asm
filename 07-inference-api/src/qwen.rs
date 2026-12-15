@@ -80,9 +80,14 @@ impl Adapter for Qwen {
                 return Err("tool_choice must be auto or none");
             }
             let tools = request.tools.as_deref().unwrap_or_default();
+            p.start("system");
+            p.text(if request.enable_thinking {
+                "Reasoning effort is set to high."
+            } else {
+                "Reasoning effort is set to off."
+            });
             if !tools.is_empty() && request.tool_choice.as_deref() != Some("none") {
-                p.start("system");
-                p.text("You can call the following functions:\n<tools>\n");
+                p.text("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
                 for tool in tools {
                     let name = tool.function["name"]
                         .as_str()
@@ -100,17 +105,17 @@ impl Adapter for Qwen {
                         return Err("duplicate function name");
                     }
                     names.push(name.to_owned());
-                    p.text(&tool.function.to_string());
+                    p.text(&json!({"type":"function","function":tool.function}).to_string());
                     p.token(198);
                 }
-                p.text("</tools>\nTo use a function, return only one or more calls in this exact format: ");
+                p.text("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
                 p.token(248058);
-                p.text("\n<function=function_name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n");
+                p.text("\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
                 p.token(248059);
-                p.text(" After receiving a tool response, use it to answer the user.");
-                p.end();
             }
+            p.end();
             let mut calls = HashMap::new();
+            let mut results = Vec::new();
             for msg in messages {
                 let role = msg.role.as_str();
                 if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
@@ -122,30 +127,37 @@ impl Adapter for Qwen {
                 if role != "assistant" && msg.tool_calls.is_some() {
                     return Err("only assistant messages can contain tool_calls");
                 }
-                p.start(match role {
-                    "tool" => "user",
-                    "developer" => "system",
-                    _ => role,
-                });
                 if role == "tool" {
                     let id = msg.tool_call_id.as_deref().ok_or("tool_call_id required")?;
-                    let name = calls.remove(id).ok_or("unknown tool_call_id")?;
-                    p.token(248066);
-                    p.text(&format!("{name}: "));
-                    p.content(msg.content.as_ref())?;
-                    p.token(248067);
+                    let index = calls.remove(id).ok_or("unknown tool_call_id")?;
+                    results.push((index, msg.content.as_ref()));
+                    if calls.is_empty() {
+                        results.sort_unstable_by_key(|r| r.0);
+                        for (_, content) in results.drain(..) {
+                            p.start("tool");
+                            p.content(content)?;
+                            p.token(198);
+                            p.end();
+                        }
+                    }
+                    continue;
                 } else {
+                    p.start(if role == "developer" { "system" } else { role });
+                    if role == "assistant" {
+                        p.token(248068);
+                        p.token(248069);
+                    }
                     let history = msg.tool_calls.as_deref().unwrap_or_default();
                     if msg.content.is_some() || history.is_empty() {
                         p.content(msg.content.as_ref())?;
                     }
-                    for call in history {
+                    for (index, call) in history.iter().enumerate() {
                         let f = &call.function;
                         let args: Value = serde_json::from_str(&f.arguments)
                             .map_err(|_| "invalid tool arguments")?;
                         if call.kind != "function"
                             || !args.is_object()
-                            || calls.insert(call.id.as_str(), &f.name).is_some()
+                            || calls.insert(call.id.as_str(), index).is_some()
                         {
                             return Err("invalid tool call");
                         }
@@ -153,15 +165,18 @@ impl Adapter for Qwen {
                         if let Some(fields) = args.as_object().filter(|fields| {
                             fields.iter().all(|(key, v)| {
                                 !key.contains(['<', '>', '\n'])
-                                    && v.as_str().is_some_and(|s| !s.contains("</parameter>"))
+                                    && !v.as_str().is_some_and(|s| s.contains("</parameter>"))
                             }) && !f.name.contains(['<', '>', '\n'])
                         }) {
                             p.text(&format!("\n<function={}>\n", f.name));
                             for (key, value) in fields {
-                                p.text(&format!(
-                                    "<parameter={key}>\n{}\n</parameter>\n",
-                                    value.as_str().unwrap()
-                                ));
+                                p.text(&format!("<parameter={key}>\n"));
+                                if let Some(text) = value.as_str() {
+                                    p.text(text);
+                                } else {
+                                    p.text(&value.to_string());
+                                }
+                                p.text("\n</parameter>\n");
                             }
                             p.text("</function>\n");
                         } else {
@@ -178,9 +193,7 @@ impl Adapter for Qwen {
             p.start("assistant");
             p.token(248068);
             if !request.enable_thinking {
-                for id in [271, 248069, 271] {
-                    p.token(id);
-                }
+                p.token(248069);
             }
         } else {
             if request.enable_thinking {
@@ -217,7 +230,7 @@ impl Adapter for Qwen {
         ));
         suffix.end();
         suffix.start("assistant");
-        for token in [248068, 271, 248069, 271, 248058] {
+        for token in [248068, 248069, 248058] {
             suffix.token(token);
         }
         let prefix = if let [name] = names {

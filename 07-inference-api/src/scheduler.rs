@@ -201,10 +201,17 @@ impl Job {
 
     async fn send(&mut self, mut event: Event) -> bool {
         if matches!(event, Event::Done { .. })
-            && (self.had_reasoning || self.thinking == Some(true))
+            && (self.had_reasoning || self.thinking.is_some())
             && !self.answered
         {
-            event = Event::Error(502, "reasoning ended without an answer or tool call");
+            event = Event::Error(
+                502,
+                if self.had_reasoning || self.thinking == Some(true) {
+                    "reasoning ended without an answer or tool call"
+                } else {
+                    "generation ended without an answer or tool call"
+                },
+            );
         }
         match &mut event {
             Event::Reasoning(_) => self.had_reasoning = true,

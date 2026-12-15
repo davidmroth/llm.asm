@@ -4,7 +4,8 @@ Qwen chat defaults to thinking off. Set `"enable_thinking": true` to
 open the native thinking block. Read `message.content` (SSE: `delta.content`)
 for answers and keep `reasoning_content` separate from display and history.
 No `<final>` wrapper is required. Reasoning consumes the generation budget.
-Reasoning without an answer or tool call produces HTTP 502 or an SSE error.
+Qwen chat completions without a nonblank answer or tool call produce HTTP
+502 or an SSE error, even with thinking disabled.
 
 The optional Rust server handles HTTP and scheduling. The separate Linux
 assembly worker loads Qwen4 once and processes one conversation at a time.
@@ -77,8 +78,11 @@ Append the assistant message and a tool message with the matching
 `tool_call_id` and result for each call. Tool formatting is experimental,
 not schema-constrained. Streaming buffers tool calls until complete.
 Native Qwen parameter tags produce string arguments; JSON calls preserve types.
-Qwen uses native function tags for instructions and string-valued history.
-Typed history falls back to JSON. The worker stops early when the first
+Qwen chat uses the [Qwen4 compatibility template](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/tokenizer-compat/chat_template.jinja)
+as its framing reference: explicit off/high effort, assistant thinking tags
+and dedicated tool turns in call order. Native parameter tags contain JSON
+for non-string history values. Unsafe tag delimiters retain the JSON fallback.
+The worker stops early when the first
 native function name can no longer match any declared tool. This is an
 incremental check, not a token mask or full JSON Schema enforcement.
 Malformed tagged calls and bare JSON call objects can trigger one correction
