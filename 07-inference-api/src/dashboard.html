@@ -282,6 +282,8 @@ tbody tr.req-row:hover { background: rgba(126, 182, 255, 0.05); }
 .sub-hint { color: var(--muted); font-size: 11.5px; margin-left: 6px; }
 .ttft-val { font-weight: 650; color: var(--ink); }
 .out-wrap { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.num progress { display: block; width: 100%; height: 5px; accent-color: var(--blue); }
+.detail-grid .reasoning { grid-column: 1 / -1; white-space: normal; }
 tr.detail-row td {
   background: #0c1420;
   padding: 10px 16px 12px 28px;
@@ -809,6 +811,21 @@ footer { margin-top: 18px; }
     }
     wrap.append(pill);
     td.append(wrap);
+    const r = req.reasoning;
+    if (r) {
+      const pct = Math.round(100 * r.tokens / r.budget);
+      const line = make('div', 'subtitle', r.exhausted ? `${r.effort} · thinking limit reached`
+        : r.effort === 'off' && !r.tokens ? 'Thinking off' : `${r.effort} · ${pct}% budget thinking`);
+      if (r.exhausted) line.style.color = 'var(--coral)';
+      if (r.tokens) {
+        const bar = make('progress');
+        bar.max = r.budget;
+        bar.value = r.tokens;
+        bar.setAttribute('aria-label', 'Generation budget used for thinking');
+        line.append(bar);
+      }
+      td.append(line);
+    }
     return td;
   }
 
@@ -817,6 +834,11 @@ footer { margin-top: 18px; }
     const td = make('td');
     td.colSpan = 8;
     const grid = make('div', 'detail-grid');
+    const r = req.reasoning;
+    if (r) {
+      const answer = r.first_answer_ms == null ? '—' : `${r.first_answer_ms.toLocaleString()} ms`;
+      grid.append(make('span', 'reasoning', `Thinking (${r.effort}): ${r.tokens.toLocaleString()} of ${r.budget.toLocaleString()} budget tokens · ${r.thinking_ms.toLocaleString()} ms · ${r.output_tokens.toLocaleString()} non-thinking tokens · First answer or tool call: ${answer}`));
+    }
     for (const [icoName, label, text] of [
       ['layers', 'Tokens', req.raw.tokens],
       ['timer', 'Timings', req.raw.timings],
@@ -914,7 +936,8 @@ footer { margin-top: 18px; }
     const {filter: activeFilter, requests: visible, filter_counts: counts} = view;
     const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
     const start = (view.page - 1) * view.page_size;
-    el('rows').replaceChildren(...visible.flatMap(createRequestRows));
+    const reasoning = new Map(latestSnapshot.history.map(row => [row.id, row.reasoning]));
+    el('rows').replaceChildren(...visible.flatMap(req => createRequestRows({...req, reasoning: reasoning.get(req.id)})));
     el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
       : `${visible.length ? `${start + 1}-${start + visible.length}` : 0} of ${counts[activeFilter]} (${active.label.toLowerCase()}) · click row for raw values`;

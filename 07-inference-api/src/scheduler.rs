@@ -39,6 +39,14 @@ pub struct Job {
 
 #[derive(Default)]
 struct Telemetry {
+    effort: Option<crate::model::Effort>,
+    budget: u32,
+    reasoning_tokens: u32,
+    output_tokens: u32,
+    thinking_since: Option<Instant>,
+    thinking_time: Duration,
+    exhausted: bool,
+    answer_ms: Option<u64>,
     prefill_us: u64,
     decode_us: u64,
     decode_tokens: u32,
@@ -78,6 +86,20 @@ struct ToolOutput {
 }
 
 impl Job {
+    pub fn record_token(&mut self, bytes: &[u8], now: Instant) {
+        let Some(active) = self.thinking else { return };
+        let t = &mut self.telemetry;
+        if bytes == b"</think>" {
+            if let Some(start) = t.thinking_since.take() {
+                t.thinking_time += now.duration_since(start);
+            }
+        } else if bytes == b"<think>" || active {
+            t.thinking_since.get_or_insert(now);
+            t.reasoning_tokens += u32::from(bytes != b"<think>");
+        } else {
+            t.output_tokens += 1;
+        }
+    }
     pub fn timings(&mut self, prefill: Duration, decode: Duration, decode_tokens: u32) {
         self.telemetry.prefill_us += prefill.as_micros() as u64;
         self.telemetry.decode_us += decode.as_micros() as u64;
@@ -109,9 +131,14 @@ impl Job {
             prompt,
             cached,
             generated,
+            length,
             ..
         } = &event
         {
+            self.telemetry.exhausted = *length && self.thinking == Some(true);
+            if let Some(start) = self.telemetry.thinking_since.take() {
+                self.telemetry.thinking_time += start.elapsed();
+            }
             self.telemetry.prompt += prompt;
             self.telemetry.cached += cached;
             self.telemetry.generated += generated;
@@ -217,6 +244,11 @@ impl Job {
             Event::Reasoning(_) => self.had_reasoning = true,
             Event::Text(_) | Event::Calls(_) => {
                 self.answered |= !matches!(&event, Event::Text(s) if s.trim().is_empty());
+                if self.answered {
+                    self.telemetry
+                        .answer_ms
+                        .get_or_insert_with(|| self.entry.queued.elapsed().as_millis() as u64);
+                }
                 self.telemetry
                     .first_ms
                     .get_or_insert_with(|| self.entry.queued.elapsed().as_millis() as u64);
@@ -409,10 +441,14 @@ impl Queue {
         s.bytes += input.capacity();
         s.pending.push_back(Job {
             conversation_id,
-            thinking,
+            thinking: thinking.map(|e| e != crate::model::Effort::Off),
             had_reasoning: false,
             answered: false,
-            telemetry: Telemetry::default(),
+            telemetry: Telemetry {
+                effort: thinking,
+                budget: limit,
+                ..Telemetry::default()
+            },
             anchor_reports: Vec::new(),
             tools: (!names.is_empty()).then_some(ToolOutput {
                 adapter,
@@ -585,6 +621,11 @@ impl Queue {
                     "interrupted"
                 };
                 s.history.push_back(serde_json::json!({
+                    "reasoning":t.effort.map(|effort| serde_json::json!({
+                        "effort":effort,"budget":t.budget,"tokens":t.reasoning_tokens,
+                        "output_tokens":t.output_tokens,"thinking_ms":t.thinking_time.as_millis(),
+                        "first_answer_ms":t.answer_ms,"exhausted":t.exhausted
+                    })),
                     "conversation_id":job.conversation_id,
                     "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
                     "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,

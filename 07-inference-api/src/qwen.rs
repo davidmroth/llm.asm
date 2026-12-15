@@ -1,4 +1,4 @@
-use crate::model::{Adapter, Prepared, Request};
+use crate::model::{Adapter, Effort, Prepared, Request};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -65,6 +65,7 @@ impl Adapter for Qwen {
     }
 
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
+        let effort = request.effort()?;
         let limit = request.greedy_limit()?;
         if !(1..CONTEXT_TOKENS).contains(&limit) {
             return Err("invalid max_tokens");
@@ -81,10 +82,11 @@ impl Adapter for Qwen {
             }
             let tools = request.tools.as_deref().unwrap_or_default();
             p.start("system");
-            p.text(if request.enable_thinking {
-                "Reasoning effort is set to high."
-            } else {
-                "Reasoning effort is set to off."
+            p.text(match effort {
+                Effort::Off => "Reasoning effort is set to off.",
+                Effort::Low => "Reasoning effort is set to low.",
+                Effort::High => "Reasoning effort is set to high.",
+                Effort::Xhigh => "Reasoning effort is set to xhigh.",
             });
             if !tools.is_empty() && request.tool_choice.as_deref() != Some("none") {
                 p.text("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
@@ -192,11 +194,11 @@ impl Adapter for Qwen {
             }
             p.start("assistant");
             p.token(248068);
-            if !request.enable_thinking {
+            if effort == Effort::Off {
                 p.token(248069);
             }
         } else {
-            if request.enable_thinking {
+            if effort != Effort::Off || request.reasoning_effort.is_some() {
                 return Err("thinking requires Qwen chat");
             }
             if request.messages.is_some()
@@ -213,7 +215,7 @@ impl Adapter for Qwen {
         p.0.extend(0u32.to_le_bytes());
         p.0.shrink_to_fit();
         Ok(Prepared {
-            thinking: chat.then_some(request.enable_thinking),
+            thinking: chat.then_some(effort),
             input: p.0,
             names,
             limit,

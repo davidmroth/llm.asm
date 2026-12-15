@@ -348,8 +348,9 @@ async fn openapi() -> Json<Value> {
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
         if input == "messages" {
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["enable_thinking"] =
-                json!({"type":"boolean","default":false,"description":"Qwen chat only"});
+                ["enable_thinking"] = json!({"type":"boolean","description":"Qwen chat only. true selects high, false selects off unless a compatible effort is supplied."});
+            paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+                ["reasoning_effort"] = json!({"type":"string","enum":["off","low","high","xhigh"],"description":"Qwen chat only. Defaults to off. Thinking defaults to 8192 output tokens instead of 1024."});
         }
     }
     Json(

@@ -199,6 +199,7 @@ impl Backend for Worker {
             last = tokio::time::Instant::now();
             first.get_or_insert(last);
             generated += 1;
+            job.record_token(&bytes[old..], last);
             if old != 0 && matches!(&bytes[old..], b"<think>" | b"</think>") {
                 // Flush an incomplete character on its original side of the boundary.
                 let partial = String::from_utf8_lossy(&bytes[..old]).into_owned();

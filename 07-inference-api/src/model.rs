@@ -33,7 +33,7 @@ pub struct PlainText;
 
 impl Adapter for PlainText {
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
-        if request.enable_thinking {
+        if request.enable_thinking == Some(true) || request.reasoning_effort.is_some() {
             return Err("thinking requires Qwen chat");
         }
         let limit = request.greedy_limit()?;
@@ -74,7 +74,26 @@ impl Adapter for PlainText {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Off,
+    Low,
+    High,
+    Xhigh,
+}
+
 impl Request {
+    pub fn effort(&self) -> Result<Effort, &'static str> {
+        match (self.enable_thinking, self.reasoning_effort) {
+            (Some(enabled), Some(level)) if enabled == (level == Effort::Off) => {
+                Err("enable_thinking conflicts with reasoning_effort")
+            }
+            (_, Some(level)) => Ok(level),
+            (Some(true), None) => Ok(Effort::High),
+            _ => Ok(Effort::Off),
+        }
+    }
     pub fn greedy_limit(&self) -> Result<u32, &'static str> {
         if self.temperature.is_some_and(|t| t != 0.)
             || self.top_p.is_some_and(|p| p != 1.)
@@ -87,7 +106,12 @@ impl Request {
         }
         match self.max_tokens {
             Some(0) => Err("invalid max_tokens"),
-            limit => Ok(limit.unwrap_or(1024)),
+            Some(limit) => Ok(limit),
+            None => Ok(if self.effort()? == Effort::Off {
+                1024
+            } else {
+                8192
+            }),
         }
     }
 }
@@ -96,7 +120,8 @@ impl Request {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     #[serde(default)]
-    pub enable_thinking: bool,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<Effort>,
     pub model: String,
     pub conversation_id: Option<String>,
     pub prompt: Option<String>,
@@ -150,7 +175,7 @@ pub struct Tool {
 }
 
 pub struct Prepared {
-    pub thinking: Option<bool>,
+    pub thinking: Option<Effort>,
     pub input: Vec<u8>,
     pub names: Vec<String>,
     pub limit: u32,

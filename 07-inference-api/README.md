@@ -1,7 +1,9 @@
 # Local inference API
 
-Qwen chat defaults to thinking off. Set `"enable_thinking": true` to
-open the native thinking block. Read `message.content` (SSE: `delta.content`)
+Qwen chat accepts `"reasoning_effort": "off"` (default), `"low"`, `"high"`
+or `"xhigh"`. The legacy `enable_thinking` boolean maps true to high and
+false to off. If both fields are sent they must agree on whether thinking
+is enabled. Use one field per request. Read `message.content` (SSE: `delta.content`)
 for answers and keep `reasoning_content` separate from display and history.
 No `<final>` wrapper is required. Reasoning consumes the generation budget.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
@@ -94,7 +96,8 @@ an executable call. Always check tool names, types and permissions client-side.
 Raw text: POST `/v1/completions` with a string `prompt` instead of messages.
 Both endpoints support streaming and `stream_options.include_usage`.
 Greedy only: omit sampling options or use temperature 0, top_p 1 and n 1.
-Default output limit 1024 (`max_tokens` or `max_completion_tokens`).
+Default output limit 1024 with thinking off, 8192 with thinking enabled.
+Explicit `max_tokens` or `max_completion_tokens` overrides either default.
 Context: 524288 tokens including output budget. HTTP body: 5 MiB;
 framed prompt: 4 MiB. Unsupported request fields may be rejected.
 
@@ -122,6 +125,11 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 ## Prefix reuse and telemetry
 
 Open `/dashboard` in a browser on the same host and port as the API.
+Expand a Qwen chat row for thinking time (from the first reasoning frame),
+budget use, non-thinking generation (including tool syntax and retries),
+and time from enqueue to the first nonblank answer or complete tool call.
+Token counts exclude thinking delimiters. A limit reached inside a thinking
+block is flagged separately. History stores metrics, not reasoning text.
 Both completion endpoints accept an optional top-level `conversation_id`
 (nonblank string, at most 128 characters, no control characters). Send the
 same ID on every turn, retry, tool continuation, and compaction request.

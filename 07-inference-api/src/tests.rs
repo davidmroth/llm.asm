@@ -287,15 +287,44 @@ async fn empty_post_tool_stop_is_not_success() {
     }
 }
 
+#[test]
+fn reasoning_effort_controls_prompt_and_budget() {
+    for level in ["off", "low", "high", "xhigh"] {
+        let mut request: model::Request = serde_json::from_value(json!({
+            "model":"test","messages":[{"role":"user","content":"hello"}],
+            "reasoning_effort":level
+        }))
+        .unwrap();
+        let prepared = qwen::Qwen.prepare(&request, true).unwrap();
+        let expected = format!("Reasoning effort is set to {level}.");
+        assert!(
+            prepared
+                .input
+                .windows(expected.len())
+                .any(|w| w == expected.as_bytes())
+        );
+        assert_eq!(prepared.limit, if level == "off" { 1024 } else { 8192 });
+        request.max_tokens = Some(256);
+        request.enable_thinking = Some(level != "off");
+        assert_eq!(qwen::Qwen.prepare(&request, true).unwrap().limit, 256);
+        request.enable_thinking = Some(level == "off");
+        assert!(qwen::Qwen.prepare(&request, true).is_err());
+    }
+}
+
 impl scheduler::Backend for ThinkingBackend {
     async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
         assert!(
             job.input
                 .ends_with(&[0x80000000u32 | 248068, 0].map(u32::to_le_bytes).concat())
         );
+        job.record_token(b"<tool_call>private", tokio::time::Instant::now());
         job.emit(Event::Text("<tool_call>private".into())).await;
+        tokio::time::sleep(Duration::from_millis(12)).await;
         if self.0 {
+            job.record_token(b"</think>", tokio::time::Instant::now());
             job.emit(Event::Text("</think>".into())).await;
+            job.record_token(b"answer", tokio::time::Instant::now());
             job.emit(Event::Text("answer".into())).await;
         }
         job.emit(Event::Done {
@@ -313,21 +342,21 @@ impl scheduler::Backend for ThinkingBackend {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reasoning_is_separate_before_tool_parsing() {
     for stream in [false, true] {
         for answer in [false, true] {
             let queue = Queue::new(1, 4096);
             tokio::spawn(queue.clone().run(ThinkingBackend(answer)));
             let app = App {
-                queue,
+                queue: queue.clone(),
                 model: "test",
                 adapter: &qwen::Qwen,
             };
             let request = serde_json::from_value(json!({
                 "model":"test","messages":[{"role":"user","content":"hi"}],
                 "tools":[{"type":"function","function":{"name":"lookup"}}],
-                "stream":stream,"enable_thinking":true
+                "stream":stream,"enable_thinking":true,"max_tokens":if answer {3} else {1}
             }))
             .unwrap();
             let response = generate::<true>(State(app), Ok(Json(request))).await;
@@ -343,6 +372,14 @@ async fn reasoning_is_separate_before_tool_parsing() {
             assert!(!body.contains(r#""content":"<tool_call>"#));
             assert_eq!(body.contains(r#""content":"answer""#), answer);
             assert_eq!(body.contains("reasoning ended without"), !answer);
+            let history = queue.history();
+            let stats = &history.back().unwrap()["reasoning"];
+            assert_eq!(stats["effort"], "high");
+            assert_eq!(stats["tokens"], 1);
+            assert_eq!(stats["output_tokens"], u32::from(answer));
+            assert_eq!(stats["exhausted"], !answer);
+            assert_eq!(stats["first_answer_ms"].is_number(), answer);
+            assert!(stats["thinking_ms"].as_u64().unwrap() >= 12);
         }
     }
 }
