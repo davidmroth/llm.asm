@@ -45,10 +45,15 @@ fn failure(status: u16, message: &str) -> Response {
         .into_response()
 }
 
-fn model(app: &App) -> Value {
-    let efforts = app.adapter.reasoning_efforts();
+fn model(app: &App, id: &str, default: model::Effort) -> Value {
+    let efforts: Vec<_> = app
+        .adapter
+        .reasoning_variants()
+        .iter()
+        .map(|(_, level)| level)
+        .collect();
     let mut metadata = json!({
-        "object":"model","id":app.model,"created":0,"owned_by":"local",
+        "object":"model","id":id,"created":0,"owned_by":"local",
         "input_modalities":["text"],
         "output_modalities":["text"],
         "capabilities":{
@@ -59,7 +64,7 @@ fn model(app: &App) -> Value {
             "reasoning":!efforts.is_empty()
         }
     });
-    if let Some(default) = efforts.first() {
+    if !efforts.is_empty() {
         metadata["capabilities"]["reasoning_efforts"] = json!(efforts);
         metadata["capabilities"]["default_reasoning_effort"] = json!(default);
     }
@@ -67,12 +72,29 @@ fn model(app: &App) -> Value {
 }
 
 async fn models(State(app): State<App>) -> Json<Value> {
-    Json(json!({"object":"list","data":[model(&app)]}))
+    let mut data = vec![model(&app, app.model, model::Effort::Off)];
+    data.extend(
+        app.adapter
+            .reasoning_variants()
+            .iter()
+            .map(|&(id, level)| model(&app, id, level)),
+    );
+    Json(json!({"object":"list","data":data}))
+}
+
+fn variant(app: &App, name: &str) -> Option<(&'static str, model::Effort)> {
+    app.adapter
+        .reasoning_variants()
+        .iter()
+        .copied()
+        .find(|(id, _)| *id == name)
 }
 
 async fn one_model(State(app): State<App>, Path(name): Path<String>) -> Response {
     if name == app.model {
-        Json(model(&app)).into_response()
+        Json(model(&app, &name, model::Effort::Off)).into_response()
+    } else if let Some((id, level)) = variant(&app, &name) {
+        Json(model(&app, id, level)).into_response()
     } else {
         failure(404, "model not found")
     }
@@ -264,13 +286,27 @@ async fn generate<const CHAT: bool>(
     State(app): State<App>,
     body: Result<Json<model::Request>, JsonRejection>,
 ) -> Response {
-    let request = match body {
+    let mut request = match body {
         Ok(Json(r)) => r,
         Err(e) => return failure(e.status().as_u16(), &e.body_text()),
     };
-    if request.model != app.model {
+    let selected = if request.model == app.model {
+        app.model
+    } else if let Some((id, level)) = variant(&app, &request.model) {
+        if !CHAT {
+            return failure(400, "reasoning variants require chat completions");
+        }
+        if request
+            .reasoning_effort
+            .is_some_and(|explicit| explicit != level)
+        {
+            return failure(400, "reasoning_effort conflicts with model variant");
+        }
+        request.reasoning_effort = Some(level);
+        id
+    } else {
         return failure(404, "model not found");
-    }
+    };
     let prepared = match app.adapter.prepare(&request, CHAT) {
         Ok(p) => p,
         Err(msg) => return failure(400, msg),
@@ -280,7 +316,6 @@ async fn generate<const CHAT: bool>(
         .stream_options
         .as_ref()
         .is_some_and(|o| o.include_usage);
-    let mut request = request;
     let conversation_id = request.conversation_id.take();
     drop(request);
     if let Some(id) = &conversation_id
@@ -297,7 +332,7 @@ async fn generate<const CHAT: bool>(
     let id = ticket.id;
     let completion = Completion {
         id,
-        model: app.model,
+        model: selected,
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

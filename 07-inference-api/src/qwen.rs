@@ -56,8 +56,13 @@ impl Prompt {
 }
 
 impl Adapter for Qwen {
-    fn reasoning_efforts(&self) -> &'static [Effort] {
-        &[Effort::Off, Effort::Low, Effort::High, Effort::Xhigh]
+    fn reasoning_variants(&self) -> &'static [(&'static str, Effort)] {
+        &[
+            ("qwen4-35b-a3b-none", Effort::Off),
+            ("qwen4-35b-a3b-low", Effort::Low),
+            ("qwen4-35b-a3b-high", Effort::High),
+            ("qwen4-35b-a3b-xhigh", Effort::Xhigh),
+        ]
     }
 
     fn supports_tools(&self) -> bool {

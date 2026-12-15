@@ -3,6 +3,55 @@ use http_body_util::BodyExt;
 use model::Adapter;
 
 #[tokio::test]
+async fn picker_variants_select_the_advertised_effort() {
+    let app = App {
+        queue: Queue::new(1, 4096),
+        model: qwen::MODEL,
+        adapter: &qwen::Qwen,
+    };
+    let Json(list) = models(State(app.clone())).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 5);
+    for (suffix, effort) in [
+        ("none", "off"),
+        ("low", "low"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+    ] {
+        let queue = Queue::new(1, 4096);
+        if effort == "off" {
+            tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
+        } else {
+            tokio::spawn(queue.clone().run(ThinkingBackend(true)));
+        }
+        let app = App {
+            queue: queue.clone(),
+            ..app.clone()
+        };
+        let id = format!("{}-{suffix}", qwen::MODEL);
+        let row = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(row["capabilities"]["default_reasoning_effort"], effort);
+        let request =
+            serde_json::from_value(json!({"model":id,"messages":[{"role":"user","content":"hi"}]}))
+                .unwrap();
+        let response = generate::<true>(State(app.clone()), Ok(Json(request))).await;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["model"],
+            id
+        );
+        assert_eq!(
+            queue.history().back().unwrap()["reasoning"]["effort"],
+            effort
+        );
+    }
+}
+
+#[tokio::test]
 async fn model_discovery_reports_adapter_capabilities() {
     let adapters: [(&str, &dyn Adapter, bool); 2] = [
         ("mock", &model::PlainText, false),
