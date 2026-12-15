@@ -23,7 +23,7 @@ async fn model_discovery_reports_adapter_capabilities() {
         assert_eq!(detail["output_modalities"], json!(["text"]));
         assert_eq!(
             detail["capabilities"],
-            json!({"vision":false,"tool_calling":tools,"streaming":true})
+            json!({"vision":false,"tool_calling":tools,"streaming":true,"conversation_id":true})
         );
     }
 }

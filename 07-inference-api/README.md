@@ -65,8 +65,10 @@ print(reply.choices[0].message.content)
 Use Chat Completions, not Responses. Send the complete history each turn.
 `GET /v1/models` and `GET /v1/models/{name}` extend OpenAI model metadata
 with `input_modalities` and `output_modalities` (both `["text"]`) and a
-`capabilities` object. Both backends report `vision: false` and
-`streaming: true`. `tool_calling` is true for Qwen and false for the mock.
+`capabilities` object. Both backends report `vision: false`,
+`streaming: true`, and `conversation_id: true`. `tool_calling` is true for
+Qwen and false for the mock. `conversation_id` means this API accepts the
+optional request field; it is not a conversation identifier.
 Clients should keep screenshot image data out of model requests.
 
 Text and function tools (`tool_choice` auto or none) are supported. Validate
@@ -118,7 +120,8 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 Open `/dashboard` in a browser on the same host and port as the API.
 Both completion endpoints accept an optional top-level `conversation_id`
 (nonblank string, at most 128 characters, no control characters). Send the
-same ID on every turn, retry and tool continuation. The ID is saved with
+same ID on every turn, retry, tool continuation, and compaction request.
+Clients send it only to servers that advertise `capabilities.conversation_id`. The ID is saved with
 finished job metrics and displayed as a MobileCode link with a copy button.
 Use an opaque ID, never a secret. Omit it or send `null` for numeric labels.
 Numeric request IDs still identify individual jobs for cancellation.

@@ -53,7 +53,8 @@ fn model(app: &App) -> Value {
         "capabilities":{
             "vision":false,
             "tool_calling":app.adapter.supports_tools(),
-            "streaming":true
+            "streaming":true,
+            "conversation_id":true
         }
     })
 }
