@@ -116,6 +116,13 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 ## Prefix reuse and telemetry
 
 Open `/dashboard` in a browser on the same host and port as the API.
+Both completion endpoints accept an optional top-level `conversation_id`
+(nonblank string, at most 128 characters, no control characters). Send the
+same ID on every turn, retry and tool continuation. The ID is saved with
+finished job metrics and displayed as a MobileCode link with a copy button.
+Use an opaque ID, never a secret. Omit it or send `null` for numeric labels.
+Numeric request IDs still identify individual jobs for cancellation.
+
 It polls `/dashboard/data` every two seconds and shows the last 1,000 finished
 jobs, loading 12 rows per page on demand. `/dashboard/data?page=1&filter=all`
 starts with the newest page. Filters (`all`, `hits`, `cold`, `tools`, `issues`)

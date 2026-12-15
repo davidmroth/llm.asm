@@ -271,6 +271,8 @@ th.num .th-label { justify-content: flex-end; }
 tbody tr.req-row { cursor: pointer; }
 tbody tr.req-row:hover { background: rgba(126, 182, 255, 0.05); }
 .chev { display: inline-block; width: 13px; color: var(--muted); font-size: 11px; }
+.conversation { color: var(--ink); }
+.copy-id { margin-left: 6px; padding: 2px 5px; font-size: 11px; }
 .cell-bar { display: inline-flex; align-items: center; gap: 7px; }
 .cell-bar .mini-meter { width: 56px; height: 7px; }
 .tone-ico { color: var(--tone, var(--dim)); display: inline-flex; }
@@ -845,13 +847,39 @@ footer { margin-top: 18px; }
     };
     tr.onclick = toggle;
     tr.onkeydown = e => {
+      if (e.target !== tr) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         toggle();
       }
     };
     const idTd = make('td');
-    idTd.append(make('span', 'chev', open ? '▾' : '▸'), make('strong', '', `#${req.id}`));
+    idTd.append(make('span', 'chev', open ? '▾' : '▸'));
+    const id = req.conversation_id;
+    if (id) {
+      const chars = Array.from(id);
+      const label = chars.length > 13 ? `${chars.slice(0, 8).join('')}…${chars.slice(-4).join('')}` : id;
+      const link = make('a', 'conversation', label);
+      link.href = `https://mobilecode.efficientitpros.com/?c=${encodeURIComponent(id)}`;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = `${id} (request #${req.id})`;
+      link.onclick = e => e.stopPropagation();
+      const copy = make('button', 'copy-id', 'Copy');
+      copy.title = 'Copy conversation ID';
+      copy.onclick = async e => {
+        e.stopPropagation();
+        try {
+          await navigator.clipboard.writeText(id);
+          copy.textContent = 'Copied';
+        } catch {
+          window.prompt('Clipboard unavailable. Copy conversation ID:', id);
+        }
+      };
+      idTd.append(link, copy);
+    } else {
+      idTd.append(make('strong', '', `#${req.id}`));
+    }
     const statusTd = make('td');
     const pill = make('span', 'pill');
     pill.dataset.tone = req.outcome.tone;

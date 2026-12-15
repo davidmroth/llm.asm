@@ -303,9 +303,14 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
             model: "test",
             adapter: &qwen::Qwen,
         };
-        let request=serde_json::from_value(json!({"model":"test","messages":[{"role":"user","content":"lookup abc"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"stream":stream,"max_tokens":20})).unwrap();
-        let response = generate::<true>(State(app), Ok(Json(request))).await;
+        let request=serde_json::from_value(json!({"model":"test","conversation_id":"chat-42","messages":[{"role":"user","content":"lookup abc"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"stream":stream,"max_tokens":20})).unwrap();
+        let response = generate::<true>(State(app.clone()), Ok(Json(request))).await;
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let Json(snapshot) = dashboard::data(State(app), axum::extract::Query::default()).await;
+        assert_eq!(
+            snapshot["view"]["requests"][0]["conversation_id"],
+            "chat-42"
+        );
         let body = std::str::from_utf8(&bytes).unwrap();
         assert!(
             body.contains("Checking.")
@@ -345,7 +350,11 @@ async fn failed_correction_is_terminal() {
     let q = Queue::new(1, 4096);
     let request=serde_json::from_value(json!({"model":"test","messages":[{"role":"user","content":"lookup"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"max_tokens":20})).unwrap();
     let mut ticket = q
-        .enqueue(qwen::Qwen.prepare(&request, true).unwrap(), &qwen::Qwen)
+        .enqueue(
+            qwen::Qwen.prepare(&request, true).unwrap(),
+            &qwen::Qwen,
+            None,
+        )
         .unwrap();
     tokio::spawn(q.clone().run(Scripted {
         attempts: 0,

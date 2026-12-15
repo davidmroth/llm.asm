@@ -98,6 +98,7 @@ pub struct Request {
     #[serde(default)]
     pub enable_thinking: bool,
     pub model: String,
+    pub conversation_id: Option<String>,
     pub prompt: Option<String>,
     pub messages: Option<Vec<Message>>,
     #[serde(default)]

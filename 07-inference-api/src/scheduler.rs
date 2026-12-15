@@ -24,6 +24,7 @@ pub enum Event {
 }
 
 pub struct Job {
+    conversation_id: Option<String>,
     thinking: Option<bool>,
     had_reasoning: bool,
     answered: bool,
@@ -370,6 +371,7 @@ impl Queue {
                 names: vec![],
             },
             &crate::model::PlainText,
+            None,
         )
     }
 
@@ -377,6 +379,7 @@ impl Queue {
         self: &Arc<Self>,
         prepared: crate::model::Prepared,
         adapter: &'static dyn crate::model::Adapter,
+        conversation_id: Option<String>,
     ) -> Option<Ticket> {
         let crate::model::Prepared {
             thinking,
@@ -398,6 +401,7 @@ impl Queue {
         };
         s.bytes += input.capacity();
         s.pending.push_back(Job {
+            conversation_id,
             thinking,
             had_reasoning: false,
             answered: false,
@@ -574,6 +578,7 @@ impl Queue {
                     "interrupted"
                 };
                 s.history.push_back(serde_json::json!({
+                    "conversation_id":job.conversation_id,
                     "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
                     "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
                     "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens

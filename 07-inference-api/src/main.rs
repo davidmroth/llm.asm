@@ -272,8 +272,18 @@ async fn generate<const CHAT: bool>(
         .stream_options
         .as_ref()
         .is_some_and(|o| o.include_usage);
+    let mut request = request;
+    let conversation_id = request.conversation_id.take();
     drop(request);
-    let Some(ticket) = app.queue.enqueue(prepared, app.adapter) else {
+    if let Some(id) = &conversation_id
+        && (id.trim().is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control))
+    {
+        return failure(
+            400,
+            "conversation_id must be 1-128 nonblank characters without control characters",
+        );
+    }
+    let Some(ticket) = app.queue.enqueue(prepared, app.adapter, conversation_id) else {
         return failure(429, "request queue full");
     };
     let id = ticket.id;
@@ -332,6 +342,7 @@ async fn openapi() -> Json<Value> {
         };
         paths[path] = json!({"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{
             "type":"object","required":["model",input],"properties":{"model":{"type":"string"},input:schema,
+            "conversation_id":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Nonblank dashboard identifier without control characters"},
             "stream":{"type":"boolean"},"max_tokens":{"type":"integer","minimum":1}}
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
         if input == "messages" {

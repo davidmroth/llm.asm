@@ -128,6 +128,7 @@ pub struct RequestRawView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestRowView {
+    pub conversation_id: Option<String>,
     pub id: u64,
     pub outcome: OutcomeBadge,
     pub is_cache_hit: bool,
@@ -214,6 +215,7 @@ pub struct DashboardView {
 }
 
 struct Sample {
+    conversation_id: Option<String>,
     id: u64,
     status: String,
     queue_ms: u64,
@@ -232,6 +234,7 @@ impl Sample {
     fn from_value(v: &Value) -> Self {
         Self {
             id: u64_at(v, "id"),
+            conversation_id: v["conversation_id"].as_str().map(str::to_owned),
             status: v["status"].as_str().unwrap_or("interrupted").to_owned(),
             queue_ms: u64_at(v, "queue_ms"),
             worker_ms: u64_at(v, "worker_ms"),
@@ -961,6 +964,7 @@ fn build_request_row(
         .and_then(|(v, m)| delta(v, m, gen_count, true))
         .filter(|d| d.pct.abs() >= NOTABLE_ROW_DELTA_PCT);
     RequestRowView {
+        conversation_id: s.conversation_id.clone(),
         id: s.id,
         is_issue: outcome.code != OutcomeCode::Ok,
         outcome,
