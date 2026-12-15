@@ -241,7 +241,7 @@ fn post_tool_request(stream: bool) -> model::Request {
         "tools":[{"type":"function","function":{"name":"lookup"}}],
         "messages":[
             {"role":"user","content":"Compare records"},
-            {"role":"assistant","tool_calls":[
+            {"role":"assistant","reasoning_content":"prior reasoning","tool_calls":[
                 {"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"key\":1}"}},
                 {"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}
             ]},
@@ -258,6 +258,11 @@ fn qwen_post_tool_framing() {
         .prepare(&post_tool_request(false), true)
         .unwrap()
         .input;
+    assert!(
+        !input
+            .windows(b"prior reasoning".len())
+            .any(|w| w == b"prior reasoning")
+    );
     let mut bytes = input.as_slice();
     let mut prompt = String::new();
     loop {

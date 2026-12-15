@@ -5,6 +5,8 @@ or `"xhigh"`. The legacy `enable_thinking` boolean maps true to high and
 false to off. If both fields are sent they must agree on whether thinking
 is enabled. Use one field per request. Read `message.content` (SSE: `delta.content`)
 for answers and keep `reasoning_content` separate from display and history.
+If a client echoes `reasoning_content` on a prior message, the API accepts
+and discards it without adding it to the prompt or tool arguments.
 No `<final>` wrapper is required. Reasoning consumes the generation budget.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
 502 or an SSE error, even with thinking disabled.

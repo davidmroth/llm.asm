@@ -151,6 +151,8 @@ pub struct StreamOptions {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: String,
+    #[serde(rename = "reasoning_content")]
+    _reasoning_content: Option<serde::de::IgnoredAny>,
     pub content: Option<Value>,
     pub tool_calls: Option<Vec<Call>>,
     pub tool_call_id: Option<String>,
