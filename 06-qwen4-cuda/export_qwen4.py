@@ -14,6 +14,7 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import time
 import numpy as np
 
@@ -424,12 +425,54 @@ def patch_indexer(model_dir: str, out_path: str):
     print(f"Patched {patched_count} full-attn layers in {time.time() - t0:.2f}s (+{added_mb:.2f} MB -> {new_file_size / 1e9:.2f} GB)")
 
 
+def export_vision(model_dir, out):
+    """Write an independent FP16 safetensors sidecar without touching the decoder."""
+    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    vision = cfg["vision_config"]
+    if vision["out_hidden_size"] != cfg["text_config"]["hidden_size"]:
+        raise ValueError("Vision merger output does not match decoder width")
+    reader = SafetensorsReader(model_dir)
+    names = {"model.visual.pos_embed.weight"}
+    modules = ["patch_embed.proj", "merger.norm", "merger.linear_fc1", "merger.linear_fc2"]
+    for i in range(vision["depth"]):
+        modules.extend(f"blocks.{i}.{layer}" for layer in (
+            "norm1", "norm2", "attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2"))
+    names.update(f"model.visual.{module}.{param}" for module in modules for param in ("weight", "bias"))
+    actual = {name for name in reader.weight_map if name.startswith("model.visual.")}
+    if names != actual:
+        raise ValueError(f"Unexpected vision tensor set: {sorted(names ^ actual)}")
+
+    header = {"__metadata__": {"vision_config": json.dumps(vision)}}
+    offset = 0
+    for name in sorted(names):
+        shard, _ = reader._get_header(reader.weight_map[name])
+        shape = shard[name]["shape"]
+        size = 2 * int(np.prod(shape))
+        header[name] = {"dtype": "F16", "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    raw = json.dumps(header).encode()
+    raw += b" " * (align64(8 + len(raw)) - 8 - len(raw))
+    path = out + ".vision.bin"
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or ".") as tmp:
+        staging = os.path.join(tmp, "vision.bin")
+        with open(staging, "wb") as f:
+            f.write(struct.pack("<Q", len(raw)))
+            f.write(raw)
+            for name in sorted(names):
+                f.write(reader.read_raw_fp16_bytes(name))
+        os.replace(staging, path)
+    print(f"Exported {len(names)} vision tensors to {path}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Export Qwen4-35B-A3B to .asmbin v3 (Q4_0) + PLE table")
     ap.add_argument("--model-dir", help="Path to local HuggingFace Qwen4-35B-A3B directory")
     ap.add_argument("--out", required=True, help="Output .asmbin path")
-    ap.add_argument("--synthetic", action="store_true", help="Generate tiny synthetic Qwen4 model for unit tests")
-    ap.add_argument("--patch-indexer", action="store_true", help="Patch QSA indexer weights into existing .asmbin v3")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--synthetic", action="store_true", help="Generate tiny synthetic Qwen4 model for unit tests")
+    mode.add_argument("--patch-indexer", action="store_true", help="Patch QSA indexer weights into existing .asmbin v3")
+    mode.add_argument("--vision-only", action="store_true", help="Export only <out>.vision.bin")
     args = ap.parse_args()
 
     if args.synthetic:
@@ -438,6 +481,10 @@ def main():
 
     if not args.model_dir:
         ap.error("--model-dir is required unless --synthetic is set")
+
+    if args.vision_only:
+        export_vision(args.model_dir, args.out)
+        return
 
     if args.patch_indexer:
         patch_indexer(args.model_dir, args.out)

@@ -15,6 +15,21 @@ The optional Rust server handles HTTP and scheduling. The separate Linux
 assembly worker loads Qwen4 once and processes one conversation at a time.
 The CLI does not depend on either server component.
 
+Build the optional NASM/PTX encoder and worker with
+`make -C ../06-qwen4-cuda vision worker` on Linux with the NVIDIA driver.
+No CUDA compiler or cuBLAS is required.
+To prepare FP16 vision weights from the original sharded checkpoint,
+run `python3 ../06-qwen4-cuda/export_qwen4.py --vision-only --model-dir "$CHECKPOINT" --out "$M"`
+with NumPy installed. This writes `$M.vision.bin` in safetensors format without
+changing the decoder or PLE files. To enable images on the real backend,
+set both `QWEN4_VISION_BIN` (path to the vision encoder executable) and
+`QWEN4_VISION_WEIGHTS="$M.vision.bin"` in the server environment. Leave
+both unset for text-only operation. A partial configuration fails startup.
+
+With an absolute model path in `M`, run the RGB recognition smoke test before
+starting the server:
+`(cd ../06-qwen4-cuda && python3 test_vision_worker.py "$M" "$M.vision.bin")`.
+
 From this directory with a Rust 2024 toolchain:
 
 ```sh
@@ -69,8 +84,9 @@ print(reply.choices[0].message.content)
 
 Use Chat Completions, not Responses. Send the complete history each turn.
 `GET /v1/models` and `GET /v1/models/{name}` extend OpenAI model metadata
-with `input_modalities` and `output_modalities` (both `["text"]`) and a
-`capabilities` object. Both backends report `vision: false`,
+with `input_modalities` and `output_modalities` (both `["text"]` by default)
+and a `capabilities` object. Vision-enabled Qwen reports `vision: true`
+and `input_modalities: ["text","image"]`. Both backends report
 `streaming: true`, and `conversation_id: true`. `tool_calling` is true for
 Qwen and false for the mock. `conversation_id` means this API accepts the
 optional request field; it is not a conversation identifier.
@@ -82,7 +98,24 @@ For pickers that group model IDs by suffix, discovery also lists chat aliases
 `qwen4-35b-a3b-{none,low,high,xhigh}`. They share one worker. `none` means
 off; the base ID remains the default. Send the selected alias as `model`
 without a conflicting `reasoning_effort` or `enable_thinking`.
-Clients should keep screenshot image data out of model requests.
+
+When vision is enabled, user and tool messages can interleave text and images
+in `/v1/chat/completions`, including across turns. Example message:
+
+```json
+{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,REPLACE_WITH_BASE64"}},
+  {"type":"text","text":"Describe this screenshot."}
+]}
+```
+
+Only inline PNG, JPEG and WebP are accepted; the server never fetches URLs.
+The 5 MiB body limit includes base64. Send at most eight images per request.
+Each source is limited to 65,536 pixels per side, 67,108,864 pixels in total,
+200:1 aspect ratio and decoder allocation limits. Images are resized to
+multiples of 32 targeting 65,536–16,777,216 pixels. Combined resized images
+must fit 16,384 visual tokens (one per 32×32 region). RGB buffers count
+toward queue memory. Image requests bypass prefix reuse and discovery history.
 
 Text and function tools (`tool_choice` auto or none) are supported. Validate
 arguments and authorize calls in the client; the server never executes them.
@@ -194,7 +227,7 @@ current input tokens; `extra` is potential reuse beyond actual `cached`
 tokens, not a measured saving. `forks` lists first differing token offsets
 in history order, excluding identical inputs and pure extensions. Repeated
 offsets suggest snapshot locations; run separate fresh chats to avoid
-counting retries or tool turns as independent sessions. No KV is persisted.
+counting retries or tool turns as independent sessions. Discovery alone does not persist KV.
 
 Set `PREFIX_ANCHORS=1` alongside `PREFIX_DISCOVERY=1` for optional
 [adaptive prefix anchor telemetry](./anchors.md). Set `PREFIX_ANCHOR_DIR`
@@ -213,6 +246,33 @@ The CUDA worker sums prefill expert contributions in router rank order,
 independent of GPU scheduling. It reuses projection scratch space for
 `batch * top_k * hidden` FP32 values. Rebuild the worker to pick up this
 change; no API or model format changes are required.
+
+### Experimental disk checkpoints (text only)
+
+For an isolated CUDA test, rebuild both binaries, create a dedicated empty
+directory with mode 0700 and set `PREFIX_KV_DIR` to its absolute path with
+`PREFIX_DISCOVERY=1 PREFIX_ANCHORS=1`. Leave it unset in production until
+output equivalence and latency have been verified. Use one writer and one
+trusted client domain. Files contain **plaintext token IDs and model state**.
+Use encrypted storage. The worker, weights and PLE file are hashed at startup;
+keep them immutable. Only identical content shares a namespace.
+
+`Q4S1` extends discovery: after token IDs the API sends armed and restore
+depths. On a GPU miss the longest eligible exact prefix with a verified
+checksum is restored. During prefill, frame `0xfffffffe` plus depth announces
+a capture at a crossed armed or terminal boundary. For both directions the
+worker specifies each byte count (up to 4 MiB), terminated by zero.
+Images never participate. `prefix_disk` logs actual captures and restores;
+the comparison tab still models the original GPU-only baseline. Overview
+includes restored tokens. No simulated cache is used as inference state.
+
+This prototype performs synchronous full snapshots on the request path.
+Allow 16 GiB for committed `.q4kv` files plus staging space for one more.
+Oldest files are evicted first; six-hour expiry is checked at startup,
+lookup and publication, not while idle. Disk errors can interrupt a request.
+Before relying on it, compare deterministic outputs with disk disabled,
+then enabled, after worker restart, and after a changed suffix. Check that
+`prefix_disk restored=` appears only for matching eligible text prefixes.
 
 Use `PREFIX_CACHE=0` at API startup to bypass reuse, for example when clients
 should not be able to infer shared prefixes from timing or cached counts.
@@ -257,7 +317,14 @@ The queue handles the retry and delivers validated calls to both HTTP modes.
 The Qwen worker uses an inherited Unix socket on stdin/stdout. All words
 are little-endian u32. Startup sends ASCII `Q4W2` and context capacity.
 Send output limit (bit 31 disables reuse), then segments (byte count followed by text, or token ID
-with bit 31 set), terminated by zero. Receive input token count (zero rejects).
+with bit 31 set), terminated by zero. For images set limit bits 30 and 31.
+Use control IDs 248053 (vision start), 248056 (image pad, once per merged
+row) and 248054 (vision end). After the terminator send the image count,
+then for each image the merged height and width followed by their product
+in rows of 2048 FP16 values. The persistent encoder receives the weights
+path as its only argument, then resized width, height and packed RGB8 on
+stdin for each image; stdout returns just those embedding rows.
+Receive input token count (zero rejects).
 For accepted inputs the next word is the number of reused tokens.
 Discovery adds a `Q4D1` worker argument, replaces the startup magic with
 `Q4D1`, and sends one u32 per input token after the reuse count.

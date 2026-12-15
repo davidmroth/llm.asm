@@ -1,10 +1,12 @@
 mod anchors;
 mod dashboard;
+mod disk;
 mod model;
 mod qwen;
 mod scheduler;
 #[cfg(test)]
 mod tests;
+mod vision;
 mod worker;
 
 use axum::{
@@ -54,10 +56,10 @@ fn model(app: &App, id: &str, default: model::Effort) -> Value {
         .collect();
     let mut metadata = json!({
         "object":"model","id":id,"created":0,"owned_by":"local",
-        "input_modalities":["text"],
+        "input_modalities":if app.adapter.vision() {json!(["text","image"])} else {json!(["text"])},
         "output_modalities":["text"],
         "capabilities":{
-            "vision":false,
+            "vision":app.adapter.vision(),
             "tool_calling":app.adapter.supports_tools(),
             "streaming":true,
             "conversation_id":true,
@@ -307,17 +309,41 @@ async fn generate<const CHAT: bool>(
     } else {
         return failure(404, "model not found");
     };
-    let prepared = match app.adapter.prepare(&request, CHAT) {
-        Ok(p) => p,
-        Err(msg) => return failure(400, msg),
-    };
     let stream = request.stream;
     let include_usage = request
         .stream_options
         .as_ref()
         .is_some_and(|o| o.include_usage);
     let conversation_id = request.conversation_id.take();
-    drop(request);
+    let prepared = if app.adapter.vision()
+        && request.messages.iter().flatten().any(|m| {
+            m.content
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+        }) {
+        static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(permit) = DECODERS.try_acquire() else {
+            return failure(429, "content decoders busy");
+        };
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            app.adapter.prepare(&request, CHAT)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return failure(500, "content decoder failed"),
+        }
+    } else {
+        let result = app.adapter.prepare(&request, CHAT);
+        drop(request);
+        result
+    };
+    let prepared = match prepared {
+        Ok(p) => p,
+        Err(msg) => return failure(400, msg),
+    };
     if let Some(id) = &conversation_id
         && (id.trim().is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control))
     {

@@ -223,6 +223,11 @@ fn_dn_wy_recur:     resq 1
 g_model_base:       resq 1
 g_model_size:       resq 1
 g_embed_base:       resq 1
+global g_vision_count, g_vision_grids, g_vision_rows
+g_vision_count:     resd 1
+g_vision_grids:     resd 8 * 3    ; first pad position, merged height, width
+alignb 32
+g_vision_rows:      resw 16384 * 2048
 g_layer_descs:      resq 1
 g_ple_base:         resq 1
 g_ple_size:         resq 1
@@ -319,6 +324,8 @@ g_d_ple_cstate:     resq 1
 g_d_logits:         resq 1
 g_d_out_tok:        resq 1
 g_d_pos:            resq 1
+g_d_mrope:          resq 1
+g_host_mrope:       resq 1
 g_d_gqa_part_o:     resq 1
 g_d_gqa_part_ml:    resq 1
 
@@ -426,6 +433,9 @@ g_kargs:            resq 24
 g_kptrs:            resq 24
 
 section .text
+%ifdef QWEN4_WORKER
+%include "vision_positions.inc"
+%endif
 
 global qwen4_init
 global qwen4_forward_token
@@ -495,13 +505,37 @@ expand_half_row:
 .done:
     ret
 
-; edi = token ID, rsi = first stream of the output row.
+; edi = token ID, rsi = first stream of the output row, edx = absolute position.
 stage_embedding:
     mov     r9, rsi
     mov     esi, [rel g_cfg_hidden]
+    mov     ecx, [rel g_vision_count]
+    test    ecx, ecx
+    jz      .text
+    lea     r8, [rel g_vision_grids]
+    xor     r11d, r11d
+.grid:
+    mov     eax, edx
+    sub     eax, [r8]
+    jb      .text
+    mov     r10d, [r8+4]
+    imul    r10d, [r8+8]
+    cmp     eax, r10d
+    jb      .image
+    add     r11d, r10d
+    add     r8, 12
+    dec     ecx
+    jnz     .grid
+.text:
     mov     r11d, edi
     imul    r11, rsi
     mov     rax, [rel g_embed_base]
+    jmp     .expand
+.image:
+    add     r11d, eax
+    shl     r11, 11
+    lea     rax, [rel g_vision_rows]
+.expand:
     lea     r11, [rax + r11*2]
     call    expand_half_row
     mov     ecx, [rel g_cfg_hc_d]
@@ -1739,6 +1773,17 @@ qwen4_init:
     ALLOC_ZERO rax, g_d_idx_topk_groups
 .skip_idx_alloc:
     ALLOC_ZERO 16,  g_d_pos
+%ifdef QWEN4_WORKER
+    ; Keep the device address stable across captured decode graph replays.
+    mov     edi, [rel g_cfg_max_seq]
+    imul    rdi, 12
+    call    cuda_alloc
+    mov     [rel g_d_mrope], rax
+    mov     edi, [rel g_cfg_max_seq]
+    imul    rdi, 12
+    call    sys_mmap_anon
+    mov     [rel g_host_mrope], rax
+%endif
 
     ; Split-K FlashDecoding scratch for single-token decode (32 * nh * hd * 4)
     mov     eax, [rel g_cfg_nheads]
@@ -2130,6 +2175,62 @@ qwen4_prefix:
     pop     rbx
     ret
 
+; Walk live state at an aligned prefill boundary. Only the populated
+; portion of each layer belongs to the snapshot, not the capacity stride.
+global qwen4_snapshot
+extern snapshot_region
+qwen4_snapshot:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r15d, edi
+    call    cuda_sync
+    lea     rbx, [rel prefix_table]
+.state:
+    mov     rdi, [rbx]
+    mov     rsi, [rbx+16]
+    call    snapshot_region
+    add     rbx, 24
+    lea     rax, [rel prefix_table + prefix_count * 24]
+    cmp     rbx, rax
+    jb      .state
+%macro SNAP_LAYERS 2
+    mov     rbx, [rel %1]
+    mov     r12, [rel %2]
+    mov     rax, r12
+    imul    rax, r15
+    xor     edx, edx
+    mov     ecx, [rel g_cfg_max_seq]
+    div     rcx
+    mov     r13, rax
+    mov     r14d, [rel g_cfg_n_full_layers]
+%%loop:
+    test    r14, r14
+    jz      %%end
+    mov     rdi, rbx
+    mov     rsi, r13
+    call    snapshot_region
+    add     rbx, r12
+    dec     r14
+    jmp     %%loop
+%%end:
+%endmacro
+    SNAP_LAYERS g_d_kq_caches, g_kvq_layer_stride
+    SNAP_LAYERS g_d_vq_caches, g_kvq_layer_stride
+    SNAP_LAYERS g_d_ks_caches, g_kvs_layer_stride
+    SNAP_LAYERS g_d_vs_caches, g_kvs_layer_stride
+    SNAP_LAYERS g_d_idx_k_caches, g_idx_k_layer_stride
+    call    cuda_sync
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+global g_prev_tok1
 global qwen4_reset
 qwen4_reset:
     push    rbx
@@ -2641,12 +2742,14 @@ record_qwen4_pass:
     mov     [rel g_kargs + 80], eax
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 88], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 96], rax
     mov     rdi, [rel fn_qsa_prep]
     mov     esi, 1
     mov     edx, 1
     mov     ecx, 128
     mov     r8d, 1
-    mov     r9d, 12
+    mov     r9d, 13
     call    dispatch_kernel
 
     ; qsa_score_groups(idx_q, kcache, scores, d_pos, idx_nh, idx_hd, gbudget)
@@ -2744,12 +2847,14 @@ record_qwen4_pass:
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 128], eax
 
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 136], rax
     mov     rdi, [rel fn_rope_kv_q4]
     mov     esi, [rel g_cfg_nheads]
     mov     edx, 1
     mov     ecx, 256
     mov     r8d, 1
-    mov     r9d, 17
+    mov     r9d, 18
     call    dispatch_kernel
 
     ; gqa_q4_sparse_splitk -> g_d_gqa_part_o / g_d_gqa_part_ml
@@ -3080,6 +3185,7 @@ qwen4_forward_token:
     mov     [rsp + 8], edx      ; compute_logits
 
     ; 1. Host embed_tokens[token_id] (FP16 -> FP32, replicated hc_count times)
+    mov     edx, esi
     lea     rsi, [rel g_host_h]
     call    stage_embedding
 
@@ -3527,12 +3633,14 @@ pf_run_qsa_indexer:
     mov     [rel g_kargs + 72], eax
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 80], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 88], rax
     mov     rdi, [rel fn_qsa_prep_k]
     mov     esi, 1
     mov     edx, 1
     mov     ecx, 128
     mov     r8d, 1
-    mov     r9d, 11
+    mov     r9d, 12
     call    dispatch_kernel
 
     ; max_ngrp_blk = (start_pos + ((B - 1) & ~15)) >> 2
@@ -3567,10 +3675,12 @@ pf_run_qsa_indexer:
     mov     [rel g_kargs + 64], eax
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 72], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 80], rax
     mov     rdi, [rel fn_qsa_prep_q16]
     mov     ecx, 128
     mov     r8d, 1
-    mov     r9d, 10
+    mov     r9d, 11
     call    dispatch_kernel
 
     ; num_qblks = (B + 15) >> 4
@@ -3658,12 +3768,14 @@ pf_run_qsa_indexer:
     mov     [rel g_kargs + 88], eax
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 96], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 104], rax
     mov     rdi, [rel fn_qsa_prep_b]
     mov     esi, 1
     mov     edx, 1
     mov     ecx, 128
     mov     r8d, 1
-    mov     r9d, 13
+    mov     r9d, 14
     call    dispatch_kernel
 
     xor     ebx, ebx            ; s_off = 0
@@ -4040,6 +4152,8 @@ qwen4_prefill_chunk:
     imul    rax, rbx
     mov     rsi, [rel g_host_pf_h]
     lea     rsi, [rsi + rax*4]
+    mov     edx, [rel g_pf_start_pos]
+    add     edx, ebx
     call    stage_embedding
     cmp     qword [rel g_ple_base], 0
     je      .next_stage
@@ -4304,7 +4418,7 @@ qwen4_prefill_chunk:
     mov     r9d, 1
     call    run_rmsnorm_b
 
-    ; rope_qnorm_kv_write_q4_batched (18 params)
+    ; rope_qnorm_kv_write_q4_batched (19 params)
     mov     rax, [rel g_d_pf_qg]
     mov     [rel g_kargs + 0], rax
     mov     rax, [rel g_d_slab]
@@ -4348,11 +4462,13 @@ qwen4_prefill_chunk:
     mov     [rel g_kargs + 128], eax
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 136], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 144], rax
     mov     rdi, [rel fn_rope_kv_b]
     ; esi = nheads, edx = B
     mov     ecx, 256
     mov     r8d, 1
-    mov     r9d, 18
+    mov     r9d, 19
     call    dispatch_kernel
 
     ; gqa_attention_q4_sparse_batched (14 params)

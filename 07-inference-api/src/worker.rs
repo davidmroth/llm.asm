@@ -60,6 +60,8 @@ fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
 }
 
 pub struct Worker {
+    disk: Option<crate::disk::Store>,
+    encoder: Option<Child>,
     cache: bool,
     discovery: Option<Discovery>,
     command: [OsString; 3],
@@ -96,13 +98,25 @@ impl Worker {
             }
             _ => return Err(io::Error::other("PREFIX_ANCHORS must be 0 or 1")),
         }
+        let disk = match std::env::var_os("PREFIX_KV_DIR") {
+            Some(dir) if discovery.as_ref().is_some_and(|d| d.anchors.is_some()) => {
+                Some(crate::disk::Store::open(dir, &command)?)
+            }
+            Some(_) => return Err(io::Error::other("PREFIX_KV_DIR requires PREFIX_ANCHORS=1")),
+            None => None,
+        };
+        let mode = if disk.is_some() {
+            Some("Q4S1")
+        } else {
+            discovery.as_ref().map(|_| "Q4D1")
+        };
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(server)?;
         let process = Command::new(&command[0])
             .env_remove("API_KEY")
             .args(&command[1..])
-            .args(discovery.as_ref().map(|_| "Q4D1"))
+            .args(mode)
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(worker.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(worker)))
@@ -110,15 +124,13 @@ impl Worker {
             .spawn()?;
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
-        let expected = if discovery.is_some() {
-            b"Q4D1"
-        } else {
-            b"Q4W2"
-        };
-        if &version != expected || socket.read_u32_le().await? != 524288 {
+        let expected = mode.unwrap_or("Q4W2").as_bytes();
+        if version != expected || socket.read_u32_le().await? != 524288 {
             return Err(io::Error::other("incompatible Qwen4 worker"));
         }
         Ok(Self {
+            disk,
+            encoder: crate::vision::start()?,
             cache,
             discovery,
             command,
@@ -130,13 +142,26 @@ impl Worker {
 
 impl Backend for Worker {
     async fn exited(&mut self) -> io::Error {
-        match self.process.wait().await {
-            Ok(status) => io::Error::other(format!("worker exited: {status}")),
+        let (name, result) = if let Some(child) = &mut self.encoder {
+            tokio::select! {
+                status = child.wait() => ("vision encoder", status),
+                status = self.process.wait() => ("worker", status),
+            }
+        } else {
+            ("worker", self.process.wait().await)
+        };
+        match result {
+            Ok(status) => io::Error::other(format!("{name} exited: {status}")),
             Err(e) => e,
         }
     }
 
     async fn recover(&mut self) -> io::Result<()> {
+        if let Some(mut child) = self.encoder.take()
+            && child.try_wait()?.is_none()
+        {
+            child.kill().await?;
+        }
         if self.process.try_wait()?.is_none() {
             self.process.kill().await?;
         }
@@ -149,34 +174,70 @@ impl Backend for Worker {
         let mut first = None;
         let mut last = start;
         let socket = &mut self.socket;
+        let vision = !job.images.is_empty();
+        let frame = if vision {
+            let encoder = self
+                .encoder
+                .as_mut()
+                .ok_or_else(|| io::Error::other("missing encoder"))?;
+            crate::vision::encode(encoder, &job.images).await?
+        } else {
+            Vec::new()
+        };
         socket
-            .write_u32_le(job.limit | (u32::from(!self.cache) << 31))
+            .write_u32_le(
+                job.limit | (u32::from(!self.cache || vision) << 31) | (u32::from(vision) << 30),
+            )
             .await?;
         socket.write_all(&job.input).await?;
+        socket.write_all(&frame).await?;
         let prompt = socket.read_u32_le().await?;
         if prompt == 0 {
             job.emit(Event::Error(400, "empty input or context length exceeded"))
                 .await;
             return Ok(());
         }
-        let cached = socket.read_u32_le().await?;
-        if prompt > 524288 || cached >= prompt || (!self.cache && cached != 0) {
+        let mut cached = socket.read_u32_le().await?;
+        if prompt > 524288 || cached >= prompt || ((!self.cache || vision) && cached != 0) {
             return Err(io::Error::other("invalid cached token count"));
         }
         let mut pending = None;
+        let mut disk_tokens = Vec::new();
         if let Some(history) = &mut self.discovery {
             let mut tokens = vec![0; prompt as usize * 4];
             socket.read_exact(&mut tokens).await?;
-            if let Some(anchors) = &mut history.anchors {
-                let report =
-                    anchors.observe(&tokens, cached as usize, std::time::SystemTime::now());
-                pending = Some(report);
+            if !vision {
+                if let Some(anchors) = &mut history.anchors {
+                    let report =
+                        anchors.observe(&tokens, cached as usize, std::time::SystemTime::now());
+                    pending = Some(report);
+                }
+                if self.disk.is_some() {
+                    disk_tokens.clone_from(&tokens);
+                }
+                let (common, boundary, branches) = history.observe(tokens);
+                let extra = boundary.saturating_sub(cached as usize);
+                eprintln!(
+                    "prefix_discovery input={prompt} cached={cached} common={common} boundary={boundary} extra={extra} forks={branches:?}"
+                );
             }
-            let (common, boundary, branches) = history.observe(tokens);
-            let extra = boundary.saturating_sub(cached as usize);
-            eprintln!(
-                "prefix_discovery input={prompt} cached={cached} common={common} boundary={boundary} extra={extra} forks={branches:?}"
-            );
+        }
+        if let Some(store) = &self.disk {
+            let armed = pending.as_ref().map_or(0, |r| r.armed);
+            socket.write_u32_le(armed as u32).await?;
+            let restore = if cached == 0 && !vision {
+                store.find(&disk_tokens)?
+            } else {
+                None
+            };
+            if let Some((depth, file)) = restore {
+                socket.write_u32_le(depth as u32).await?;
+                crate::disk::restore(socket, file).await?;
+                cached = depth as u32;
+                eprintln!("prefix_disk restored={depth}");
+            } else {
+                socket.write_u32_le(0).await?;
+            }
         }
         let mut generated = 0;
         let mut disconnected = false;
@@ -189,6 +250,15 @@ impl Backend for Worker {
             socket.write_u32_le(1).await?;
             let size = match socket.read_u32_le().await? {
                 u32::MAX => continue, // prefill chunk complete
+                0xffff_fffe if !vision && self.disk.is_some() => {
+                    let depth = socket.read_u32_le().await? as usize;
+                    self.disk
+                        .as_ref()
+                        .unwrap()
+                        .capture(socket, &disk_tokens, depth)
+                        .await?;
+                    continue;
+                }
                 0 => break false,
                 n if n <= 65537 => (n - 1) as usize,
                 _ => return Err(io::Error::other("invalid worker frame")),

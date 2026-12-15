@@ -31,6 +31,8 @@ pub struct Job {
     pub anchor_reports: Vec<crate::anchors::Report>,
     telemetry: Telemetry,
     pub input: Vec<u8>,
+    pub images: Vec<image::RgbImage>,
+    queued_bytes: usize,
     pub limit: u32,
     tx: mpsc::Sender<Event>,
     tools: Option<ToolOutput>,
@@ -404,6 +406,7 @@ impl Queue {
     pub fn submit(self: &Arc<Self>, input: Vec<u8>, limit: u32) -> Option<Ticket> {
         self.enqueue(
             crate::model::Prepared {
+                images: vec![],
                 thinking: None,
                 input,
                 limit,
@@ -421,13 +424,16 @@ impl Queue {
         conversation_id: Option<String>,
     ) -> Option<Ticket> {
         let crate::model::Prepared {
+            images,
             thinking,
             input,
             limit,
             names,
         } = prepared;
         let mut s = self.state.lock().unwrap();
-        if s.pending.len() >= self.capacity || input.capacity() > self.memory - s.bytes {
+        let queued_bytes =
+            input.capacity() + images.iter().map(|i| i.as_raw().capacity()).sum::<usize>();
+        if s.pending.len() >= self.capacity || queued_bytes > self.memory - s.bytes {
             return None;
         }
         s.next += 1;
@@ -438,8 +444,10 @@ impl Queue {
             queued: Instant::now(),
             cancelled: Arc::default(),
         };
-        s.bytes += input.capacity();
+        s.bytes += queued_bytes;
         s.pending.push_back(Job {
+            images,
+            queued_bytes,
             conversation_id,
             thinking: thinking.map(|e| e != crate::model::Effort::Off),
             had_reasoning: false,
@@ -474,7 +482,7 @@ impl Queue {
         let mut s = self.state.lock().unwrap();
         if let Some(i) = s.pending.iter().position(|j| j.entry.id == id) {
             let job = s.pending.remove(i).unwrap();
-            s.bytes -= job.input.capacity();
+            s.bytes -= job.queued_bytes;
             let _ = job.tx.try_send(Event::Error(409, "request cancelled"));
         } else if let Some(a) = s.active.as_ref().filter(|a| a.id == id) {
             if a.cancelled.swap(true, Ordering::Relaxed) {
@@ -549,7 +557,7 @@ impl Queue {
     fn take(&self) -> Option<Job> {
         let mut s = self.state.lock().unwrap();
         let job = s.pending.pop_front()?;
-        s.bytes -= job.input.capacity();
+        s.bytes -= job.queued_bytes;
         s.active = Some(job.entry.clone());
         Some(job)
     }

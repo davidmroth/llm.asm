@@ -442,6 +442,7 @@ def test_rope_qnorm_and_gqa_q4_dense():
             dqg, dqw, dk, dv, dkqc, dksc, dvqc, dvsc, dqo, dgo, dpos,
             ctypes.c_uint32(nh), ctypes.c_uint32(nkvh), ctypes.c_uint32(hd),
             ctypes.c_uint32(rdim), ctypes.c_float(theta), ctypes.c_float(eps),
+            ctypes.c_uint64(0),
         ])
         got_q = download(dqo, (nh, hd))
         max_q_err = max(max_q_err, float(np.max(np.abs(got_q - q_ref))))
@@ -516,6 +517,7 @@ def test_qsa_indexer_prep():
             dqk, dqln, dkln, dqo, dtail, dkc, dpos,
             ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd),
             ctypes.c_uint32(rdim), ctypes.c_float(theta), ctypes.c_float(eps),
+            ctypes.c_uint64(0),
         ])
         free_dptr(dqk)
 

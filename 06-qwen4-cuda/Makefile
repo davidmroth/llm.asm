@@ -20,6 +20,15 @@ bench: $(BENCH_TARGET)
 
 qwen4: $(QWEN4_TARGET)
 
+.PHONY: vision
+vision: $(BUILD)/qwen4-vision
+
+$(BUILD)/qwen4-vision: $(BUILD)/syscalls.o $(BUILD)/cuda_driver.o $(BUILD)/vision.o
+	$(LD) $(LDFLAGS) $^ -lcuda -o $@
+
+$(BUILD)/vision.o: vision.asm vision_weights.inc cuda_driver.inc $(SHARED)/constants.inc kernels/vision.ptx kernels/vision_input.ptx | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
 .PHONY: worker
 worker: $(BUILD)/qwen4-worker
 
@@ -51,6 +60,7 @@ $(BUILD)/bench_gemv.o: bench_gemv.asm cuda_driver.inc $(SHARED)/constants.inc ke
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/worker_engine.o: AFLAGS += -DQWEN4_WORKER
+$(BUILD)/worker_engine.o: vision_positions.inc
 $(BUILD)/qwen4_engine.o $(BUILD)/worker_engine.o: qwen4_engine.asm prefill_profile.inc cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/gemm_q4_0_tc.ptx kernels/qwen4_kernels.ptx kernels/qwen4_prefill.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 

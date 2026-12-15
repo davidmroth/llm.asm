@@ -2,6 +2,22 @@
 .target sm_86
 .address_size 64
 
+// Qwen4 interleaved sections [11,11,10]: pairs 0..31 cycle T,H,W.
+.func (.reg .f32 result) rotary_position(.reg .u64 table, .reg .u32 slot, .reg .u32 pair_idx)
+{
+    .reg .pred text_only;
+    .reg .u32 axis, index, coord;
+    .reg .u64 ptr;
+    setp.eq.u64 text_only, table, 0;
+    rem.u32 axis, pair_idx, 3;
+    mad.lo.u32 index, slot, 3, axis;
+    mad.wide.u32 ptr, index, 4, table;
+    @text_only mov.u32 coord, slot;
+    @!text_only ld.global.u32 coord, [ptr];
+    cvt.rn.f32.u32 result, coord;
+    ret;
+}
+
 // ============================================================================
 // qwen4_prefill.ptx -- Batched sm_86 PTX Kernels for Qwen4-35B-A3B Prefill
 // Pure ASCII PTX (no nvcc, JIT-compiled by libcuda.so.1)
@@ -1454,7 +1470,8 @@ RTB_DONE:
     .param .u32 p_hd,
     .param .u32 p_rdim,
     .param .f32 p_theta,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_mrope
 )
 {
     .shared .f32 sq[256];
@@ -1563,7 +1580,10 @@ RQNB_SUM:
     lg2.approx.f32 %expf, %theta;
     shl.b32 %idx, %d, 1; cvt.rn.f32.u32 %tmp, %idx; mul.rn.f32 %expf, %expf, %tmp;
     cvt.rn.f32.u32 %tmp, %rdim; div.rn.f32 %expf, %expf, %tmp; neg.f32 %expf, %expf; ex2.approx.f32 %expf, %expf;
-    cvt.rn.f32.u32 %tmp, %pos; mul.rn.f32 %ang, %tmp, %expf;
+    .reg .u64 %mrope;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos, %d);
+    mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
 
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sq; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
@@ -1685,7 +1705,8 @@ RQNB_DONE:
     .param .u32 p_idx_hd,
     .param .u32 p_rdim,
     .param .f32 p_theta,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_mrope
 )
 {
     .shared .f32 sbuf[128];
@@ -1783,7 +1804,10 @@ QIPB_QLP:
     bar.sync 0;
 
     @!%p4 bra QIPB_Q_CP;
-    cvt.rn.f32.u32 %tmp, %pos; mul.rn.f32 %ang, %tmp, %expf;
+    .reg .u64 %mrope;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos, %d);
+    mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
@@ -1851,7 +1875,9 @@ QIPB_K:
     shr.b32 %grp, %pos, 2;
 
     @!%p4 bra QIPB_K_CP;
-    cvt.rn.f32.u32 %tmp, %pos_start; mul.rn.f32 %ang, %tmp, %expf;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos_start, %d);
+    mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
@@ -2626,7 +2652,8 @@ GQ4B_DONE:
     .param .u32 p_idx_hd,
     .param .u32 p_rdim,
     .param .f32 p_theta,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_mrope
 )
 {
     .shared .f32 sbuf[128];
@@ -2700,7 +2727,10 @@ GQ4B_DONE:
     lg2.approx.f32 %expf, %theta;
     shl.b32 %idx, %d, 1; cvt.rn.f32.u32 %tmp, %idx; mul.rn.f32 %expf, %expf, %tmp;
     cvt.rn.f32.u32 %tmp, %rdim; div.rn.f32 %expf, %expf, %tmp; neg.f32 %expf, %expf; ex2.approx.f32 %expf, %expf;
-    cvt.rn.f32.u32 %tmp, %pos; mul.rn.f32 %ang, %tmp, %expf;
+    .reg .u64 %mrope;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos, %d);
+    mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
@@ -2738,7 +2768,8 @@ QIPQF_DONE:
     .param .u32 p_idx_hd,
     .param .u32 p_rdim,
     .param .f32 p_theta,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_mrope
 )
 {
     .shared .f32 sbuf[128];
@@ -2836,7 +2867,10 @@ QIPK_TLP:
     shr.b32 %grp, %pos, 2;
 
     @!%p4 bra QIPK_CP;
-    cvt.rn.f32.u32 %tmp, %pos_start; mul.rn.f32 %ang, %tmp, %expf;
+    .reg .u64 %mrope;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos_start, %d);
+    mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];

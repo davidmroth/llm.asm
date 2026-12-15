@@ -535,12 +535,12 @@ def test_qsa_tc_pipeline():
     launch(get_fn(mod_pf, "qsa_indexer_prep_q_f16"), (idx_nh, B, 1), (128, 1, 1), [
         dqk, dqln, dq16, ctypes.c_uint32(start_pos), ctypes.c_uint32(B),
         ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(rdim),
-        ctypes.c_float(theta), ctypes.c_float(eps)
+        ctypes.c_float(theta), ctypes.c_float(eps), ctypes.c_uint64(0)
     ])
     launch(get_fn(mod_pf, "qsa_indexer_prep_k_only"), (1, 1, 1), (128, 1, 1), [
         dqk, dkln, dtail, dkc, ctypes.c_uint32(start_pos), ctypes.c_uint32(B),
         ctypes.c_uint32(idx_nh), ctypes.c_uint32(idx_hd), ctypes.c_uint32(rdim),
-        ctypes.c_float(theta), ctypes.c_float(eps)
+        ctypes.c_float(theta), ctypes.c_float(eps), ctypes.c_uint64(0)
     ])
     max_ngrp = (start_pos + sub_B) >> 2
     launch(get_fn(mod_pf, "qsa_score_groups_tc"), ((max_ngrp + 31) // 32, (sub_B + 15) // 16, 1), (32, 4, 1), [

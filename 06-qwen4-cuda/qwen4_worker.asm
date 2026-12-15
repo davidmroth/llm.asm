@@ -3,6 +3,12 @@ bits 64
 default rel
 %include "constants.inc"
 %define PROMPT_BYTES (4 * 1024 * 1024)
+%define VISION_START 248053
+%define VISION_END   248054
+%define IMAGE_PAD    248056
+extern g_cfg_hidden, g_vision_count, g_vision_grids, g_vision_rows
+extern qwen4_prepare_positions
+extern qwen4_snapshot, cuda_htod, cuda_dtoh, g_prev_tok1
 extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq, g_pf_capacity
 extern qwen4_init, qwen4_reset, qwen4_prefix, qwen4_prefill_chunk, qwen4_forward_token
 extern tok_encode_bpe, sys_write_all, sys_exit_group
@@ -17,6 +23,9 @@ saved_tokens: resd 524288
 saved_len: resd 1
 boundary: resd 1
 discovery: resb 1
+disk: resb 1
+loading: resb 1
+anchor: resd 1
 
 section .text
 global _start
@@ -24,8 +33,14 @@ _start:
     cmp     qword [rsp], 4
     jne     .normal
     mov     rax, [rsp+32]
+    cmp     dword [rax], 'Q4S1'
+    jne     .check_discovery
+    mov     byte [disk], 1
+    jmp     .discover
+.check_discovery:
     cmp     dword [rax], 'Q4D1'
     jne     fail
+.discover:
     mov     byte [discovery], 1
     jmp     .init
 .normal:
@@ -40,11 +55,15 @@ _start:
     cmp     byte [discovery], 0
     je      .version
     mov     eax, 'Q4D1'
+    cmp     byte [disk], 0
+    je      .version
+    mov     eax, 'Q4S1'
 .version:
     call    send_word
     mov     eax, [g_cfg_max_seq]
     call    send_word
 .request:
+    mov     dword [g_vision_count], 0
     call    read_word
     mov     [limit], eax
     xor     r12d, r12d
@@ -79,6 +98,13 @@ _start:
     inc     r12
     jmp     .segment
 .encoded:
+    ; Limit bit 30 extends the terminated segment stream with image data.
+    btr     dword [limit], 30
+    jnc     .check_length
+    call    read_images
+    ; Token IDs alone cannot identify an image for prefix reuse.
+    bts     dword [limit], 31
+.check_length:
     test    r12, r12
     jz      .stop
     mov     eax, [limit]
@@ -87,6 +113,10 @@ _start:
     mov     ecx, [g_cfg_max_seq]
     cmp     rax, rcx
     ja      .stop
+    mov     edi, eax
+    call    qwen4_prepare_positions
+    test    eax, eax
+    jnz     fail
     mov     eax, r12d
     call    send_word
     ; Leave a small, mutable generation suffix and align to complete
@@ -129,6 +159,31 @@ _start:
     test    rax, rax
     jnz     fail
 .generate:
+    cmp     byte [disk], 0
+    je      .begin
+    call    read_word
+    mov     [anchor], eax
+    call    read_word
+    test    eax, eax
+    jz      .begin
+    cmp     eax, [boundary]
+    ja      fail
+    test    al, al
+    jnz     fail
+    test    r14, r14
+    jnz     fail
+    mov     r14d, eax
+    mov     byte [loading], 1
+    call    snapshot
+    mov     byte [loading], 0
+    xor     edi, edi
+    call    qwen4_prefix
+    mov     rcx, r14
+    lea     rsi, [tokens]
+    lea     rdi, [saved_tokens]
+    rep movsd
+    mov     [saved_len], r14d
+.begin:
     dec     r12
     mov     ebx, [tokens + r12*4]
 .step:
@@ -149,12 +204,30 @@ _start:
     jbe     .prefill
     cmp     r13, rax
     cmova   r13, rax
+    mov     eax, [anchor]
+    sub     rax, r14
+    jbe     .prefill
+    cmp     r13, rax
+    cmova   r13, rax
 .prefill:
     lea     rdi, [tokens + r14*4]
     mov     esi, r14d
     mov     edx, r13d
     call    qwen4_prefill_chunk
     add     r14, r13
+    cmp     byte [disk], 0
+    je      .check_save
+    cmp     r14d, [anchor]
+    je      .export
+    cmp     r14d, [boundary]
+    jne     .check_save
+.export:
+    mov     eax, -2
+    call    send_word
+    mov     eax, r14d
+    call    send_word
+    call    snapshot
+.check_save:
     cmp     r14d, [boundary]
     jne     .progress
     xor     edi, edi
@@ -205,6 +278,157 @@ _start:
     xor     eax, eax
     call    send_word
     jmp     .request
+
+; Vision markers arrive as control segments, never by interpreting user text.
+; Validate the exact token spans before consuming each packed FP16 matrix.
+read_images:
+    cmp     dword [g_cfg_hidden], 2048
+    jne     fail
+    call    read_word
+    test    eax, eax
+    jz      fail
+    cmp     eax, 8
+    ja      fail
+    mov     [g_vision_count], eax
+    mov     ebx, eax
+    lea     r13, [g_vision_grids]
+    xor     r14d, r14d
+    xor     r15d, r15d
+.scan:
+    cmp     r14, r12
+    jae     .done
+    mov     eax, [tokens + r14*4]
+    inc     r14
+    cmp     eax, IMAGE_PAD
+    je      fail
+    cmp     eax, VISION_END
+    je      fail
+    cmp     eax, VISION_START
+    jne     .scan
+    sub     ebx, 1
+    jc      fail
+    mov     [r13], r14d
+    call    read_word
+    mov     [r13+4], eax
+    call    read_word
+    mov     [r13+8], eax
+    mul     dword [r13+4]
+    test    edx, edx
+    jnz     fail
+    test    eax, eax
+    jz      fail
+    lea     rcx, [r15+rax]
+    cmp     rcx, 16384
+    ja      fail
+    lea     rcx, [r14+rax]
+    cmp     rcx, r12
+    jae     fail
+.pads:
+    cmp     dword [tokens + r14*4], IMAGE_PAD
+    jne     fail
+    inc     r14
+    cmp     r14, rcx
+    jb      .pads
+    cmp     dword [tokens + r14*4], VISION_END
+    jne     fail
+    inc     r14
+    mov     rsi, r15
+    add     r15, rax
+    shl     rsi, 12
+    lea     rsi, [g_vision_rows + rsi]
+    mov     edx, eax
+    shl     edx, 12
+    mov     r8, rsi
+    call    read_exact
+    ; Reject NaNs and infinities before the rows reach model arithmetic.
+.finite:
+    movzx   eax, word [r8]
+    and     eax, 0x7c00
+    cmp     eax, 0x7c00
+    je      fail
+    add     r8, 2
+    cmp     r8, rsi
+    jb      .finite
+    add     r13, 12
+    jmp     .scan
+.done:
+    test    ebx, ebx
+    jnz     fail
+    ret
+
+snapshot:
+    sub     rsp, 8
+    mov     edi, r14d
+    call    qwen4_snapshot
+    lea     rdi, [g_prev_tok1]
+    mov     esi, 16
+    call    snapshot_bytes
+    xor     eax, eax
+    call    send_word
+    add     rsp, 8
+    ret
+
+global snapshot_region
+snapshot_region:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+.next:
+    test    r12, r12
+    jz      .done
+    mov     r13d, PROMPT_BYTES
+    cmp     r12, r13
+    cmovb   r13, r12
+    cmp     byte [loading], 0
+    jne     .load
+    lea     rdi, [text]
+    mov     rsi, rbx
+    mov     rdx, r13
+    call    cuda_dtoh
+    lea     rdi, [text]
+    mov     rsi, r13
+    call    snapshot_bytes
+    jmp     .advance
+.load:
+    lea     rdi, [text]
+    mov     rsi, r13
+    call    snapshot_bytes
+    mov     rdi, rbx
+    lea     rsi, [text]
+    mov     rdx, r13
+    call    cuda_htod
+.advance:
+    add     rbx, r13
+    sub     r12, r13
+    jmp     .next
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+snapshot_bytes:
+    push    rdi
+    push    rsi
+    sub     rsp, 8
+    mov     eax, esi
+    call    send_word
+    mov     rdx, [rsp+8]
+    mov     rsi, [rsp+16]
+    cmp     byte [loading], 0
+    jne     .read
+    mov     edi, 1
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+    jmp     .done
+.read:
+    call    read_exact
+.done:
+    add     rsp, 24
+    ret
 
 send_word:
     mov     [word_buf], eax

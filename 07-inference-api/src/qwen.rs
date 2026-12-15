@@ -8,8 +8,43 @@ pub const MODEL: &str = "qwen4-35b-a3b";
 
 pub struct Qwen;
 
+#[test]
+fn images_follow_content_order_across_messages() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageFormat, RgbImage};
+    let mut prompt = Prompt::default();
+    let mut expected = Prompt::default();
+    for (mime, format, w) in [
+        ("png", ImageFormat::Png, 256),
+        ("jpeg", ImageFormat::Jpeg, 288),
+        ("webp", ImageFormat::WebP, 320),
+    ] {
+        let mut data = std::io::Cursor::new(vec![]);
+        RgbImage::new(w, 256).write_to(&mut data, format).unwrap();
+        let url = format!(
+            "data:image/{mime};base64,{}",
+            STANDARD.encode(data.into_inner())
+        );
+        let parts = json!([{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":url}},{"type":"text","text":"after"}]);
+        assert!(Prompt::default().content(Some(&parts), false).is_err());
+        prompt.content(Some(&parts), true).unwrap();
+        expected.text("before");
+        expected.token(248053);
+        for _ in 0..w / 4 {
+            expected.token(248056);
+        }
+        expected.token(248054);
+        expected.text("after");
+    }
+    assert_eq!(prompt.0, expected.0);
+    assert_eq!(
+        prompt.1.iter().map(RgbImage::width).collect::<Vec<_>>(),
+        [256, 288, 320]
+    );
+}
+
 #[derive(Default)]
-struct Prompt(Vec<u8>);
+struct Prompt(Vec<u8>, Vec<image::RgbImage>);
 
 impl Prompt {
     fn token(&mut self, id: u32) {
@@ -38,13 +73,26 @@ impl Prompt {
         self.token(198);
     }
 
-    fn content(&mut self, content: Option<&Value>) -> Result<(), &'static str> {
+    fn content(&mut self, content: Option<&Value>, vision: bool) -> Result<(), &'static str> {
         match content {
             Some(Value::String(text)) => self.text(text),
             Some(Value::Array(parts)) if !parts.is_empty() => {
                 for part in parts {
+                    if part["type"] == "image_url" && vision {
+                        let url = part["image_url"]["url"]
+                            .as_str()
+                            .ok_or("invalid image_url")?;
+                        let image = crate::vision::decode(url, &self.1)?;
+                        self.token(248053);
+                        for _ in 0..image.width() * image.height() / 1024 {
+                            self.token(248056);
+                        }
+                        self.token(248054);
+                        self.1.push(image);
+                        continue;
+                    }
                     if part["type"] != "text" {
-                        return Err("only text content is supported");
+                        return Err("unsupported content part or vision disabled");
                     }
                     self.text(part["text"].as_str().ok_or("invalid text part")?);
                 }
@@ -56,6 +104,10 @@ impl Prompt {
 }
 
 impl Adapter for Qwen {
+    fn vision(&self) -> bool {
+        std::env::var_os("QWEN4_VISION_BIN").is_some()
+            && std::env::var_os("QWEN4_VISION_WEIGHTS").is_some()
+    }
     fn reasoning_variants(&self) -> &'static [(&'static str, Effort)] {
         &[
             ("qwen4-35b-a3b-none", Effort::Off),
@@ -146,7 +198,7 @@ impl Adapter for Qwen {
                         results.sort_unstable_by_key(|r| r.0);
                         for (_, content) in results.drain(..) {
                             p.start("tool");
-                            p.content(content)?;
+                            p.content(content, self.vision())?;
                             p.token(198);
                             p.end();
                         }
@@ -160,7 +212,7 @@ impl Adapter for Qwen {
                     }
                     let history = msg.tool_calls.as_deref().unwrap_or_default();
                     if msg.content.is_some() || history.is_empty() {
-                        p.content(msg.content.as_ref())?;
+                        p.content(msg.content.as_ref(), role == "user" && self.vision())?;
                     }
                     for (index, call) in history.iter().enumerate() {
                         let f = &call.function;
@@ -224,6 +276,7 @@ impl Adapter for Qwen {
         p.0.extend(0u32.to_le_bytes());
         p.0.shrink_to_fit();
         Ok(Prepared {
+            images: p.1,
             thinking: chat.then_some(effort),
             input: p.0,
             names,

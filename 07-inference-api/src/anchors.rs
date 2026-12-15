@@ -96,7 +96,7 @@ pub struct Report {
     cached: usize,
     overlap: usize,
     fork: usize,
-    armed: usize,
+    pub(crate) armed: usize,
     extra: usize,
     simulated: usize,
     simulated_extra: usize,

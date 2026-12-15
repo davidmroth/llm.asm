@@ -2,6 +2,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub trait Adapter: Sync {
+    fn vision(&self) -> bool {
+        false
+    }
     fn reasoning_variants(&self) -> &'static [(&'static str, Effort)] {
         &[]
     }
@@ -69,6 +72,7 @@ impl Adapter for PlainText {
             _ => return Err("expected a nonempty prompt or chat messages for this endpoint"),
         };
         Ok(Prepared {
+            images: vec![],
             thinking: None,
             input,
             limit,
@@ -180,6 +184,7 @@ pub struct Tool {
 }
 
 pub struct Prepared {
+    pub images: Vec<image::RgbImage>,
     pub thinking: Option<Effort>,
     pub input: Vec<u8>,
     pub names: Vec<String>,

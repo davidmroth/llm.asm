@@ -1,0 +1,163 @@
+.version 7.5
+.target sm_86
+.address_size 64
+
+// Each 256-thread block writes one 16x16 plane of [patch, C, T, y, x].
+// Patches are contiguous in 2x2 merge groups, then in raster order.
+.visible .entry vision_pack(
+    .param .u64 dst, .param .u64 rgb, .param .u32 grid_h, .param .u32 grid_w)
+{
+    .reg .u64 base, ptr;
+    .reg .u32 plane, lane, patch_id, channel, width, groups, gx, gy, x, y, idx, pixel;
+    .reg .f32 value;
+    mov.u32 plane, %ctaid.x;
+    mov.u32 lane, %tid.x;
+    ld.param.u32 width, [grid_w];
+    div.u32 patch_id, plane, 6;
+    rem.u32 channel, plane, 6;
+    shr.u32 channel, channel, 1;
+
+    // Two consecutive temporal planes read the same interleaved RGB bytes.
+    shr.u32 groups, width, 1;
+    shr.u32 idx, patch_id, 2;
+    rem.u32 gx, idx, groups;
+    div.u32 gy, idx, groups;
+    and.b32 x, patch_id, 1;
+    bfe.u32 y, patch_id, 1, 1;
+    mad.lo.u32 x, gx, 2, x;
+    mad.lo.u32 y, gy, 2, y;
+    and.b32 gx, lane, 15;
+    shr.u32 gy, lane, 4;
+    mad.lo.u32 x, x, 16, gx;
+    mad.lo.u32 y, y, 16, gy;
+    shl.b32 width, width, 4;
+    mad.lo.u32 idx, y, width, x;
+    mad.lo.u32 idx, idx, 3, channel;
+    ld.param.u64 base, [rgb];
+    mad.wide.u32 ptr, idx, 1, base;
+    ld.global.u8 pixel, [ptr];
+    cvt.rn.f32.u32 value, pixel;
+    div.rn.f32 value, value, 127.5;
+    sub.f32 value, value, 1.0;
+    mad.lo.u32 idx, plane, 256, lane;
+    ld.param.u64 base, [dst];
+    mad.wide.u32 ptr, idx, 4, base;
+    st.global.f32 [ptr], value;
+    ret;
+}
+
+// Interpolate the square learned table at endpoint-inclusive coordinates.
+.visible .entry vision_pos(
+    .param .u64 projected, .param .u64 learned,
+    .param .u32 grid_h, .param .u32 grid_w, .param .u32 hidden, .param .u32 pos_side)
+{
+    .reg .pred done;
+    .reg .u64 base, ptr;
+    .reg .u32 block_id, idx, n, h, w, dim, side, last, row, col, groups, group_id;
+    .reg .u32 x, y, x0, x1, y0, y1, offset;
+    .reg .b16 halfval;
+    .reg .f32 fx, fy, scale, tmp, a, b, c, d, value;
+    mov.u32 block_id, %ctaid.x;
+    mov.u32 idx, %tid.x;
+    mad.lo.u32 idx, block_id, 256, idx;
+    ld.param.u32 h, [grid_h];
+    ld.param.u32 w, [grid_w];
+    ld.param.u32 dim, [hidden];
+    ld.param.u32 side, [pos_side];
+    mul.lo.u32 n, h, w;
+    mul.lo.u32 n, n, dim;
+    setp.ge.u32 done, idx, n;
+    @done ret;
+    div.u32 row, idx, dim;
+    rem.u32 col, idx, dim;
+    shr.u32 groups, w, 1;
+    shr.u32 group_id, row, 2;
+    rem.u32 x, group_id, groups;
+    div.u32 y, group_id, groups;
+    and.b32 x0, row, 1;
+    bfe.u32 y0, row, 1, 1;
+    mad.lo.u32 x, x, 2, x0;
+    mad.lo.u32 y, y, 2, y0;
+
+    // Both grid dimensions are positive multiples of the merge size (2).
+    sub.u32 last, side, 1;
+    sub.u32 w, w, 1;
+    sub.u32 h, h, 1;
+    mul.lo.u32 x, x, last;
+    mul.lo.u32 y, y, last;
+    cvt.rn.f32.u32 fx, x;
+    cvt.rn.f32.u32 fy, y;
+    cvt.rn.f32.u32 scale, w;
+    div.rn.f32 fx, fx, scale;
+    cvt.rn.f32.u32 scale, h;
+    div.rn.f32 fy, fy, scale;
+    cvt.rzi.u32.f32 x0, fx;
+    cvt.rzi.u32.f32 y0, fy;
+    cvt.rn.f32.u32 tmp, x0;
+    sub.f32 fx, fx, tmp;
+    cvt.rn.f32.u32 tmp, y0;
+    sub.f32 fy, fy, tmp;
+    add.u32 x1, x0, 1;
+    add.u32 y1, y0, 1;
+    min.u32 x1, x1, last;
+    min.u32 y1, y1, last;
+
+    ld.param.u64 base, [learned];
+    mad.wide.u32 base, col, 2, base;
+    mad.lo.u32 offset, y0, side, x0;
+    mul.lo.u32 offset, offset, dim;
+    mad.wide.u32 ptr, offset, 2, base;
+    ld.global.b16 halfval, [ptr];
+    cvt.f32.f16 a, halfval;
+    mad.lo.u32 offset, y0, side, x1;
+    mul.lo.u32 offset, offset, dim;
+    mad.wide.u32 ptr, offset, 2, base;
+    ld.global.b16 halfval, [ptr];
+    cvt.f32.f16 b, halfval;
+    mad.lo.u32 offset, y1, side, x0;
+    mul.lo.u32 offset, offset, dim;
+    mad.wide.u32 ptr, offset, 2, base;
+    ld.global.b16 halfval, [ptr];
+    cvt.f32.f16 c, halfval;
+    mad.lo.u32 offset, y1, side, x1;
+    mul.lo.u32 offset, offset, dim;
+    mad.wide.u32 ptr, offset, 2, base;
+    ld.global.b16 halfval, [ptr];
+    cvt.f32.f16 d, halfval;
+
+    sub.f32 b, b, a;
+    sub.f32 d, d, c;
+    fma.rn.f32 a, fx, b, a;
+    fma.rn.f32 c, fx, d, c;
+    sub.f32 c, c, a;
+    fma.rn.f32 a, fy, c, a;
+    ld.param.u64 base, [projected];
+    mad.wide.u32 ptr, idx, 4, base;
+    ld.global.f32 value, [ptr];
+    add.f32 value, value, a;
+    st.global.f32 [ptr], value;
+    ret;
+}
+
+.visible .entry vision_half(.param .u64 dst, .param .u64 src, .param .u32 count)
+{
+    .reg .pred done;
+    .reg .u32 block_id, idx, n;
+    .reg .u64 base, ptr;
+    .reg .f32 value;
+    .reg .b16 halfval;
+    mov.u32 block_id, %ctaid.x;
+    mov.u32 idx, %tid.x;
+    mad.lo.u32 idx, block_id, 256, idx;
+    ld.param.u32 n, [count];
+    setp.ge.u32 done, idx, n;
+    @done ret;
+    ld.param.u64 base, [src];
+    mad.wide.u32 ptr, idx, 4, base;
+    ld.global.f32 value, [ptr];
+    cvt.rn.f16.f32 halfval, value;
+    ld.param.u64 base, [dst];
+    mad.wide.u32 ptr, idx, 2, base;
+    st.global.b16 [ptr], halfval;
+    ret;
+}

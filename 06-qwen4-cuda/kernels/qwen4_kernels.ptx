@@ -2,6 +2,22 @@
 .target sm_86
 .address_size 64
 
+// Qwen4 interleaved sections [11,11,10]: pairs 0..31 cycle T,H,W.
+.func (.reg .f32 result) rotary_position(.reg .u64 table, .reg .u32 slot, .reg .u32 pair_idx)
+{
+    .reg .pred text_only;
+    .reg .u32 axis, index, coord;
+    .reg .u64 ptr;
+    setp.eq.u64 text_only, table, 0;
+    rem.u32 axis, pair_idx, 3;
+    mad.lo.u32 index, slot, 3, axis;
+    mad.wide.u32 ptr, index, 4, table;
+    @text_only mov.u32 coord, slot;
+    @!text_only ld.global.u32 coord, [ptr];
+    cvt.rn.f32.u32 result, coord;
+    ret;
+}
+
 // ============================================================================
 // qwen4_kernels.ptx -- Complete sm_86 PTX kernel library for Qwen4-35B-A3B
 // Pure ASCII PTX (no nvcc, JIT-compiled by libcuda.so.1 via cuModuleLoadDataEx)
@@ -2328,7 +2344,8 @@ HUM_DONE:
     .param .u32 p_hd,
     .param .u32 p_rdim,
     .param .f32 p_theta,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_mrope
 )
 {
     .shared .f32 sq[256];
@@ -2457,7 +2474,9 @@ RQN_RN_SUM:
     div.rn.f32 %expf, %expf, %tmp;
     neg.f32 %expf, %expf;
     ex2.approx.f32 %expf, %expf;
-    cvt.rn.f32.u32 %tmp, %pos;
+    .reg .u64 %mrope;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos, %d);
     mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang;
     sin.approx.f32 %sn, %ang;
@@ -2636,7 +2655,8 @@ RQN_DONE:
     .param .u32 p_idx_hd,
     .param .u32 p_rdim,
     .param .f32 p_theta,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u64 p_mrope
 )
 {
     .shared .f32 sbuf[128];
@@ -2735,7 +2755,9 @@ QIP_QLP:
     bar.sync 0;
 
     @!%p4 bra QIP_Q_CP;
-    cvt.rn.f32.u32 %tmp, %pos;
+    .reg .u64 %mrope;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos, %d);
     mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang;
     sin.approx.f32 %sn, %ang;
@@ -2827,7 +2849,8 @@ QIP_K_CHK:
     shr.b32 %grp, %pos, 2;
 
     @!%p4 bra QIP_K_CP;
-    cvt.rn.f32.u32 %tmp, %pos_start;
+    ld.param.u64 %mrope, [p_mrope];
+    call (%tmp), rotary_position, (%mrope, %pos_start, %d);
     mul.rn.f32 %ang, %tmp, %expf;
     cos.approx.f32 %cs, %ang;
     sin.approx.f32 %sn, %ang;
