@@ -42,7 +42,10 @@ impl Adapter for PlainText {
         if request.enable_thinking == Some(true) || request.reasoning_effort.is_some() {
             return Err("thinking requires Qwen chat");
         }
-        let limit = request.greedy_limit()?;
+        let limit = request.output_limit()?;
+        if request.sampling(false)?.is_some() {
+            return Err("sampling requires Qwen");
+        }
         if request.tools.as_ref().is_some_and(|t| !t.is_empty()) || request.tool_choice.is_some() {
             return Err("this model does not support tools");
         }
@@ -72,6 +75,7 @@ impl Adapter for PlainText {
             _ => return Err("expected a nonempty prompt or chat messages for this endpoint"),
         };
         Ok(Prepared {
+            sampling: None,
             images: vec![],
             thinking: None,
             input,
@@ -101,12 +105,29 @@ impl Request {
             _ => Ok(Effort::Off),
         }
     }
-    pub fn greedy_limit(&self) -> Result<u32, &'static str> {
-        if self.temperature.is_some_and(|t| t != 0.)
-            || self.top_p.is_some_and(|p| p != 1.)
-            || self.n.is_some_and(|n| n != 1)
-        {
-            return Err("only greedy generation (temperature=0, top_p=1, n=1) is supported");
+    pub fn sampling(&self, thinking: bool) -> Result<Option<Sampling>, &'static str> {
+        let temperature = self.temperature.unwrap_or(if thinking { 1.0 } else { 0.0 });
+        let top_p = self.top_p.unwrap_or(if thinking { 0.95 } else { 0.8 });
+        let top_k = self.top_k.unwrap_or(20);
+        if !(0.0..=2.0).contains(&temperature) {
+            return Err("temperature must be between 0 and 2");
+        }
+        if !(top_p > 0.0 && top_p <= 1.0) {
+            return Err("top_p must be greater than 0 and at most 1");
+        }
+        if !(1..=256).contains(&top_k) {
+            return Err("top_k must be between 1 and 256");
+        }
+        Ok((temperature > 0.0 && top_k > 1).then_some(Sampling {
+            temperature,
+            top_p,
+            top_k,
+            seed: self.seed,
+        }))
+    }
+    pub fn output_limit(&self) -> Result<u32, &'static str> {
+        if self.n.is_some_and(|n| n != 1) {
+            return Err("only n=1 is supported");
         }
         if !self.stream && self.stream_options.is_some() {
             return Err("stream_options requires stream=true");
@@ -140,6 +161,8 @@ pub struct Request {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub seed: Option<u64>,
     pub n: Option<u32>,
     pub tools: Option<Vec<Tool>>,
     pub tool_choice: Option<String>,
@@ -183,7 +206,15 @@ pub struct Tool {
     pub function: Value,
 }
 
+pub struct Sampling {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub seed: Option<u64>,
+}
+
 pub struct Prepared {
+    pub sampling: Option<Sampling>,
     pub images: Vec<image::RgbImage>,
     pub thinking: Option<Effort>,
     pub input: Vec<u8>,

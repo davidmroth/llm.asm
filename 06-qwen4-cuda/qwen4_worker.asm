@@ -1,4 +1,4 @@
-; Linux worker v2. Framed binary stdin/stdout, no HTTP or conversation policy.
+; Linux worker v3. Framed binary stdin/stdout, no HTTP or conversation policy.
 bits 64
 default rel
 %include "constants.inc"
@@ -8,6 +8,7 @@ default rel
 %define IMAGE_PAD    248056
 extern g_cfg_hidden, g_vision_count, g_vision_grids, g_vision_rows
 extern qwen4_prepare_positions
+extern g_d_logits
 extern qwen4_snapshot, cuda_htod, cuda_dtoh, g_prev_tok1
 extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq, g_pf_capacity
 extern qwen4_init, qwen4_reset, qwen4_prefix, qwen4_prefill_chunk, qwen4_forward_token
@@ -26,6 +27,8 @@ discovery: resb 1
 disk: resb 1
 loading: resb 1
 anchor: resd 1
+sample_k: resd 1
+candidates: resq 256
 
 section .text
 global _start
@@ -33,12 +36,12 @@ _start:
     cmp     qword [rsp], 4
     jne     .normal
     mov     rax, [rsp+32]
-    cmp     dword [rax], 'Q4S1'
+    cmp     dword [rax], 'Q4S2'
     jne     .check_discovery
     mov     byte [disk], 1
     jmp     .discover
 .check_discovery:
-    cmp     dword [rax], 'Q4D1'
+    cmp     dword [rax], 'Q4D2'
     jne     fail
 .discover:
     mov     byte [discovery], 1
@@ -51,13 +54,13 @@ _start:
     mov     rsi, [rsp+24]
     mov     edx, 524288
     call    qwen4_init
-    mov     eax, 'Q4W2'
+    mov     eax, 'Q4W3'
     cmp     byte [discovery], 0
     je      .version
-    mov     eax, 'Q4D1'
+    mov     eax, 'Q4D2'
     cmp     byte [disk], 0
     je      .version
-    mov     eax, 'Q4S1'
+    mov     eax, 'Q4S2'
 .version:
     call    send_word
     mov     eax, [g_cfg_max_seq]
@@ -191,8 +194,12 @@ _start:
     call    read_word
     test    eax, eax
     jz      .request
-    cmp     eax, 1
-    jne     fail
+    dec     eax
+    cmp     eax, 256
+    ja      fail
+    cmp     eax, [g_cfg_vocab]
+    ja      fail
+    mov     [sample_k], eax
     cmp     r14, r12
     jae     .decode
     mov     r13, r12
@@ -250,6 +257,10 @@ _start:
     mov     edx, 1
     call    qwen4_forward_token
     inc     r14
+    cmp     dword [sample_k], 0
+    je      .selected
+    call    sample_token
+.selected:
     cmp     eax, 248044
     je      .stop
     cmp     eax, 248046
@@ -278,6 +289,66 @@ _start:
     xor     eax, eax
     call    send_word
     jmp     .request
+
+; The prompt text buffer is dead during decode. Keep the top K ordered
+; by descending logit, breaking ties by ascending vocabulary index.
+sample_token:
+    sub     rsp, 8
+    mov     edx, [g_cfg_vocab]
+    cmp     edx, PROMPT_BYTES / 4
+    ja      fail
+    shl     edx, 2
+    lea     rdi, [text]
+    mov     rsi, [g_d_logits]
+    call    cuda_dtoh
+    lea     rdi, [candidates]
+    lea     rsi, [text]
+    mov     r8d, [sample_k]
+    xor     ecx, ecx
+    xor     edx, edx
+.next:
+    movss   xmm0, [rsi+rcx*4]
+    cmp     edx, r8d
+    jb      .grow
+    ucomiss xmm0, [rdi+rdx*8-8]
+    jbe     .skip
+    lea     eax, [rdx-1]
+    jmp     .insert
+.grow:
+    mov     eax, edx
+    inc     edx
+.insert:
+    test    eax, eax
+    jz      .store
+    ucomiss xmm0, [rdi+rax*8-8]
+    jbe     .store
+    mov     r9, [rdi+rax*8-8]
+    mov     [rdi+rax*8], r9
+    dec     eax
+    jmp     .insert
+.store:
+    movss   [rdi+rax*8], xmm0
+    mov     [rdi+rax*8+4], ecx
+.skip:
+    inc     ecx
+    cmp     ecx, [g_cfg_vocab]
+    jb      .next
+    mov     eax, -3
+    call    send_word
+    mov     edi, 1
+    lea     rsi, [candidates]
+    mov     edx, [sample_k]
+    shl     edx, 3
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+    call    read_word
+    cmp     eax, [sample_k]
+    jae     fail
+    lea     rcx, [candidates]
+    mov     eax, [rcx+rax*8+4]
+    add     rsp, 8
+    ret
 
 ; Vision markers arrive as control segments, never by interpreting user text.
 ; Validate the exact token spans before consuming each packed FP16 matrix.

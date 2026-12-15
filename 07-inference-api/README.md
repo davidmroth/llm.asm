@@ -138,7 +138,16 @@ an executable call. Always check tool names, types and permissions client-side.
 
 Raw text: POST `/v1/completions` with a string `prompt` instead of messages.
 Both endpoints support streaming and `stream_options.include_usage`.
-Greedy only: omit sampling options or use temperature 0, top_p 1 and n 1.
+Qwen thinking requests default to `temperature: 1.0`, `top_k: 20`,
+`top_p: 0.95` per the [model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/generation_config.json).
+Non-thinking and raw requests remain greedy unless a positive temperature
+is supplied (then defaults are `top_k: 20`, `top_p: 0.8`). Set
+`temperature: 0` or `top_k: 1` for greedy generation regardless of effort.
+Temperature accepts 0–2, top_k 1–256, top_p (0,1], and n must be 1.
+Sampling applies temperature and nucleus truncation within the top K.
+Optional unsigned 64-bit `seed` reproduces draws for identical logits;
+otherwise each request draws fresh entropy. No repetition penalties.
+Rebuild and deploy the worker and API together.
 Default output limit 1024 with thinking off, 8192 with thinking enabled.
 Explicit `max_tokens` or `max_completion_tokens` overrides either default.
 Context: 524288 tokens including output budget. HTTP body: 5 MiB;
@@ -257,7 +266,7 @@ trusted client domain. Files contain **plaintext token IDs and model state**.
 Use encrypted storage. The worker, weights and PLE file are hashed at startup;
 keep them immutable. Only identical content shares a namespace.
 
-`Q4S1` extends discovery: after token IDs the API sends armed and restore
+`Q4S2` extends discovery: after token IDs the API sends armed and restore
 depths. On a GPU miss the longest eligible exact prefix with a verified
 checksum is restored. During prefill, frame `0xfffffffe` plus depth announces
 a capture at a crossed armed or terminal boundary. For both directions the
@@ -315,7 +324,7 @@ Backends emit text and a final token count or error via `Job::emit`, check
 The queue handles the retry and delivers validated calls to both HTTP modes.
 
 The Qwen worker uses an inherited Unix socket on stdin/stdout. All words
-are little-endian u32. Startup sends ASCII `Q4W2` and context capacity.
+are little-endian u32. Startup sends ASCII `Q4W3` and context capacity.
 Send output limit (bit 31 disables reuse), then segments (byte count followed by text, or token ID
 with bit 31 set), terminated by zero. For images set limit bits 30 and 31.
 Use control IDs 248053 (vision start), 248056 (image pad, once per merged
@@ -326,8 +335,11 @@ path as its only argument, then resized width, height and packed RGB8 on
 stdin for each image; stdout returns just those embedding rows.
 Receive input token count (zero rejects).
 For accepted inputs the next word is the number of reused tokens.
-Discovery adds a `Q4D1` worker argument, replaces the startup magic with
-`Q4D1`, and sends one u32 per input token after the reuse count.
-Send 1 per step or 0 to cancel. Replies: `0xffffffff` for prefill progress,
+Discovery adds a `Q4D2` worker argument, replaces the startup magic with
+`Q4D2`, and sends one u32 per input token after the reuse count.
+Send 1 per greedy step, 1+K for sampling or 0 to cancel. For sampled
+decode the worker sends `0xfffffffd` and K descending (f32 logit, u32 ID)
+pairs. The API returns the zero-based selected rank before the normal reply.
+Replies: `0xffffffff` for prefill progress,
 zero for end, otherwise length plus one followed by token bytes. After the
 last permitted token send cancel before the next request.

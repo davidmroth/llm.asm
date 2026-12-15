@@ -12,6 +12,41 @@ use tokio::{
     process::{Child, Command},
 };
 
+impl crate::model::Sampling {
+    fn choose(&mut self, pairs: &[u8]) -> io::Result<u32> {
+        let mut cumulative = [0.0; 256];
+        let mut total = 0.0;
+        let mut max = 0.0;
+        let mut previous = f64::INFINITY;
+        for (i, pair) in pairs.chunks_exact(8).enumerate() {
+            let logit = f32::from_le_bytes(pair[..4].try_into().unwrap()) as f64;
+            if !logit.is_finite() || logit > previous {
+                return Err(io::Error::other("invalid sorted sampling logits"));
+            }
+            if i == 0 {
+                max = logit;
+            }
+            previous = logit;
+            total += ((logit - max) / self.temperature).exp();
+            cumulative[i] = total;
+        }
+        let cdf = &cumulative[..self.top_k as usize];
+        let last = cdf.partition_point(|&p| p < total * self.top_p);
+        // SplitMix64 advances once per sampled token, including correction passes.
+        let state = match self.seed {
+            Some(seed) => seed,
+            None => getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?,
+        }
+        .wrapping_add(0x9e3779b97f4a7c15);
+        self.seed = Some(state);
+        let z = (state ^ (state >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        let uniform = ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
+        let target = uniform * cdf[last];
+        Ok(cdf[..last].partition_point(|&p| p <= target) as u32)
+    }
+}
+
 #[derive(Default)]
 struct Discovery {
     anchors: Option<crate::anchors::History>,
@@ -41,6 +76,34 @@ impl Discovery {
         self.recent.push_back(tokens);
         (common, boundary, forks)
     }
+}
+
+#[test]
+fn sampling_respects_nucleus_temperature_and_seed() {
+    let data: Vec<u8> = [3f32, 2., 1.]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes().into_iter().chain([0; 4]))
+        .collect();
+    let mut options = crate::model::Sampling {
+        temperature: 1.,
+        top_k: 3,
+        top_p: 0.8,
+        seed: Some(42),
+    };
+    let mut draw = |temp, p| {
+        options.temperature = temp;
+        options.top_p = p;
+        options.seed = Some(42);
+        (0..256)
+            .map(|_| options.choose(&data).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let ranks = draw(1., 0.8);
+    assert!(ranks.contains(&1) && !ranks.contains(&2));
+    assert_eq!(ranks, draw(1., 0.8));
+    assert!(draw(1., 1.).contains(&2));
+    assert_eq!(draw(1., 0.5), vec![0; 256]);
+    assert_eq!(draw(0.01, 1.), vec![0; 256]);
 }
 
 #[test]
@@ -106,9 +169,9 @@ impl Worker {
             None => None,
         };
         let mode = if disk.is_some() {
-            Some("Q4S1")
+            Some("Q4S2")
         } else {
-            discovery.as_ref().map(|_| "Q4D1")
+            discovery.as_ref().map(|_| "Q4D2")
         };
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
@@ -124,7 +187,7 @@ impl Worker {
             .spawn()?;
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
-        let expected = mode.unwrap_or("Q4W2").as_bytes();
+        let expected = mode.unwrap_or("Q4W3").as_bytes();
         if version != expected || socket.read_u32_le().await? != 524288 {
             return Err(io::Error::other("incompatible Qwen4 worker"));
         }
@@ -247,8 +310,22 @@ impl Backend for Worker {
                 socket.write_u32_le(0).await?;
                 break true;
             }
-            socket.write_u32_le(1).await?;
-            let size = match socket.read_u32_le().await? {
+            let k = job.sampling.as_ref().map_or(0, |s| s.top_k);
+            socket.write_u32_le(1 + k).await?;
+            let mut frame = socket.read_u32_le().await?;
+            if frame == 0xffff_fffd {
+                let options = job
+                    .sampling
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("unexpected sampling frame"))?;
+                let mut pairs = [0u8; 256 * 8];
+                let data = &mut pairs[..k as usize * 8];
+                socket.read_exact(data).await?;
+                let rank = options.choose(data)?;
+                socket.write_u32_le(rank).await?;
+                frame = socket.read_u32_le().await?;
+            }
+            let size = match frame {
                 u32::MAX => continue, // prefill chunk complete
                 0xffff_fffe if !vision && self.disk.is_some() => {
                     let depth = socket.read_u32_le().await? as usize;

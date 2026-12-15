@@ -127,7 +127,7 @@ impl Adapter for Qwen {
 
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
         let effort = request.effort()?;
-        let limit = request.greedy_limit()?;
+        let limit = request.output_limit()?;
         if !(1..CONTEXT_TOKENS).contains(&limit) {
             return Err("invalid max_tokens");
         }
@@ -276,6 +276,7 @@ impl Adapter for Qwen {
         p.0.extend(0u32.to_le_bytes());
         p.0.shrink_to_fit();
         Ok(Prepared {
+            sampling: request.sampling(effort != Effort::Off)?,
             images: p.1,
             thinking: chat.then_some(effort),
             input: p.0,

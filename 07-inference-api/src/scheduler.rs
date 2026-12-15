@@ -24,6 +24,7 @@ pub enum Event {
 }
 
 pub struct Job {
+    pub sampling: Option<crate::model::Sampling>,
     conversation_id: Option<String>,
     thinking: Option<bool>,
     had_reasoning: bool,
@@ -406,6 +407,7 @@ impl Queue {
     pub fn submit(self: &Arc<Self>, input: Vec<u8>, limit: u32) -> Option<Ticket> {
         self.enqueue(
             crate::model::Prepared {
+                sampling: None,
                 images: vec![],
                 thinking: None,
                 input,
@@ -424,6 +426,7 @@ impl Queue {
         conversation_id: Option<String>,
     ) -> Option<Ticket> {
         let crate::model::Prepared {
+            sampling,
             images,
             thinking,
             input,
@@ -446,6 +449,7 @@ impl Queue {
         };
         s.bytes += queued_bytes;
         s.pending.push_back(Job {
+            sampling,
             images,
             queued_bytes,
             conversation_id,

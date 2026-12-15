@@ -345,6 +345,38 @@ async fn empty_post_tool_stop_is_not_success() {
 }
 
 #[test]
+fn sampling_defaults_and_greedy_override() {
+    let mut request = post_tool_request(false);
+    assert!(
+        qwen::Qwen
+            .prepare(&request, true)
+            .unwrap()
+            .sampling
+            .is_none()
+    );
+    request.enable_thinking = Some(true);
+    let s = qwen::Qwen
+        .prepare(&request, true)
+        .unwrap()
+        .sampling
+        .unwrap();
+    assert_eq!((s.temperature, s.top_p, s.top_k), (1., 0.95, 20));
+    request.temperature = Some(0.);
+    assert!(
+        qwen::Qwen
+            .prepare(&request, true)
+            .unwrap()
+            .sampling
+            .is_none()
+    );
+    request.top_k = Some(257);
+    assert!(qwen::Qwen.prepare(&request, true).is_err());
+    request.top_k = Some(20);
+    request.top_p = Some(0.);
+    assert!(qwen::Qwen.prepare(&request, true).is_err());
+}
+
+#[test]
 fn reasoning_effort_controls_prompt_and_budget() {
     for level in ["off", "low", "high", "xhigh"] {
         let mut request: model::Request = serde_json::from_value(json!({

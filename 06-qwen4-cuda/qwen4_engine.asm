@@ -321,6 +321,7 @@ g_d_ple_gated:      resq 1
 g_d_ple_gnorm:      resq 1
 g_d_ple_cout:       resq 1
 g_d_ple_cstate:     resq 1
+global g_d_logits
 g_d_logits:         resq 1
 g_d_out_tok:        resq 1
 g_d_pos:            resq 1

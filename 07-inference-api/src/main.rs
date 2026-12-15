@@ -412,6 +412,10 @@ async fn openapi() -> Json<Value> {
         paths[path] = json!({"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{
             "type":"object","required":["model",input],"properties":{"model":{"type":"string"},input:schema,
             "conversation_id":{"type":["string","null"],"minLength":1,"maxLength":128,"description":"Nonblank dashboard identifier without control characters"},
+            "temperature":{"type":"number","minimum":0,"maximum":2},
+            "top_k":{"type":"integer","minimum":1,"maximum":256,"default":20},
+            "top_p":{"type":"number","exclusiveMinimum":0,"maximum":1},
+            "seed":{"type":"integer","minimum":0},
             "stream":{"type":"boolean"},"max_tokens":{"type":"integer","minimum":1}}
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
         if input == "messages" {

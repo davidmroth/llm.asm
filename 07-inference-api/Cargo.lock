@@ -422,6 +422,7 @@ dependencies = [
  "axum",
  "base64",
  "blake3",
+ "getrandom",
  "http-body-util",
  "image",
  "rmp-serde",
