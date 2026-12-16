@@ -17,7 +17,8 @@ ctx = ctypes.c_void_p()
 assert lib.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
 
 ptx_path = os.path.join(os.path.dirname(__file__), "kernels", "qwen4_kernels.ptx")
-ptx = open(ptx_path, "rb").read() + b"\x00"
+ptx = open(os.path.join(os.path.dirname(ptx_path), "rotary.ptx"), "rb").read()
+ptx += open(ptx_path, "rb").read() + b"\x00"
 mod = ctypes.c_void_p()
 assert lib.cuModuleLoadData(ctypes.byref(mod), ptx) == 0
 
@@ -438,12 +439,28 @@ def test_rope_qnorm_and_gqa_q4_dense():
 
         dqg, dk, dv = alloc_upload(qg), alloc_upload(k), alloc_upload(v)
         lib.cuMemcpyHtoD_v2(dpos, ctypes.byref(ctypes.c_uint32(pos)), 4)
-        launch(fn_rq, (nh, 1, 1), (256, 1, 1), [
+        args = [
             dqg, dqw, dk, dv, dkqc, dksc, dvqc, dvsc, dqo, dgo, dpos,
             ctypes.c_uint32(nh), ctypes.c_uint32(nkvh), ctypes.c_uint32(hd),
             ctypes.c_uint32(rdim), ctypes.c_float(theta), ctypes.c_float(eps),
-            ctypes.c_uint64(0),
-        ])
+        ]
+        if pos == 0:
+            # Equal T/H/W coordinates exercise long text positions in a single KV slot.
+            x = rmsnorm_zc_np(q_raw.astype(np.float64), qnorm_w.astype(np.float64), eps)
+            half = rdim // 2
+            pairs = x[:, :half] + 1j * x[:, half:rdim]
+            freq = theta ** (-np.arange(half, dtype=np.float64) / half)
+            for coord in (100000, 105831, 115708, 524287):
+                table = alloc_upload(np.full(3, coord, dtype=np.uint32))
+                launch(fn_rq, (nh, 1, 1), (256, 1, 1), args + [table])
+                rotated = download(dqo, (nh, hd))
+                free_dptr(table)
+                actual = rotated[:, :half] + 1j * rotated[:, half:rdim]
+                expected = pairs * np.exp(1j * coord * freq)
+                err = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+                assert err < 1e-6, f"RoPE position {coord}: relative error {err}"
+                print(f"  [PASS] RoPE position={coord} relative error={err:.2e}")
+        launch(fn_rq, (nh, 1, 1), (256, 1, 1), args + [ctypes.c_uint64(0)])
         got_q = download(dqo, (nh, hd))
         max_q_err = max(max_q_err, float(np.max(np.abs(got_q - q_ref))))
         free_dptr(dqg, dk, dv)

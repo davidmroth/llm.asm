@@ -61,6 +61,7 @@ $(BUILD)/bench_gemv.o: bench_gemv.asm cuda_driver.inc $(SHARED)/constants.inc ke
 
 $(BUILD)/worker_engine.o: AFLAGS += -DQWEN4_WORKER
 $(BUILD)/worker_engine.o: vision_positions.inc
+$(BUILD)/qwen4_engine.o $(BUILD)/worker_engine.o: kernels/rotary.ptx
 $(BUILD)/qwen4_engine.o $(BUILD)/worker_engine.o: qwen4_engine.asm prefill_profile.inc cuda_driver.inc qwen4_format.inc $(SHARED)/constants.inc kernels/gemv_q4_0.ptx kernels/gemm_q4_0_tc.ptx kernels/qwen4_kernels.ptx kernels/qwen4_prefill.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 

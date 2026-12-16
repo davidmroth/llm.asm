@@ -15,6 +15,13 @@ The optional Rust server handles HTTP and scheduling. The separate Linux
 assembly worker loads Qwen4 once and processes one conversation at a time.
 The CLI does not depend on either server component.
 
+Qwen4 prefill and decoding use precomputed FP64 rotary frequencies for
+64 rotary dimensions and theta 10,000,000. Both reduce angles modulo
+2*pi before FP32 sine and cosine to preserve precision at long positions.
+Other configurations compute frequencies from the model parameters.
+Rebuild the worker to pick up these embedded PTX changes; no weight
+re-export or API configuration change is needed.
+
 Build the optional NASM/PTX encoder and worker with
 `make -C ../06-qwen4-cuda vision worker` on Linux with the NVIDIA driver.
 No CUDA compiler or cuBLAS is required.

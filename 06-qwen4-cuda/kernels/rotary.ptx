@@ -1,0 +1,68 @@
+.version 7.5
+.target sm_86
+.address_size 64
+
+// Qwen4 interleaved sections [11,11,10]: pairs 0..31 cycle T,H,W.
+.func (.reg .f32 result) rotary_position(.reg .u64 table, .reg .u32 slot, .reg .u32 pair_idx)
+{
+    .reg .pred text_only;
+    .reg .u32 axis, index, coord;
+    .reg .u64 ptr;
+    setp.eq.u64 text_only, table, 0;
+    rem.u32 axis, pair_idx, 3;
+    mad.lo.u32 index, slot, 3, axis;
+    mad.wide.u32 ptr, index, 4, table;
+    @text_only mov.u32 coord, slot;
+    @!text_only ld.global.u32 coord, [ptr];
+    cvt.rn.f32.u32 result, coord;
+    ret;
+}
+
+// IEEE 754 doubles: 10 ** (-7 * i / 32) for i in range(32).
+.const .f64 rotary_freqs[32] = {
+    0d3ff0000000000000, 0d3fe3566562253c7e, 0d3fd75f034d79e965, 0d3fcc3f06b4e265ce,
+    0d3fc111aedafb9a9d, 0d3fb4a12ad8379eb8, 0d3fa8eec7def5d56c, 0d3f9e222ec75094e2,
+    0d3f9235a71c5ee5cc, 0d3f86020a364b1284, 0d3f7a99428b3d26b3, 0d3f7012cfaad0da13,
+    0d3f636d219065ac0c, 0d3f577a7d87ee61b0, 0d3f4c603c39630446, 0d3f4125c04ab2d71f,
+    0d3f34b96be9c2da2c, 0d3f290c181b38fe22, 0d3f1e459c57e28a47, 0d3f124b0fd0e890d4,
+    0d3f061bea2721385f, 0d3efab88830de4ad5, 0d3ef025b57369650b, 0d3ee383f8796f72a9,
+    0d3ed7961810874a9f, 0d3ecc8198c91f9fcc, 0d3ec139e9527f964e, 0d3eb4d1c97f4e952f,
+    0d3ea9298ace36f12e, 0d3e9e69338f8adcd3, 0d3e926091b11c8665, 0d3e8635e883bbc816
+};
+
+.func (.reg .f64 freq) rotary_frequency(.reg .f32 theta, .reg .u32 dim, .reg .u32 pair_idx)
+{
+    .reg .pred standard;
+    .reg .u64 ptr;
+    .reg .f32 exponent, tmp;
+    setp.eq.u32 standard, dim, 64;
+    setp.eq.and.f32 standard, theta, 0f4b189680, standard; // 10,000,000
+    @!standard bra GENERIC;
+    mov.u64 ptr, rotary_freqs;
+    mad.wide.u32 ptr, pair_idx, 8, ptr;
+    ld.const.f64 freq, [ptr];
+    ret;
+GENERIC:
+    lg2.approx.f32 exponent, theta;
+    cvt.rn.f32.u32 tmp, pair_idx;
+    mul.rn.f32 tmp, tmp, 0fc0000000;
+    mul.rn.f32 exponent, exponent, tmp;
+    cvt.rn.f32.u32 tmp, dim;
+    div.rn.f32 exponent, exponent, tmp;
+    ex2.approx.f32 exponent, exponent;
+    cvt.f64.f32 freq, exponent;
+    ret;
+}
+
+.func (.reg .f32 angle) rotary_angle(.reg .f32 pos, .reg .f64 freq)
+{
+    // Subtract the nearest multiple of 2*pi before rounding to FP32.
+    .reg .f64 phase, turns;
+    cvt.f64.f32 phase, pos;
+    mul.rn.f64 phase, phase, freq;
+    mul.rn.f64 turns, phase, 0d3fc45f306dc9c883;
+    cvt.rni.f64.f64 turns, turns;
+    fma.rn.f64 phase, turns, 0dc01921fb54442d18, phase;
+    cvt.rn.f32.f64 angle, phase;
+    ret;
+}

@@ -20,6 +20,8 @@ assert lib.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
 def load_mod(rel_path: str):
     p = os.path.join(os.path.dirname(__file__), rel_path)
     raw = open(p, "rb").read() + b"\x00"
+    if os.path.basename(p) in ("qwen4_kernels.ptx", "qwen4_prefill.ptx"):
+        raw = open(os.path.join(os.path.dirname(p), "rotary.ptx"), "rb").read() + raw
     m = ctypes.c_void_p()
     log = ctypes.create_string_buffer(8192)
     opts = (ctypes.c_int * 2)(5, 6)

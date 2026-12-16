@@ -58,6 +58,7 @@ ptx_gemv_mod:
     db 0
 
 ptx_qwen4_mod:
+    incbin "kernels/rotary.ptx"
     incbin "kernels/qwen4_kernels.ptx"
     db 0
 
@@ -66,6 +67,7 @@ ptx_tc_mod:
     db 0
 
 ptx_pf_mod:
+    incbin "kernels/rotary.ptx"
     incbin "kernels/qwen4_prefill.ptx"
     db 0
 

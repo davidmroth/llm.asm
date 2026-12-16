@@ -1,23 +1,3 @@
-.version 7.5
-.target sm_86
-.address_size 64
-
-// Qwen4 interleaved sections [11,11,10]: pairs 0..31 cycle T,H,W.
-.func (.reg .f32 result) rotary_position(.reg .u64 table, .reg .u32 slot, .reg .u32 pair_idx)
-{
-    .reg .pred text_only;
-    .reg .u32 axis, index, coord;
-    .reg .u64 ptr;
-    setp.eq.u64 text_only, table, 0;
-    rem.u32 axis, pair_idx, 3;
-    mad.lo.u32 index, slot, 3, axis;
-    mad.wide.u32 ptr, index, 4, table;
-    @text_only mov.u32 coord, slot;
-    @!text_only ld.global.u32 coord, [ptr];
-    cvt.rn.f32.u32 result, coord;
-    ret;
-}
-
 // ============================================================================
 // qwen4_prefill.ptx -- Batched sm_86 PTX Kernels for Qwen4-35B-A3B Prefill
 // Pure ASCII PTX (no nvcc, JIT-compiled by libcuda.so.1)
@@ -1486,7 +1466,8 @@ RTB_DONE:
     .reg .u64  %qbase, %kbase, %off, %addr, %row_blk;
     .reg .b16  %sh;
     .reg .f32  %theta, %eps, %qv, %wv, %sum, %tmp, %hdf, %inv_rms, %gv;
-    .reg .f32  %expf, %ang, %cs, %sn, %x0, %x1, %out0, %out1;
+    .reg .f64  %freq;
+    .reg .f32  %ang, %cs, %sn, %x0, %x1, %out0, %out1;
     .reg .f32  %kv, %vv, %amax, %sc, %sc_eff, %inv_sc, %scaled;
 
     ld.param.u64 %pqg,  [p_qg];
@@ -1577,13 +1558,11 @@ RQNB_SUM:
     setp.lt.u32 %p4, %d, %rhalf;
     @!%p4 bra RQNB_Q_COPY;
 
-    lg2.approx.f32 %expf, %theta;
-    shl.b32 %idx, %d, 1; cvt.rn.f32.u32 %tmp, %idx; mul.rn.f32 %expf, %expf, %tmp;
-    cvt.rn.f32.u32 %tmp, %rdim; div.rn.f32 %expf, %expf, %tmp; neg.f32 %expf, %expf; ex2.approx.f32 %expf, %expf;
+    call (%freq), rotary_frequency, (%theta, %rdim, %d);
     .reg .u64 %mrope;
     ld.param.u64 %mrope, [p_mrope];
     call (%tmp), rotary_position, (%mrope, %pos, %d);
-    mul.rn.f32 %ang, %tmp, %expf;
+    call (%ang), rotary_angle, (%tmp, %freq);
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
 
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sq; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
@@ -1717,7 +1696,8 @@ RQNB_DONE:
     .reg .u64  %pqk, %pqln, %pkln, %pqo, %ptail, %pkc, %qk_t, %qo_t, %off, %addr;
     .reg .b16  %h0, %h1;
     .reg .f32  %theta, %eps, %val, %wv, %sum, %tmp, %hdf, %inv_rms, %kv;
-    .reg .f32  %expf, %ang, %cs, %sn, %x0, %x1, %out0, %out1;
+    .reg .f64  %freq;
+    .reg .f32  %ang, %cs, %sn, %x0, %x1, %out0, %out1;
 
     ld.param.u64 %pqk,    [p_qk];
     ld.param.u64 %pqln,   [p_qln];
@@ -1746,11 +1726,8 @@ RQNB_DONE:
     setp.ge.u32 %p5, %d, %rdim;
     and.pred %p5, %p5, %p0;
 
-    mov.f32 %expf, 0f00000000;
     @!%p4 bra QIPB_LOAD_T;
-    lg2.approx.f32 %expf, %theta;
-    shl.b32 %idx, %d, 1; cvt.rn.f32.u32 %tmp, %idx; mul.rn.f32 %expf, %expf, %tmp;
-    cvt.rn.f32.u32 %tmp, %rdim; div.rn.f32 %expf, %expf, %tmp; neg.f32 %expf, %expf; ex2.approx.f32 %expf, %expf;
+    call (%freq), rotary_frequency, (%theta, %rdim, %d);
 
 QIPB_LOAD_T:
     // Load persisted tail once into %kv (or keep in global/register)
@@ -1807,7 +1784,7 @@ QIPB_QLP:
     .reg .u64 %mrope;
     ld.param.u64 %mrope, [p_mrope];
     call (%tmp), rotary_position, (%mrope, %pos, %d);
-    mul.rn.f32 %ang, %tmp, %expf;
+    call (%ang), rotary_angle, (%tmp, %freq);
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
@@ -1877,7 +1854,7 @@ QIPB_K:
     @!%p4 bra QIPB_K_CP;
     ld.param.u64 %mrope, [p_mrope];
     call (%tmp), rotary_position, (%mrope, %pos_start, %d);
-    mul.rn.f32 %ang, %tmp, %expf;
+    call (%ang), rotary_angle, (%tmp, %freq);
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
@@ -2663,7 +2640,8 @@ GQ4B_DONE:
     .reg .u32  %qktot, %idx, %idx2, %sptr;
     .reg .u64  %pqk, %pqln, %pqo, %qk_t, %qo_t, %off, %addr;
     .reg .b16  %h0, %h1;
-    .reg .f32  %theta, %eps, %val, %wv, %sum, %tmp, %hdf, %inv_rms, %expf, %ang, %cs, %sn, %x0, %x1, %out0, %out1;
+    .reg .f64  %freq;
+    .reg .f32  %theta, %eps, %val, %wv, %sum, %tmp, %hdf, %inv_rms, %ang, %cs, %sn, %x0, %x1, %out0, %out1;
 
     ld.param.u64 %pqk,    [p_qk];
     ld.param.u64 %pqln,   [p_qln];
@@ -2724,13 +2702,11 @@ GQ4B_DONE:
 
     setp.lt.u32 %p4, %d, %rhalf;
     @!%p4 bra QIPQF_CP;
-    lg2.approx.f32 %expf, %theta;
-    shl.b32 %idx, %d, 1; cvt.rn.f32.u32 %tmp, %idx; mul.rn.f32 %expf, %expf, %tmp;
-    cvt.rn.f32.u32 %tmp, %rdim; div.rn.f32 %expf, %expf, %tmp; neg.f32 %expf, %expf; ex2.approx.f32 %expf, %expf;
+    call (%freq), rotary_frequency, (%theta, %rdim, %d);
     .reg .u64 %mrope;
     ld.param.u64 %mrope, [p_mrope];
     call (%tmp), rotary_position, (%mrope, %pos, %d);
-    mul.rn.f32 %ang, %tmp, %expf;
+    call (%ang), rotary_angle, (%tmp, %freq);
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
@@ -2780,7 +2756,8 @@ QIPQF_DONE:
     .reg .u64  %pqk, %pkln, %ptail, %pkc, %qk_t, %off, %addr;
     .reg .b16  %h0, %h1;
     .reg .f32  %theta, %eps, %val, %wv, %sum, %tmp, %hdf, %inv_rms, %kv;
-    .reg .f32  %expf, %ang, %cs, %sn, %x0, %x1, %out0, %out1;
+    .reg .f64  %freq;
+    .reg .f32  %ang, %cs, %sn, %x0, %x1, %out0, %out1;
 
     ld.param.u64 %pqk,    [p_qk];
     ld.param.u64 %pkln,   [p_kln];
@@ -2805,11 +2782,8 @@ QIPQF_DONE:
     setp.ge.u32 %p5, %d, %rdim;
     and.pred %p5, %p5, %p0;
 
-    mov.f32 %expf, 0f00000000;
     @!%p4 bra QIPK_LDT;
-    lg2.approx.f32 %expf, %theta;
-    shl.b32 %idx, %d, 1; cvt.rn.f32.u32 %tmp, %idx; mul.rn.f32 %expf, %expf, %tmp;
-    cvt.rn.f32.u32 %tmp, %rdim; div.rn.f32 %expf, %expf, %tmp; neg.f32 %expf, %expf; ex2.approx.f32 %expf, %expf;
+    call (%freq), rotary_frequency, (%theta, %rdim, %d);
 
 QIPK_LDT:
     mov.f32 %kv, 0f00000000;
@@ -2870,7 +2844,7 @@ QIPK_TLP:
     .reg .u64 %mrope;
     ld.param.u64 %mrope, [p_mrope];
     call (%tmp), rotary_position, (%mrope, %pos_start, %d);
-    mul.rn.f32 %ang, %tmp, %expf;
+    call (%ang), rotary_angle, (%tmp, %freq);
     cos.approx.f32 %cs, %ang; sin.approx.f32 %sn, %ang;
     shl.b32 %idx, %d, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x0, [%sptr];
     add.u32 %idx2, %d, %rhalf; shl.b32 %idx, %idx2, 2; mov.u32 %sptr, sbuf; add.u32 %sptr, %sptr, %idx; ld.shared.f32 %x1, [%sptr];
