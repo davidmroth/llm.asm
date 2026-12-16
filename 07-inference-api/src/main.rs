@@ -66,6 +66,11 @@ fn model(app: &App, id: &str, default: model::Effort) -> Value {
             "reasoning":!efforts.is_empty()
         }
     });
+    if let Some(window) = app.adapter.context_limit() {
+        metadata["context_window"] = json!(window);
+        metadata["max_output_tokens"] = json!(window - 1);
+        metadata["recommended_output_tokens"] = json!(16_384);
+    }
     if !efforts.is_empty() {
         metadata["capabilities"]["reasoning_efforts"] = json!(efforts);
         metadata["capabilities"]["default_reasoning_effort"] = json!(default);

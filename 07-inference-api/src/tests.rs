@@ -70,6 +70,15 @@ async fn model_discovery_reports_adapter_capabilities() {
         assert_eq!(list["data"][0], detail);
         assert_eq!(detail["input_modalities"], json!(["text"]));
         assert_eq!(detail["output_modalities"], json!(["text"]));
+        if name == qwen::MODEL {
+            for entry in list["data"].as_array().unwrap() {
+                assert_eq!(entry["context_window"], qwen::CONTEXT_TOKENS);
+                assert_eq!(entry["max_output_tokens"], qwen::CONTEXT_TOKENS - 1);
+                assert_eq!(entry["recommended_output_tokens"], 16_384);
+            }
+        } else {
+            assert!(detail.get("context_window").is_none());
+        }
         let mut expected = json!({"vision":false,"tool_calling":tools,"streaming":true,
             "conversation_id":true,"reasoning":name==qwen::MODEL});
         if name == qwen::MODEL {

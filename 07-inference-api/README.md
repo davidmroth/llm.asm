@@ -84,6 +84,10 @@ print(reply.choices[0].message.content)
 
 Use Chat Completions, not Responses. Send the complete history each turn.
 `GET /v1/models` and `GET /v1/models/{name}` extend OpenAI model metadata
+for Qwen and its aliases with `context_window` (524288 combined tokens),
+`max_output_tokens` (524287 theoretical ceiling before prompt accounting)
+and `recommended_output_tokens` (16384 for agent clients). These do not
+override request defaults. Both backends also extend model metadata
 with `input_modalities` and `output_modalities` (both `["text"]` by default)
 and a `capabilities` object. Vision-enabled Qwen reports `vision: true`
 and `input_modalities: ["text","image"]`. Both backends report
