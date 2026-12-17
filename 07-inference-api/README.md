@@ -11,7 +11,9 @@ No `<final>` wrapper is required. Reasoning shares the generation budget and
 is capped by effort (`low`: 2048, `high`: 8192, `xhigh`: 24576 tokens,
 reserving up to 2048 tokens or one quarter of smaller limits for the answer
 when `max_tokens >= 3`), forcing `</think>` when the cap is reached so the
-model can emit its answer or tool call.
+model can emit its answer or tool call. When function tools are enabled, a
+`<tool_call>` control token emitted before `</think>` implicitly closes the
+thinking block and parses the tool call.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
 502 or an SSE error, even with thinking disabled.
 

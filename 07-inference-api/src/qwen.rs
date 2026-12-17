@@ -1,4 +1,4 @@
-use crate::model::{Adapter, Effort, Prepared, Request};
+use crate::model::{Adapter, Effort, Prepared, Request, TokenKind};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -127,6 +127,15 @@ impl Adapter for Qwen {
 
     fn close_thinking_token(&self) -> Option<u32> {
         Some(248069)
+    }
+
+    fn classify_token(&self, bytes: &[u8]) -> TokenKind {
+        match bytes {
+            b"<think>" => TokenKind::ThinkStart,
+            b"</think>" => TokenKind::ThinkEnd,
+            b"<tool_call>" => TokenKind::ToolCallStart,
+            _ => TokenKind::Text,
+        }
     }
 
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {

@@ -1,3 +1,4 @@
+use crate::model::TokenKind;
 use std::{
     collections::VecDeque,
     sync::{
@@ -25,6 +26,7 @@ pub enum Event {
 
 pub struct Job {
     pub sampling: Option<crate::model::Sampling>,
+    adapter: &'static dyn crate::model::Adapter,
     conversation_id: Option<String>,
     thinking: Option<bool>,
     close_thinking_token: Option<u32>,
@@ -82,7 +84,6 @@ impl Telemetry {
 }
 
 struct ToolOutput {
-    adapter: &'static dyn crate::model::Adapter,
     names: Vec<String>,
     buffer: String,
     in_call: bool,
@@ -90,19 +91,36 @@ struct ToolOutput {
 }
 
 impl Job {
-    pub fn record_token(&mut self, bytes: &[u8], now: Instant) {
-        let Some(active) = self.thinking else { return };
+    pub fn record_token(&mut self, bytes: &[u8], now: Instant) -> TokenKind {
+        let kind = self.adapter.classify_token(bytes);
+        let Some(active) = self.thinking else {
+            return kind;
+        };
         let t = &mut self.telemetry;
-        if bytes == b"</think>" {
-            if let Some(start) = t.thinking_since.take() {
-                t.thinking_time += now.duration_since(start);
+        match kind {
+            TokenKind::ThinkEnd => {
+                if let Some(start) = t.thinking_since.take() {
+                    t.thinking_time += now.duration_since(start);
+                }
             }
-        } else if bytes == b"<think>" || active {
-            t.thinking_since.get_or_insert(now);
-            t.reasoning_tokens += u32::from(bytes != b"<think>");
-        } else {
-            t.output_tokens += 1;
+            TokenKind::ToolCallStart if active && self.tools.is_some() => {
+                if let Some(start) = t.thinking_since.take() {
+                    t.thinking_time += now.duration_since(start);
+                }
+                t.output_tokens += 1;
+            }
+            TokenKind::ThinkStart => {
+                t.thinking_since.get_or_insert(now);
+            }
+            _ if active => {
+                t.thinking_since.get_or_insert(now);
+                t.reasoning_tokens += 1;
+            }
+            _ => {
+                t.output_tokens += 1;
+            }
         }
+        kind
     }
     pub fn forced_token(&mut self, generated: u32, utf8_complete: bool) -> Option<u32> {
         if self.thinking != Some(true)
@@ -125,7 +143,7 @@ impl Job {
     }
     pub fn invalid_prefix(&self) -> bool {
         self.tools.as_ref().is_some_and(|tools| {
-            tools.in_call && tools.adapter.invalid_prefix(&tools.buffer, &tools.names)
+            tools.in_call && self.adapter.invalid_prefix(&tools.buffer, &tools.names)
         })
     }
     pub fn cancelled(&self) -> bool {
@@ -134,12 +152,22 @@ impl Job {
 
     pub async fn emit(&mut self, event: Event) -> bool {
         // The worker emits one vocabulary entry per frame, not arbitrary text chunks.
+        let tools_enabled = self.tools.is_some();
         if let (Some(active), Event::Text(text)) = (&mut self.thinking, &event) {
-            match text.as_str() {
-                "<think>" | "</think>" => {
-                    *active = text == "<think>";
+            match self.adapter.classify_token(text.as_bytes()) {
+                TokenKind::ThinkStart => {
+                    *active = true;
                     self.had_reasoning = true;
                     return true;
+                }
+                TokenKind::ThinkEnd => {
+                    *active = false;
+                    self.had_reasoning = true;
+                    return true;
+                }
+                TokenKind::ToolCallStart if *active && tools_enabled => {
+                    *active = false;
+                    self.had_reasoning = true;
                 }
                 _ if *active => return self.send(Event::Reasoning(text.clone())).await,
                 _ => {}
@@ -170,7 +198,7 @@ impl Job {
                 if tools.in_call {
                     return true;
                 }
-                let end = match tools.adapter.pending_call(&tools.buffer) {
+                let end = match self.adapter.pending_call(&tools.buffer) {
                     Some((start, complete)) => {
                         tools.in_call = complete;
                         start
@@ -191,7 +219,7 @@ impl Job {
                 ..
             } => {
                 let (prev_prompt, prev_generated) = tools.previous.unwrap_or_default();
-                let output = match tools.adapter.parse_calls(
+                let output = match self.adapter.parse_calls(
                     &tools.buffer,
                     &tools.names,
                     self.entry.id,
@@ -211,9 +239,7 @@ impl Job {
                             && tools.previous.is_none()
                             && generated < self.limit
                             && let Some(prefix) =
-                                tools
-                                    .adapter
-                                    .correction(&mut self.input, &tools.names, reason)
+                                self.adapter.correction(&mut self.input, &tools.names, reason)
                         {
                             tools.buffer = prefix;
                             tools.in_call = true;
@@ -469,6 +495,7 @@ impl Queue {
         s.bytes += queued_bytes;
         s.pending.push_back(Job {
             sampling,
+            adapter,
             images,
             queued_bytes,
             conversation_id,
@@ -483,7 +510,6 @@ impl Queue {
             },
             anchor_reports: Vec::new(),
             tools: (!names.is_empty()).then_some(ToolOutput {
-                adapter,
                 names,
                 buffer: String::new(),
                 in_call: false,

@@ -603,6 +603,108 @@ async fn reasoning_is_separate_before_tool_parsing() {
     }
 }
 
+struct ImplicitCloseBackend {
+    prior_reasoning: bool,
+}
+
+impl scheduler::Backend for ImplicitCloseBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        let mut generated = 0u32;
+        if self.prior_reasoning {
+            generated += 1;
+            job.record_token(b"checking script", tokio::time::Instant::now());
+            job.emit(Event::Text("checking script".into())).await;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        for frame in [
+            "<tool_call>",
+            "\n<function=lookup>\n<parameter=key>\ninitrd\n</parameter>\n</function>\n",
+            "</tool_call>",
+        ] {
+            generated += 1;
+            job.record_token(frame.as_bytes(), tokio::time::Instant::now());
+            job.emit(Event::Text(frame.into())).await;
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 16,
+            prompt: 32,
+            generated,
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_call_token_implicitly_closes_thinking_when_tools_enabled() {
+    for stream in [false, true] {
+        for prior_reasoning in [false, true] {
+            for tools_enabled in [true, false] {
+                let queue = Queue::new(1, 4096);
+                tokio::spawn(
+                    queue
+                        .clone()
+                        .run(ImplicitCloseBackend { prior_reasoning }),
+                );
+                let app = App {
+                    queue: queue.clone(),
+                    model: qwen::MODEL,
+                    adapter: &qwen::Qwen,
+                };
+                let request = serde_json::from_value(json!({
+                    "model": "qwen4-35b-a3b-low",
+                    "messages": [{"role": "user", "content": "Inspect initrd"}],
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                    "tool_choice": if tools_enabled { "auto" } else { "none" },
+                    "stream": stream,
+                    "max_tokens": 32
+                }))
+                .unwrap();
+                let response = generate::<true>(State(app), Ok(Json(request))).await;
+                assert_eq!(
+                    response.status().as_u16(),
+                    if tools_enabled || stream { 200 } else { 502 }
+                );
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body = std::str::from_utf8(&bytes).unwrap();
+                let history = queue.history();
+                let row = history.back().unwrap();
+                let stats = &row["reasoning"];
+                if tools_enabled {
+                    assert_eq!(row["status"], "ok");
+                    assert_eq!(row["calls"], 1);
+                    assert!(body.contains(r#""finish_reason":"tool_calls""#));
+                    assert!(
+                        body.contains(r#"\"key\":\"initrd\""#)
+                            || body.contains(r#"{"key":"initrd"}"#)
+                    );
+                    assert!(!body.contains("<tool_call>"));
+                    assert_eq!(body.contains("checking script"), prior_reasoning);
+                    assert_eq!(stats["tokens"], u32::from(prior_reasoning));
+                    assert_eq!(stats["output_tokens"], 3);
+                    assert_eq!(stats["exhausted"], false);
+                    if prior_reasoning {
+                        assert!(stats["thinking_ms"].as_u64().unwrap() >= 12);
+                    } else {
+                        assert_eq!(stats["thinking_ms"], 0);
+                    }
+                } else {
+                    assert_eq!(row["status"], "error");
+                    assert_eq!(row["calls"], 0);
+                    assert!(body.contains("reasoning ended without"));
+                    assert_eq!(stats["tokens"], 3 + u32::from(prior_reasoning));
+                    assert_eq!(stats["output_tokens"], 0);
+                }
+            }
+        }
+    }
+}
+
 struct Scripted {
     attempts: u8,
     fail_again: bool,

@@ -1,3 +1,4 @@
+use crate::model::TokenKind;
 use crate::scheduler::{Backend, Event, Job};
 use std::{
     ffi::OsString,
@@ -355,8 +356,8 @@ impl Backend for Worker {
             last = tokio::time::Instant::now();
             first.get_or_insert(last);
             generated += 1;
-            job.record_token(&bytes[old..], last);
-            if old != 0 && matches!(&bytes[old..], b"<think>" | b"</think>") {
+            let kind = job.record_token(&bytes[old..], last);
+            if old != 0 && kind != TokenKind::Text {
                 // Flush an incomplete character on its original side of the boundary.
                 let partial = String::from_utf8_lossy(&bytes[..old]).into_owned();
                 bytes.drain(..old);

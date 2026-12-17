@@ -1,6 +1,14 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Text,
+    ThinkStart,
+    ThinkEnd,
+    ToolCallStart,
+}
+
 pub trait Adapter: Sync {
     fn vision(&self) -> bool {
         false
@@ -16,6 +24,9 @@ pub trait Adapter: Sync {
     }
     fn close_thinking_token(&self) -> Option<u32> {
         None
+    }
+    fn classify_token(&self, _bytes: &[u8]) -> TokenKind {
+        TokenKind::Text
     }
     fn invalid_prefix(&self, _text: &str, _names: &[String]) -> bool {
         false
