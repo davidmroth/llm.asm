@@ -2,7 +2,7 @@
 bits 64
 default rel
 %include "constants.inc"
-%include "qwen4_format.inc"
+%include "model_format.inc"
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_exit_group, tok_encode_bpe
 global g_ctx, _start
 %define PROMPT_BYTES 16384

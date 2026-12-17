@@ -1,3 +1,6 @@
+; ============================================================================
+; prefill_profile.inc — Asynchronous cuEvent stage profiler for prefill passes
+; ============================================================================
 extern cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2
 extern sys_clock_ns, write_f64_2dp
 global pf_profile, pf_reference

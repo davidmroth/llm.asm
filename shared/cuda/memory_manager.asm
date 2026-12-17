@@ -1,0 +1,1269 @@
+; ============================================================================
+; memory_manager.asm — Model Loader, VRAM/Host Allocator & Recurrent State Mgr
+;
+; Single responsibility:
+;   - Host mmap of .asmbin + optional .ple.bin and header metadata unpacking
+;   - GPU permanent weight slab upload and dynamic VRAM prefill chunk sizing
+;   - Single-token decode & batched prefill device scratch / pinned DMA buffers
+;   - Worker recurrent/KV state reset, prefix checkpointing & live snapshotting
+; ============================================================================
+
+bits 64
+default rel
+
+%define ENGINE_MEM_OWNER 1
+%include "engine_state.inc"
+
+extern sys_openat_ro
+extern sys_close
+extern sys_fstat
+extern sys_mmap_file
+extern sys_mmap_anon
+extern sys_exit_group
+extern write_cstr
+
+extern cuda_init_device
+extern cuda_alloc
+extern cuda_memset_zero
+extern cuda_memset_zero_async
+extern cuda_host_register
+extern cuda_htod
+extern cuda_sync
+extern cuda_stream_create
+extern cuda_stream_sync
+extern cuda_free_bytes
+
+section .rodata
+err_open_model:     db "[ERR] Failed to open model .asmbin", 10, 0
+err_bad_magic:      db "[ERR] Invalid .asmbin v3 magic/version", 10, 0
+err_open_ple:       db "[ERR] Failed to open .ple.bin", 10, 0
+
+align 4
+f32_one:            dd 1.0
+
+section .bss
+alignb 16
+
+; --- CUDA Runtime & Shared Tokenizer Context ---
+global g_engine_rt
+global g_q4_rt
+global g_ctx
+g_engine_rt:
+g_q4_rt:            resb CU_RT_SIZE
+g_ctx:              resb CTX_SIZE
+
+; --- Host mmap & Model Config ---
+global g_model_base, g_model_size, g_embed_base
+global g_vision_count, g_vision_grids, g_vision_rows
+global g_layer_descs, g_ple_base, g_ple_size, g_ple_table
+g_model_base:       resq 1
+g_model_size:       resq 1
+g_embed_base:       resq 1
+g_vision_count:     resd 1
+g_vision_grids:     resd 8 * 3      ; first pad position, merged height, width
+alignb 32
+g_vision_rows:      resw MODEL_MAX_VISION_TOKENS * MODEL_VISION_HIDDEN
+g_layer_descs:      resq 1
+g_ple_base:         resq 1
+g_ple_size:         resq 1
+g_ple_table:        resq 1
+
+global g_cfg_hidden, g_cfg_hc, g_cfg_hc_d, g_cfg_hc_lr
+global g_cfg_nlayers, g_cfg_nheads, g_cfg_nkvh, g_cfg_head_dim, g_cfg_rope_dim
+global g_cfg_linkh, g_cfg_linvh, g_cfg_linhd, g_cfg_convk
+global g_cfg_nexp, g_cfg_topk, g_cfg_moe_inter, g_cfg_sh_inter
+global g_cfg_vocab, g_cfg_ple_idx, g_cfg_ple_convk, g_cfg_ple_dil
+global g_cfg_eos, g_cfg_max_seq, g_cfg_rms_eps, g_cfg_rope_theta, g_cfg_inv_hc
+global g_cfg_idx_nh, g_cfg_idx_kvh, g_cfg_idx_hd, g_cfg_idx_budget
+global g_cfg_idx_comp, g_cfg_idx_gbudget, g_cfg_n_lin_layers, g_cfg_n_full_layers
+g_cfg_hidden:       resd 1
+g_cfg_hc:           resd 1
+g_cfg_hc_d:         resd 1
+g_cfg_hc_lr:        resd 1
+g_cfg_nlayers:      resd 1
+g_cfg_nheads:       resd 1
+g_cfg_nkvh:         resd 1
+g_cfg_head_dim:     resd 1
+g_cfg_rope_dim:     resd 1
+g_cfg_linkh:        resd 1
+g_cfg_linvh:        resd 1
+g_cfg_linhd:        resd 1
+g_cfg_convk:        resd 1
+g_cfg_nexp:         resd 1
+g_cfg_topk:         resd 1
+g_cfg_moe_inter:    resd 1
+g_cfg_sh_inter:     resd 1
+g_cfg_vocab:        resd 1
+g_cfg_ple_idx:      resd 1
+g_cfg_ple_convk:    resd 1
+g_cfg_ple_dil:      resd 1
+g_cfg_eos:          resd 1
+g_cfg_max_seq:      resd 1
+g_cfg_rms_eps:      resd 1
+g_cfg_rope_theta:   resd 1
+g_cfg_inv_hc:       resd 1
+g_cfg_idx_nh:       resd 1
+g_cfg_idx_kvh:      resd 1
+g_cfg_idx_hd:       resd 1
+g_cfg_idx_budget:   resd 1
+g_cfg_idx_comp:     resd 1
+g_cfg_idx_gbudget:  resd 1
+g_cfg_n_lin_layers: resd 1
+g_cfg_n_full_layers: resd 1
+
+; --- GPU Weight Slab & Descriptors ---
+global g_d_slab, g_slab_bytes, g_off_final_hc, g_off_lm_wq, g_off_lm_ws, g_off_ple_gpu
+g_d_slab:           resq 1
+g_slab_bytes:       resq 1
+g_off_final_hc:     resq 1
+g_off_lm_wq:        resq 1
+g_off_lm_ws:        resq 1
+g_off_ple_gpu:      resq 1
+
+; --- GPU Scratch & Persistent State Pointers ---
+global g_d_h, g_d_hnorm, g_d_hc_lr, g_d_hc_up, g_d_hc_inj
+global g_d_x, g_d_xq, g_d_xmeta, g_d_qkv, g_d_qkv_conv, g_d_z, g_d_a, g_d_b
+global g_d_qg, g_d_q, g_d_gate, g_d_k, g_d_v, g_d_attn_out, g_d_y
+global g_d_router, g_d_exp_ids, g_d_exp_w, g_d_moe_act, g_d_moe_xq, g_d_moe_xmeta
+global g_d_sh_gu, g_d_sh_act, g_d_sh_out, g_d_sh_glogit
+global g_d_ple_emb, g_d_ple_k, g_d_ple_kn, g_d_ple_qn, g_d_ple_v
+global g_d_ple_gated, g_d_ple_gnorm, g_d_ple_cout, g_d_ple_cstate
+global g_d_logits, g_d_out_tok, g_d_pos, g_d_mrope, g_host_mrope
+global g_d_gqa_part_o, g_d_gqa_part_ml
+g_d_h:              resq 1
+g_d_hnorm:          resq 1
+g_d_hc_lr:          resq 1
+g_d_hc_up:          resq 1
+g_d_hc_inj:         resq 1
+g_d_x:              resq 1
+g_d_xq:             resq 1
+g_d_xmeta:          resq 1
+g_d_qkv:            resq 1
+g_d_qkv_conv:       resq 1
+g_d_z:              resq 1
+g_d_a:              resq 1
+g_d_b:              resq 1
+g_d_qg:             resq 1
+g_d_q:              resq 1
+g_d_gate:           resq 1
+g_d_k:              resq 1
+g_d_v:              resq 1
+g_d_attn_out:       resq 1
+g_d_y:              resq 1
+g_d_router:         resq 1
+g_d_exp_ids:        resq 1
+g_d_exp_w:          resq 1
+g_d_moe_act:        resq 1
+g_d_moe_xq:         resq 1
+g_d_moe_xmeta:      resq 1
+g_d_sh_gu:          resq 1
+g_d_sh_act:         resq 1
+g_d_sh_out:         resq 1
+g_d_sh_glogit:      resq 1
+g_d_ple_emb:        resq 1
+g_d_ple_k:          resq 1
+g_d_ple_kn:         resq 1
+g_d_ple_qn:         resq 1
+g_d_ple_v:          resq 1
+g_d_ple_gated:      resq 1
+g_d_ple_gnorm:      resq 1
+g_d_ple_cout:       resq 1
+g_d_ple_cstate:     resq 1
+g_d_logits:         resq 1
+g_d_out_tok:        resq 1
+g_d_pos:            resq 1
+g_d_mrope:          resq 1
+g_host_mrope:       resq 1
+g_d_gqa_part_o:     resq 1
+g_d_gqa_part_ml:    resq 1
+
+; CUDA stream & captured graphs (decode + prefill)
+global g_stream, g_graph_decode, g_graph_prefill
+g_stream:           resq 1
+g_graph_decode:     resq 1
+g_graph_prefill:    resq 1
+
+; Persistent layer states
+global g_d_lin_cstates, g_d_lin_ssm
+global g_d_kq_caches, g_d_ks_caches, g_d_vq_caches, g_d_vs_caches
+global g_lin_cstate_stride, g_lin_ssm_stride, g_kvq_layer_stride, g_kvs_layer_stride
+g_d_lin_cstates:    resq 1
+g_d_lin_ssm:        resq 1
+g_d_kq_caches:      resq 1
+g_d_ks_caches:      resq 1
+g_d_vq_caches:      resq 1
+g_d_vs_caches:      resq 1
+g_lin_cstate_stride: resq 1
+g_lin_ssm_stride:   resq 1
+g_kvq_layer_stride: resq 1
+g_kvs_layer_stride: resq 1
+
+; QSA Indexer scratch & compressed key cache
+global g_d_idx_qk, g_d_idx_q, g_d_idx_tails, g_d_idx_k_caches
+global g_d_idx_scores, g_d_idx_topk_groups
+global g_idx_k_layer_stride, g_idx_tail_stride, g_idx_max_groups
+g_d_idx_qk:         resq 1
+g_d_idx_q:          resq 1
+g_d_idx_tails:      resq 1
+g_d_idx_k_caches:   resq 1
+g_d_idx_scores:     resq 1
+g_d_idx_topk_groups: resq 1
+g_idx_k_layer_stride: resq 1
+g_idx_tail_stride:  resq 1
+g_idx_max_groups:   resq 1
+
+; Batched prefill state, host pinned staging & GPU scratch
+global g_pf_capacity, g_pf_B, g_pf_start_pos, g_host_pf_h, g_host_pf_ple
+g_pf_capacity:      resq 1
+g_pf_B:             resd 1
+g_pf_start_pos:     resd 1
+g_host_pf_h:        resq 1
+g_host_pf_ple:      resq 1
+
+; Contiguous size table during init, replaced by device pointers.
+global g_d_pf_h, g_d_pf_hnorm, g_d_pf_hc_lr, g_d_pf_hc_inj, g_d_pf_x, g_d_pf_y
+global g_d_pf_xq, g_d_pf_xmeta, g_d_pf_qkv, g_d_pf_qkv_conv, g_d_pf_z, g_d_pf_attn_out
+global g_d_pf_k, g_d_pf_v, g_d_pf_a, g_d_pf_b, g_d_pf_ple_emb, g_d_pf_router
+global g_d_pf_exp_ids, g_d_pf_exp_w, g_d_pf_moe_tasks, g_d_pf_moe_tok_idx, g_d_pf_moe_sorted_w
+global g_d_pf_sh_act, g_d_pf_sh_out, g_d_pf_sh_glogit
+global g_d_pf_idx_qk, g_d_pf_idx_q, g_d_pf_idx_scores, g_d_pf_idx_topk
+pf_scratch_begin:
+g_d_pf_h:           resq 1
+g_d_pf_hnorm:       resq 1
+g_d_pf_hc_lr:       resq 1
+g_d_pf_hc_inj:      resq 1
+g_d_pf_x:           resq 1
+g_d_pf_y:           resq 1
+g_d_pf_xq:          resq 1
+g_d_pf_xmeta:       resq 1
+g_d_pf_qkv:         resq 1
+g_d_pf_qkv_conv:    resq 1
+g_d_pf_z:           resq 1
+g_d_pf_attn_out:    resq 1
+g_d_pf_k:           resq 1
+g_d_pf_v:           resq 1
+g_d_pf_a:           resq 1
+g_d_pf_b:           resq 1
+g_d_pf_ple_emb:     resq 1
+g_d_pf_router:      resq 1
+g_d_pf_exp_ids:     resq 1
+g_d_pf_exp_w:       resq 1
+g_d_pf_moe_tasks:   resq 1
+g_d_pf_moe_tok_idx: resq 1
+g_d_pf_moe_sorted_w: resq 1
+g_d_pf_sh_act:      resq 1
+g_d_pf_sh_out:      resq 1
+g_d_pf_sh_glogit:   resq 1
+g_d_pf_idx_qk:      resq 1
+g_d_pf_idx_q:       resq 1
+g_d_pf_idx_scores:  resq 1
+g_d_pf_idx_topk:    resq 1
+pf_scratch_end:
+
+; Disjoint phase aliases into qkv / qkv_conv / z / attn_out / hnorm
+global g_d_pf_hc_up, g_d_pf_qg, g_d_pf_q, g_d_pf_gate
+global g_d_pf_moe_act, g_d_pf_moe_xq, g_d_pf_moe_xmeta, g_d_pf_sh_gu
+global g_d_pf_ple_k, g_d_pf_ple_kn, g_d_pf_ple_qn, g_d_pf_ple_v
+global g_d_pf_ple_gated, g_d_pf_ple_gnorm, g_d_pf_ple_cout
+g_d_pf_hc_up:       resq 1
+g_d_pf_qg:          resq 1
+g_d_pf_q:           resq 1
+g_d_pf_gate:        resq 1
+g_d_pf_moe_act:     resq 1
+g_d_pf_moe_xq:      resq 1
+g_d_pf_moe_xmeta:   resq 1
+g_d_pf_sh_gu:       resq 1
+g_d_pf_ple_k:       resq 1
+g_d_pf_ple_kn:      resq 1
+g_d_pf_ple_qn:      resq 1
+g_d_pf_ple_v:       resq 1
+g_d_pf_ple_gated:   resq 1
+g_d_pf_ple_gnorm:   resq 1
+g_d_pf_ple_cout:    resq 1
+
+; Host scratch buffers (pinned page-aligned DMA block: MODEL_HOST_DMA_BYTES)
+global g_host_h, g_host_ple, g_pos_host, g_out_tok_host, g_prev_tok1, g_prev_tok2
+alignb 4096
+g_host_h:           resd MODEL_MAX_HC_D
+g_host_ple:         resd MODEL_MAX_HIDDEN
+g_pos_host:         resd 1
+g_out_tok_host:     resd 1
+%if MODEL_HOST_DMA_PAD > 0
+g_host_dma_pad:     resb MODEL_HOST_DMA_PAD
+%endif
+g_prev_tok1:        resq 1
+g_prev_tok2:        resq 1
+g_statbuf:          resb STAT_SIZE
+
+section .text
+%ifdef ENGINE_WORKER
+%include "vision_positions.inc"
+%endif
+
+global engine_init
+global qwen4_init
+
+; ----------------------------------------------------------------------------
+; void engine_init(const char *model_path, const char *ple_path, uint32 max_seq)
+; Alias: qwen4_init
+; ----------------------------------------------------------------------------
+engine_init:
+qwen4_init:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 32             ; 5*8 + 8 + 32 = 80 (16B aligned)
+    mov     r12, rdi            ; model_path
+    mov     r13, rsi            ; ple_path (nullable)
+    mov     [rel g_cfg_max_seq], edx
+
+    ; 1. Open & mmap .asmbin v3
+    mov     rdi, r12
+    call    sys_openat_ro
+    test    rax, rax
+    js      .err_model
+    mov     rbx, rax            ; fd
+
+    mov     rdi, rbx
+    lea     rsi, [rel g_statbuf]
+    call    sys_fstat
+    mov     rax, [rel g_statbuf + STAT_ST_SIZE]
+    mov     [rel g_model_size], rax
+
+    mov     rdi, rax
+    mov     rsi, rbx
+    call    sys_mmap_file
+    mov     [rel g_model_base], rax
+    mov     r14, rax            ; header ptr
+
+    mov     rdi, rbx
+    call    sys_close
+
+    ; Validate magic & version
+    cmp     dword [r14 + Q4H_MAGIC], Q4_MAGIC
+    jne     .err_magic
+    cmp     dword [r14 + Q4H_VERSION], Q4_VERSION
+    jne     .err_magic
+
+    ; Unpack header config
+    mov     eax, [r14 + Q4H_HIDDEN_SIZE]
+    mov     [rel g_cfg_hidden], eax
+    mov     ecx, [r14 + Q4H_HC_COUNT]
+    mov     [rel g_cfg_hc], ecx
+    imul    eax, ecx
+    mov     [rel g_cfg_hc_d], eax
+
+    ; g_cfg_inv_hc = 1.0f / hc_count
+    cvtsi2ss xmm0, ecx
+    movss   xmm1, [rel f32_one]
+    divss   xmm1, xmm0
+    movss   [rel g_cfg_inv_hc], xmm1
+
+    mov     eax, [r14 + Q4H_HC_LOWRANK]
+    mov     [rel g_cfg_hc_lr], eax
+    mov     eax, [r14 + Q4H_N_LAYERS]
+    mov     [rel g_cfg_nlayers], eax
+    mov     eax, [r14 + Q4H_N_HEADS]
+    mov     [rel g_cfg_nheads], eax
+    mov     eax, [r14 + Q4H_N_KV_HEADS]
+    mov     [rel g_cfg_nkvh], eax
+    mov     eax, [r14 + Q4H_HEAD_DIM]
+    mov     [rel g_cfg_head_dim], eax
+    mov     eax, [r14 + Q4H_ROPE_DIM]
+    mov     [rel g_cfg_rope_dim], eax
+    mov     eax, [r14 + Q4H_LIN_K_HEADS]
+    mov     [rel g_cfg_linkh], eax
+    mov     eax, [r14 + Q4H_LIN_V_HEADS]
+    mov     [rel g_cfg_linvh], eax
+    mov     eax, [r14 + Q4H_LIN_HEAD_DIM]
+    mov     [rel g_cfg_linhd], eax
+    mov     eax, [r14 + Q4H_LIN_CONV_K]
+    mov     [rel g_cfg_convk], eax
+    mov     eax, [r14 + Q4H_N_EXPERTS]
+    mov     [rel g_cfg_nexp], eax
+    mov     eax, [r14 + Q4H_TOP_K]
+    mov     [rel g_cfg_topk], eax
+    mov     eax, [r14 + Q4H_MOE_INTER]
+    mov     [rel g_cfg_moe_inter], eax
+    mov     eax, [r14 + Q4H_SHARED_INTER]
+    mov     [rel g_cfg_sh_inter], eax
+    mov     eax, [r14 + Q4H_VOCAB_SIZE]
+    mov     [rel g_cfg_vocab], eax
+    mov     eax, [r14 + Q4H_PLE_LAYER_IDX]
+    mov     [rel g_cfg_ple_idx], eax
+    mov     eax, [r14 + Q4H_PLE_CONV_K]
+    mov     [rel g_cfg_ple_convk], eax
+    mov     eax, [r14 + Q4H_PLE_DILATION]
+    mov     [rel g_cfg_ple_dil], eax
+    mov     eax, [r14 + Q4H_EOS_TOKEN_ID]
+    mov     [rel g_cfg_eos], eax
+    mov     [rel g_prev_tok1], rax
+    mov     [rel g_prev_tok2], rax
+    mov     eax, [r14 + Q4H_RMS_EPS]
+    mov     [rel g_cfg_rms_eps], eax
+    mov     eax, [r14 + Q4H_ROPE_THETA]
+    mov     [rel g_cfg_rope_theta], eax
+
+    ; QSA sparse indexer config (0 if older unpatched file)
+    mov     eax, [r14 + Q4H_IDX_N_HEADS]
+    mov     [rel g_cfg_idx_nh], eax
+    mov     eax, [r14 + Q4H_IDX_KV_HEADS]
+    mov     [rel g_cfg_idx_kvh], eax
+    mov     eax, [r14 + Q4H_IDX_HEAD_DIM]
+    mov     [rel g_cfg_idx_hd], eax
+    mov     eax, [r14 + Q4H_IDX_BUDGET]
+    mov     [rel g_cfg_idx_budget], eax
+    mov     ecx, [r14 + Q4H_IDX_COMPRESS]
+    mov     [rel g_cfg_idx_comp], ecx
+    xor     edx, edx
+    test    ecx, ecx
+    jz      .idx_zero_gb
+    div     ecx
+    mov     edx, eax
+.idx_zero_gb:
+    mov     [rel g_cfg_idx_gbudget], edx
+
+    mov     rax, [r14 + Q4H_OFF_EMBED]
+    add     rax, r14
+    mov     [rel g_embed_base], rax
+
+    mov     rax, [r14 + Q4H_OFF_LAYER_DESC]
+    add     rax, r14
+    mov     [rel g_layer_descs], rax
+
+    ; Count linear vs full attention layers for right-sized state allocation
+    xor     ecx, ecx
+    xor     r8d, r8d            ; lin_layers
+    xor     r9d, r9d            ; full_layers
+    mov     edx, [rel g_cfg_nlayers]
+.cnt_layers:
+    cmp     ecx, edx
+    jge     .cnt_done
+    mov     rsi, rcx
+    imul    rsi, LD_SIZE
+    cmp     dword [rax + rsi + LD_LAYER_TYPE], LAYER_FULL_ATTN
+    je      .cnt_full
+    inc     r8d
+    jmp     .cnt_next
+.cnt_full:
+    inc     r9d
+.cnt_next:
+    inc     ecx
+    jmp     .cnt_layers
+.cnt_done:
+    mov     [rel g_cfg_n_lin_layers], r8d
+    mov     [rel g_cfg_n_full_layers], r9d
+
+    mov     rax, [r14 + Q4H_OFF_FINAL_HC]
+    mov     [rel g_off_final_hc], rax
+    mov     rax, [r14 + Q4H_OFF_LM_HEAD_WQ]
+    mov     [rel g_off_lm_wq], rax
+    mov     rax, [r14 + Q4H_OFF_LM_HEAD_WS]
+    mov     [rel g_off_lm_ws], rax
+    mov     rax, [r14 + Q4H_OFF_PLE_GPU]
+    mov     [rel g_off_ple_gpu], rax
+
+    ; Populate shared g_ctx tokenizer pointers for shared/tokenizer.asm
+    mov     rbx, [r14 + Q4H_OFF_TOKENIZER]
+    add     rbx, r14            ; tok_hdr base
+    lea     r15, [rel g_ctx]
+    mov     rax, [rbx + TOKH_OFF_B2T]
+    add     rax, rbx
+    mov     [r15 + CTX_B2T_PTR], rax
+    mov     rax, [rbx + TOKH_OFF_OFFSETS]
+    add     rax, rbx
+    mov     [r15 + CTX_TOK_OFFS_PTR], rax
+    mov     rax, [rbx + TOKH_OFF_BYTES]
+    add     rax, rbx
+    mov     [r15 + CTX_TOK_BYTES_PTR], rax
+    mov     rax, [rbx + TOKH_OFF_HT]
+    add     rax, rbx
+    mov     [r15 + CTX_HT_PTR], rax
+    mov     eax, [r14 + Q4H_HT_MASK]
+    mov     [r15 + CTX_HT_MASK], rax
+    mov     eax, [r14 + Q4H_VOCAB_SIZE]
+    mov     [r15 + CTX_VOCAB_SIZE], rax
+
+    ; 2. Optional host-mmap PLE table
+    test    r13, r13
+    jz      .skip_ple
+    mov     rdi, r13
+    call    sys_openat_ro
+    test    rax, rax
+    js      .err_ple
+    mov     rbx, rax
+    mov     rdi, rbx
+    lea     rsi, [rel g_statbuf]
+    call    sys_fstat
+    mov     rax, [rel g_statbuf + STAT_ST_SIZE]
+    mov     [rel g_ple_size], rax
+    mov     rdi, rax
+    mov     rsi, rbx
+    call    sys_mmap_file
+    mov     [rel g_ple_base], rax
+    mov     rdx, [rax + PLEH_TABLE_OFF]
+    add     rdx, rax
+    mov     [rel g_ple_table], rdx
+    mov     rdi, rbx
+    call    sys_close
+.skip_ple:
+
+    ; 3. Init GPU 0, pin host DMA staging block & load domain PTX modules
+    lea     rdi, [rel g_engine_rt]
+    xor     esi, esi
+    call    cuda_init_device
+
+    lea     rdi, [rel g_host_h]
+    mov     rsi, MODEL_HOST_DMA_BYTES
+    call    cuda_host_register
+
+    call    engine_load_kernels
+
+    ; 4. Upload GPU weight slab in 512 MiB chunks & initialize expert cache
+    mov     rax, [r14 + Q4H_GPU_SLAB_BYTES]
+    mov     [rel g_slab_bytes], rax
+    mov     rdi, rax
+    call    cuda_alloc
+    mov     [rel g_d_slab], rax
+
+    mov     rbx, [r14 + Q4H_OFF_GPU_SLAB]
+    add     rbx, r14            ; host src
+    mov     r12, rax            ; dev dst
+    mov     r13, [rel g_slab_bytes] ; remaining
+.up_lp:
+    test    r13, r13
+    jz      .up_done
+    mov     rax, 0x20000000     ; 512 MiB chunk
+    cmp     r13, rax
+    cmovb   rax, r13
+    mov     [rsp + 0], rax
+    mov     rdi, r12
+    mov     rsi, rbx
+    mov     rdx, rax
+    call    cuda_htod
+    mov     rax, [rsp + 0]
+    add     r12, rax
+    add     rbx, rax
+    sub     r13, rax
+    jmp     .up_lp
+.up_done:
+
+    mov     rdi, r14
+    call    expert_cache_init
+
+    ; 5. Allocate GPU scratch & persistent state buffers
+%assign reset_count 0
+%assign prefix_count 0
+%macro ALLOC_RECURRENT 2
+    ALLOC_ZERO %1, %2
+%ifdef ENGINE_WORKER
+    mov     [rel prefix_table + prefix_count * 24 + 16], rax
+    mov     rdi, [rel %2]
+    mov     [rel prefix_table + prefix_count * 24], rdi
+    mov     rdi, rax
+    call    cuda_alloc
+    mov     [rel prefix_table + prefix_count * 24 + 8], rax
+    mov     rax, [rsp + 8]
+    %assign prefix_count prefix_count + 1
+%endif
+%endmacro
+
+%macro ZERO_STATE 0
+%ifdef ENGINE_WORKER
+    mov     [rel reset_table + reset_count * 16], rdi
+    mov     [rel reset_table + reset_count * 16 + 8], rsi
+    %assign reset_count reset_count + 1
+%endif
+    call    cuda_memset_zero
+%endmacro
+
+%macro ALLOC_ZERO 2
+    mov     rdi, %1
+    mov     [rsp + 8], rdi
+    call    cuda_alloc
+    mov     [rel %2], rax
+    mov     rdi, rax
+    mov     rsi, [rsp + 8]
+    ZERO_STATE
+    mov     rax, [rsp + 8]
+%endmacro
+
+    mov     eax, [rel g_cfg_hc_d]
+    shl     rax, 2              ; hc_d * 4 bytes
+    mov     r12, rax
+    ALLOC_ZERO r12, g_d_h
+    ALLOC_ZERO r12, g_d_hnorm
+    ALLOC_ZERO r12, g_d_hc_up
+    ALLOC_ZERO r12, g_d_ple_k
+    ALLOC_ZERO r12, g_d_ple_kn
+    ALLOC_ZERO r12, g_d_ple_qn
+    ALLOC_ZERO r12, g_d_ple_gated
+    ALLOC_ZERO r12, g_d_ple_gnorm
+    ALLOC_ZERO r12, g_d_ple_cout
+
+    ; PLE conv state: hc_d * (ple_convk - 1) * ple_dil * 4
+    mov     eax, [rel g_cfg_ple_convk]
+    dec     eax
+    imul    eax, [rel g_cfg_ple_dil]
+    imul    rax, r12
+    ALLOC_RECURRENT rax, g_d_ple_cstate
+
+    mov     eax, [rel g_cfg_hc_lr]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_hc_lr
+    mov     eax, [rel g_cfg_hc]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_hc_inj
+
+    mov     eax, [rel g_cfg_hidden]
+    shl     rax, 2
+    mov     r13, rax
+    ALLOC_ZERO r13, g_d_x
+    ALLOC_ZERO r13, g_d_y
+    ALLOC_ZERO r13, g_d_sh_out
+    ALLOC_ZERO r13, g_d_ple_emb
+    ALLOC_ZERO r13, g_d_ple_v
+
+    ; Max Q8 activation buffer
+    ALLOC_ZERO MODEL_MAX_Q8_BYTES,      g_d_xq
+    ALLOC_ZERO MODEL_MAX_Q8_META_BYTES, g_d_xmeta
+
+    ; Linear & Full attention scratch
+    mov     eax, [rel g_cfg_linkh]
+    imul    eax, [rel g_cfg_linhd]
+    shl     eax, 1
+    mov     ecx, [rel g_cfg_linvh]
+    imul    ecx, [rel g_cfg_linhd]
+    add     eax, ecx            ; qkv_dim
+    mov     r15, rax            ; save qkv_dim
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_qkv
+    ALLOC_ZERO rax, g_d_qkv_conv
+
+    mov     eax, [rel g_cfg_linvh]
+    imul    eax, [rel g_cfg_linhd]
+    mov     ecx, [rel g_cfg_nheads]
+    imul    ecx, [rel g_cfg_head_dim]
+    cmp     eax, ecx
+    cmovb   eax, ecx            ; max(v_dim, nheads*head_dim)
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_z
+    ALLOC_ZERO rax, g_d_attn_out
+    ALLOC_ZERO rax, g_d_q
+    ALLOC_ZERO rax, g_d_gate
+    shl     rax, 1
+    ALLOC_ZERO rax, g_d_qg
+
+    mov     eax, [rel g_cfg_nkvh]
+    imul    eax, [rel g_cfg_head_dim]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_k
+    ALLOC_ZERO rax, g_d_v
+
+    mov     eax, [rel g_cfg_linvh]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_a
+    ALLOC_ZERO rax, g_d_b
+
+    ; MoE + Shared expert scratch
+    mov     eax, [rel g_cfg_nexp]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_router
+    mov     eax, [rel g_cfg_topk]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_exp_ids
+    ALLOC_ZERO rax, g_d_exp_w
+
+    mov     eax, [rel g_cfg_topk]
+    imul    eax, [rel g_cfg_moe_inter]
+    mov     rbx, rax
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_moe_act
+    ALLOC_ZERO rbx, g_d_moe_xq
+    shr     rbx, 5
+    shl     rbx, 3
+    ALLOC_ZERO rbx, g_d_moe_xmeta
+
+    mov     eax, [rel g_cfg_sh_inter]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_sh_act
+    shl     rax, 1
+    ALLOC_ZERO rax, g_d_sh_gu
+    ALLOC_ZERO 16,  g_d_sh_glogit
+
+    ; Logits + output token
+    mov     eax, [rel g_cfg_vocab]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_logits
+    ALLOC_ZERO 16,  g_d_out_tok
+
+    ; Persistent per-layer states: right-sized for linear vs full attention layers
+    mov     eax, [rel g_cfg_convk]
+    dec     eax
+    imul    rax, r15            ; qkv_dim * (convk - 1)
+    shl     rax, 2
+    mov     [rel g_lin_cstate_stride], rax
+    mov     ecx, [rel g_cfg_n_lin_layers]
+    imul    rax, rcx
+    ALLOC_RECURRENT rax, g_d_lin_cstates
+
+    mov     eax, [rel g_cfg_linhd]
+    imul    eax, eax
+    imul    eax, [rel g_cfg_linvh]
+    shl     rax, 2
+    mov     [rel g_lin_ssm_stride], rax
+    mov     ecx, [rel g_cfg_n_lin_layers]
+    imul    rax, rcx
+    ALLOC_RECURRENT rax, g_d_lin_ssm
+
+    ; Q4_0 KV caches (only for n_full_layers)
+    mov     eax, [rel g_cfg_max_seq]
+    mov     ecx, [rel g_cfg_nkvh]
+    imul    rax, rcx
+    mov     ecx, [rel g_cfg_head_dim]
+    shr     ecx, 1
+    imul    rax, rcx
+    mov     [rel g_kvq_layer_stride], rax
+    mov     ecx, [rel g_cfg_n_full_layers]
+    imul    rax, rcx
+    mov     r12, rax
+    ALLOC_ZERO r12, g_d_kq_caches
+    ALLOC_ZERO r12, g_d_vq_caches
+
+    mov     eax, [rel g_cfg_max_seq]
+    mov     ecx, [rel g_cfg_nkvh]
+    imul    rax, rcx
+    mov     ecx, [rel g_cfg_head_dim]
+    shr     ecx, 5
+    shl     ecx, 1              ; * 2 bytes per FP16 scale
+    imul    rax, rcx
+    mov     [rel g_kvs_layer_stride], rax
+    mov     ecx, [rel g_cfg_n_full_layers]
+    imul    rax, rcx
+    mov     r12, rax
+    ALLOC_ZERO r12, g_d_ks_caches
+    ALLOC_ZERO r12, g_d_vs_caches
+
+    ; QSA Sparse Indexer scratch & FP16 compressed key caches
+    cmp     dword [rel g_cfg_idx_hd], 0
+    je      .skip_idx_alloc
+    mov     eax, [rel g_cfg_idx_nh]
+    add     eax, [rel g_cfg_idx_kvh]
+    imul    eax, [rel g_cfg_idx_hd]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_idx_qk
+
+    mov     eax, [rel g_cfg_idx_nh]
+    imul    eax, [rel g_cfg_idx_hd]
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_idx_q
+
+    mov     eax, [rel g_cfg_idx_hd]
+    shl     rax, 2
+    mov     [rel g_idx_tail_stride], rax
+    mov     ecx, [rel g_cfg_n_full_layers]
+    imul    rax, rcx
+    ALLOC_RECURRENT rax, g_d_idx_tails
+
+    ; max_groups = (max_seq + 3) >> 2
+    mov     r13d, [rel g_cfg_max_seq]
+    add     r13d, 3
+    shr     r13d, 2             ; r13 = max_groups
+    mov     [rel g_idx_max_groups], r13
+    mov     eax, [rel g_cfg_idx_hd]
+    shl     rax, 1              ; * 2 bytes (FP16)
+    imul    rax, r13
+    mov     [rel g_idx_k_layer_stride], rax
+    mov     ecx, [rel g_cfg_n_full_layers]
+    imul    rax, rcx
+    ALLOC_ZERO rax, g_d_idx_k_caches
+
+    mov     rax, r13
+    shl     rax, 2              ; max_groups * 4 (FP32 scores)
+    ALLOC_ZERO rax, g_d_idx_scores
+
+    mov     eax, [rel g_cfg_idx_gbudget]
+    test    eax, eax
+    jnz     .alloc_topk
+    mov     eax, 4
+.alloc_topk:
+    shl     rax, 2
+    ALLOC_ZERO rax, g_d_idx_topk_groups
+.skip_idx_alloc:
+    ALLOC_ZERO 16,  g_d_pos
+%ifdef ENGINE_WORKER
+    ; Keep the device address stable across captured decode graph replays.
+    mov     edi, [rel g_cfg_max_seq]
+    imul    rdi, 12
+    call    cuda_alloc
+    mov     [rel g_d_mrope], rax
+    mov     edi, [rel g_cfg_max_seq]
+    imul    rdi, 12
+    call    sys_mmap_anon
+    mov     [rel g_host_mrope], rax
+%endif
+
+    ; Split-K FlashDecoding scratch for single-token decode (32 * nh * hd * 4)
+    mov     eax, [rel g_cfg_nheads]
+    imul    eax, [rel g_cfg_head_dim]
+    imul    rax, SPLIT_K * 4
+    ALLOC_ZERO rax, g_d_gqa_part_o
+    mov     eax, [rel g_cfg_nheads]
+    imul    rax, SPLIT_K * 8
+    ALLOC_ZERO rax, g_d_gqa_part_ml
+
+    ; Size one 1024-token unit before selecting the number that fit.
+%macro PF_SIZE 2
+    mov     qword [rel %2], %1
+%endmacro
+    mov     eax, [rel g_cfg_hc_d]
+    imul    r12, rax, PF_UNIT * 4
+    PF_SIZE r12, g_d_pf_h
+    PF_SIZE r12, g_d_pf_hnorm
+
+    mov     eax, [rel g_cfg_hidden]
+    imul    r13, rax, PF_UNIT * 4
+    PF_SIZE r13, g_d_pf_x
+    PF_SIZE r13, g_d_pf_y
+    PF_SIZE r13, g_d_pf_ple_emb
+    PF_SIZE r13, g_d_pf_sh_out
+
+    mov     eax, [rel g_cfg_hc_lr]
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_hc_lr
+    mov     eax, [rel g_cfg_hc]
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_hc_inj
+
+    ; Max K across Q4_0 batched GEMMs: max(hc_d, nheads*head_dim, linvh*linhd)
+    mov     eax, [rel g_cfg_nheads]
+    imul    eax, [rel g_cfg_head_dim]
+    mov     r14d, eax           ; r14 = q_dim
+    mov     ecx, [rel g_cfg_linvh]
+    imul    ecx, [rel g_cfg_linhd]
+    mov     r15d, ecx           ; r15 = v_dim
+    cmp     eax, ecx
+    cmovb   eax, ecx
+    cmp     eax, [rel g_cfg_hc_d]
+    cmovb   eax, [rel g_cfg_hc_d]
+    imul    rax, PF_UNIT        ; max_K * PF_UNIT bytes (int8 q8_0)
+    mov     rbx, rax
+    PF_SIZE rbx, g_d_pf_xq
+    shr     rbx, 5
+    shl     rbx, 3              ; (max_K / 32) * PF_UNIT * 8 bytes
+    PF_SIZE rbx, g_d_pf_xmeta
+
+    ; qkv_dim = 2*linkh*linhd + v_dim
+    mov     eax, [rel g_cfg_linkh]
+    imul    eax, [rel g_cfg_linhd]
+    shl     eax, 1
+    add     eax, r15d           ; qkv_dim
+    shl     rax, 2
+    ; Ensure g_d_pf_qkv fits max(qkv_dim*4, hc_d*4, 2*q_dim*4, topk*moe_inter*4, topk*hidden*4) * PF_UNIT
+    mov     ecx, [rel g_cfg_hc_d]
+    shl     rcx, 2
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    lea     rcx, [r14 * 8]      ; 2*q_dim*4
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, [rel g_cfg_moe_inter]
+    shl     rcx, 2
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, [rel g_cfg_hidden]
+    shl     rcx, 2
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_qkv
+
+    ; Ensure g_d_pf_qkv_conv fits max(qkv_dim*4, hc_d*4, q_dim*4, (topk*moe_inter/32)*8) * PF_UNIT
+    mov     eax, [rel g_cfg_linkh]
+    imul    eax, [rel g_cfg_linhd]
+    shl     eax, 1
+    add     eax, r15d
+    shl     rax, 2
+    mov     ecx, [rel g_cfg_hc_d]
+    shl     rcx, 2
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    lea     rcx, [r14 * 4]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, [rel g_cfg_moe_inter]
+    shr     ecx, 2              ; / 32 * 8
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_qkv_conv
+
+    ; Ensure g_d_pf_z fits max(v_dim*4, q_dim*4, hidden*4, topk*moe_inter) * PF_UNIT
+    mov     eax, r15d
+    cmp     eax, r14d
+    cmovb   eax, r14d
+    shl     rax, 2
+    mov     ecx, [rel g_cfg_hidden]
+    shl     rcx, 2
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, [rel g_cfg_moe_inter]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_z
+
+    ; Ensure g_d_pf_attn_out fits max(v_dim*4, q_dim*4, 2*sh_inter*4) * PF_UNIT
+    mov     eax, r15d
+    cmp     eax, r14d
+    cmovb   eax, r14d
+    shl     rax, 2
+    mov     ecx, [rel g_cfg_sh_inter]
+    shl     rcx, 3
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    imul    rax, PF_UNIT
+    PF_SIZE rax, g_d_pf_attn_out
+
+    mov     eax, [rel g_cfg_nkvh]
+    imul    eax, [rel g_cfg_head_dim]
+    imul    rax, PF_UNIT * 4
+    mov     rbx, rax
+    PF_SIZE rbx, g_d_pf_k
+    PF_SIZE rbx, g_d_pf_v
+
+    mov     eax, [rel g_cfg_linvh]
+    imul    rax, PF_UNIT * 4
+    mov     rbx, rax
+    PF_SIZE rbx, g_d_pf_a
+    PF_SIZE rbx, g_d_pf_b
+
+    mov     eax, [rel g_cfg_nexp]
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_router
+
+    mov     eax, [rel g_cfg_topk]
+    imul    rax, PF_UNIT * 4
+    mov     rbx, rax
+    PF_SIZE rbx, g_d_pf_exp_ids
+    PF_SIZE rbx, g_d_pf_exp_w
+    PF_SIZE rbx, g_d_pf_moe_tok_idx
+    PF_SIZE rbx, g_d_pf_moe_sorted_w
+
+    mov     eax, [rel g_cfg_nexp]
+    inc     eax
+    ; One header, one partial tile per expert and all complete tiles.
+    mov     ecx, [rel g_cfg_topk]
+    imul    ecx, PF_UNIT / 32
+    add     eax, ecx
+    shl     rax, 4
+    add     rax, 4095
+    and     rax, -4096
+    PF_SIZE rax, g_d_pf_moe_tasks
+
+    mov     eax, [rel g_cfg_sh_inter]
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_sh_act
+    PF_SIZE PF_UNIT * 4, g_d_pf_sh_glogit
+
+    cmp     dword [rel g_cfg_idx_hd], 0
+    je      .skip_pf_idx_alloc
+    mov     eax, [rel g_cfg_idx_nh]
+    add     eax, [rel g_cfg_idx_kvh]
+    imul    eax, [rel g_cfg_idx_hd]
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_idx_qk
+    mov     eax, [rel g_cfg_idx_nh]
+    imul    eax, [rel g_cfg_idx_hd]
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_idx_q
+    mov     rax, [rel g_idx_max_groups]
+    imul    rax, QSA_SUB_B * 4
+    PF_SIZE rax, g_d_pf_idx_scores
+    mov     eax, [rel g_cfg_idx_gbudget]
+    test    eax, eax
+    jnz     .alloc_pf_topk
+    mov     eax, 4
+.alloc_pf_topk:
+    imul    rax, PF_UNIT * 4
+    PF_SIZE rax, g_d_pf_idx_topk
+.skip_pf_idx_alloc:
+    lea     rsi, [rel pf_scratch_begin]
+    lea     rdi, [rel pf_scratch_end]
+    xor     ebx, ebx
+.sum_scratch:
+    add     rbx, [rsi]
+    add     rsi, 8
+    cmp     rsi, rdi
+    jb      .sum_scratch
+
+    ; Leave room for graphs and other GPU users. Preserve the original
+    ; one-unit minimum and the reference mode's chunk boundaries.
+    call    cuda_free_bytes
+    mov     r14d, 1
+    cmp     byte [rel pf_reference], 0
+    jne     .capacity_ready
+    sub     rax, 512 * 1024 * 1024
+    jbe     .capacity_ready
+    xor     edx, edx
+    div     rbx
+.try_larger:
+    cmp     r14, rax
+    jae     .capacity_ready
+    cmp     r14d, PF_MAX_B / PF_UNIT
+    jae     .capacity_ready
+    lea     ecx, [r14 + 1]
+    imul    ecx, PF_UNIT
+    cmp     ecx, [rel g_cfg_max_seq]
+    ja      .capacity_ready
+    imul    ecx, [rel g_cfg_topk]
+    cmp     ecx, 65535          ; quantization grid Y
+    ja      .capacity_ready
+    inc     r14d
+    jmp     .try_larger
+.capacity_ready:
+    imul    rax, r14, PF_UNIT
+    mov     [rel g_pf_capacity], rax
+    imul    rbx, r14
+    mov     rdi, rbx
+    call    cuda_alloc
+    mov     r15, rax
+    mov     rdi, rax
+    mov     rsi, rbx
+    ZERO_STATE
+    lea     rsi, [rel pf_scratch_begin]
+    lea     rdi, [rel pf_scratch_end]
+.bind_scratch:
+    mov     rax, [rsi]
+    test    rax, rax
+    jz      .next_scratch
+    imul    rax, r14
+    mov     [rsi], r15
+    add     r15, rax
+.next_scratch:
+    add     rsi, 8
+    cmp     rsi, rdi
+    jb      .bind_scratch
+
+    imul    r12, r14
+    imul    r13, r14
+    mov     rdi, r12
+    call    sys_mmap_anon
+    mov     [rel g_host_pf_h], rax
+    mov     rdi, rax
+    mov     rsi, r12
+    call    cuda_host_register
+    mov     rdi, r13
+    call    sys_mmap_anon
+    mov     [rel g_host_pf_ple], rax
+    mov     rdi, rax
+    mov     rsi, r13
+    call    cuda_host_register
+
+    ; Bind disjoint phase aliases
+    mov     rax, [rel g_d_pf_qkv]
+    mov     [rel g_d_pf_hc_up], rax
+    mov     [rel g_d_pf_ple_qn], rax
+    mov     [rel g_d_pf_qg], rax
+    mov     [rel g_d_pf_moe_act], rax
+    mov     [rel g_d_pf_ple_k], rax
+    mov     [rel g_d_pf_ple_gnorm], rax
+
+    mov     rax, [rel g_d_pf_z]
+    mov     [rel g_d_pf_q], rax
+    mov     [rel g_d_pf_moe_xq], rax
+    mov     [rel g_d_pf_ple_v], rax
+
+    mov     rax, [rel g_d_pf_qkv_conv]
+    mov     [rel g_d_pf_gate], rax
+    mov     [rel g_d_pf_moe_xmeta], rax
+    mov     [rel g_d_pf_ple_kn], rax
+    mov     [rel g_d_pf_ple_cout], rax
+
+    mov     rax, [rel g_d_pf_attn_out]
+    mov     [rel g_d_pf_sh_gu], rax
+    mov     rax, [rel g_d_pf_hnorm]
+    mov     [rel g_d_pf_ple_gated], rax
+
+    ; 6. Create non-blocking stream & capture decode + prefill CUDA Graphs
+    call    cuda_stream_create
+    mov     [rel g_stream], rax
+    call    engine_capture_graphs
+
+    add     rsp, 32
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+.err_model:
+    mov     edi, 2
+    lea     rsi, [rel err_open_model]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.err_magic:
+    mov     edi, 2
+    lea     rsi, [rel err_bad_magic]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.err_ple:
+    mov     edi, 2
+    lea     rsi, [rel err_open_ple]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+; ----------------------------------------------------------------------------
+%ifdef ENGINE_WORKER
+section .bss
+alignb 8
+reset_table:    resq reset_count * 2
+prefix_table:   resq prefix_count * 3
+prefix_history: resq 2
+
+section .rodata
+prefix_copy_op: db "cuMemcpyDtoDAsync_v2", 0
+
+section .text
+extern cuMemcpyDtoDAsync_v2, cuda_check_or_die
+extern snapshot_region
+
+global engine_prefix
+global qwen4_prefix
+; edi=0 saves, edi=1 restores. KV and completed index groups are
+; append-only. Order recurrent copies with prefill/decode on the same stream.
+engine_prefix:
+qwen4_prefix:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12d, edi
+    xor     r13d, r13d
+    lea     rsi, [rel g_prev_tok1]
+    lea     rdi, [rel prefix_history]
+    test    r12d, r12d
+    jz      .history
+    xchg    rsi, rdi
+.history:
+    movsq
+    movsq
+    lea     rbx, [rel prefix_table]
+.copy:
+    mov     rdx, [rbx+16]
+    test    rdx, rdx
+    jz      .next
+    mov     rsi, [rbx]
+    mov     rdi, [rbx+8]
+    test    r12d, r12d
+    jz      .issue
+    xchg    rsi, rdi
+.issue:
+    mov     rcx, [rel g_stream]
+    call    cuMemcpyDtoDAsync_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel prefix_copy_op]
+    call    cuda_check_or_die
+.next:
+    add     rbx, 24
+    inc     r13d
+    cmp     r13d, prefix_count
+    jb      .copy
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Walk live state at an aligned prefill boundary. Only the populated
+; portion of each layer belongs to the snapshot, not the capacity stride.
+global engine_snapshot
+global qwen4_snapshot
+engine_snapshot:
+qwen4_snapshot:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r15d, edi
+    call    cuda_sync
+    lea     rbx, [rel prefix_table]
+.state:
+    mov     rdi, [rbx]
+    mov     rsi, [rbx+16]
+    call    snapshot_region
+    add     rbx, 24
+    lea     rax, [rel prefix_table + prefix_count * 24]
+    cmp     rbx, rax
+    jb      .state
+%macro SNAP_LAYERS 2
+    mov     rbx, [rel %1]
+    mov     r12, [rel %2]
+    mov     rax, r12
+    imul    rax, r15
+    xor     edx, edx
+    mov     ecx, [rel g_cfg_max_seq]
+    div     rcx
+    mov     r13, rax
+    mov     r14d, [rel g_cfg_n_full_layers]
+%%loop:
+    test    r14, r14
+    jz      %%end
+    mov     rdi, rbx
+    mov     rsi, r13
+    call    snapshot_region
+    add     rbx, r12
+    dec     r14
+    jmp     %%loop
+%%end:
+%endmacro
+    SNAP_LAYERS g_d_kq_caches, g_kvq_layer_stride
+    SNAP_LAYERS g_d_vq_caches, g_kvq_layer_stride
+    SNAP_LAYERS g_d_ks_caches, g_kvs_layer_stride
+    SNAP_LAYERS g_d_vs_caches, g_kvs_layer_stride
+    SNAP_LAYERS g_d_idx_k_caches, g_idx_k_layer_stride
+    call    cuda_sync
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+global engine_reset
+global qwen4_reset
+engine_reset:
+qwen4_reset:
+    push    rbx
+    mov     eax, [rel g_cfg_eos]
+    mov     [rel g_prev_tok1], rax
+    mov     [rel g_prev_tok2], rax
+    ; Cancelled prefill may still be queued. Reset in stream order, leaving
+    ; the model and captured graphs intact. Optional allocations can be absent.
+    lea     rbx, [rel reset_table]
+.clear:
+    mov     rdi, [rbx]
+    mov     rsi, [rbx + 8]
+    test    rsi, rsi
+    jz      .next
+    mov     rdx, [rel g_stream]
+    call    cuda_memset_zero_async
+.next:
+    add     rbx, 16
+    lea     rax, [rel reset_table + reset_count * 16]
+    cmp     rbx, rax
+    jb      .clear
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    pop     rbx
+    ret
+%endif

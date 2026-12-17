@@ -22,6 +22,7 @@ extern cuCtxCreate_v2
 extern cuModuleLoadDataEx
 extern cuModuleGetFunction
 extern cuMemAlloc_v2
+extern cuMemGetInfo_v2
 extern cuMemFree_v2
 extern cuMemsetD8_v2
 extern cuMemsetD8Async
@@ -85,6 +86,7 @@ global cuda_load_ptx_mod_raw
 global cuda_get_function
 global cuda_get_fn_raw
 global cuda_load_ptx_kernel
+global cuda_free_bytes
 global cuda_alloc
 global cuda_free
 global cuda_memset_zero
@@ -372,8 +374,7 @@ cuda_load_ptx_kernel:
 
 ; ----------------------------------------------------------------------------
 ; uint64 cuda_free_bytes(void)
-extern cuMemGetInfo_v2
-global cuda_free_bytes
+; ----------------------------------------------------------------------------
 cuda_free_bytes:
     sub     rsp, 24
     mov     rdi, rsp
@@ -386,6 +387,7 @@ cuda_free_bytes:
     add     rsp, 24
     ret
 
+; ----------------------------------------------------------------------------
 ; CUdeviceptr cuda_alloc(uint64 bytes)
 ; ----------------------------------------------------------------------------
 cuda_alloc:
@@ -438,7 +440,7 @@ cuda_dtoh:
 
 ; ----------------------------------------------------------------------------
 ; void cuda_launch(CUfunction fn, const LaunchConfig *cfg)
-; Launches a kernel on default stream (0) with structured LaunchConfig.
+; Launches a kernel on cfg->stream with structured LaunchConfig.
 ; ----------------------------------------------------------------------------
 cuda_launch:
     push    rbx

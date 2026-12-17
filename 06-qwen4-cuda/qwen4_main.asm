@@ -10,17 +10,7 @@ default rel
 
 %include "constants.inc"
 %include "cuda_driver.inc"
-
-; --- Qwen4 Chat Template Special Token IDs ---
-%define Q4_TOK_ENDOFTEXT    248044
-%define Q4_TOK_IM_START     248045
-%define Q4_TOK_IM_END       248046
-%define Q4_TOK_THINK_S      248068
-%define Q4_TOK_THINK_E      248069
-%define Q4_TOK_USER         846
-%define Q4_TOK_ASSISTANT    74455
-%define Q4_TOK_NL           198
-%define Q4_TOK_NL2          271
+%include "model.inc"
 
 extern sys_clock_ns
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close

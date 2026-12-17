@@ -1,6 +1,11 @@
+; ============================================================================
+; vision_positions.inc — 3D M-RoPE (T, H, W) logical position table builder
 ; edi = total cache slots for this request (including generation).
 ; Physical KV addresses stay sequential; only rotary angles use this table.
+; ============================================================================
+global engine_prepare_positions
 global qwen4_prepare_positions
+engine_prepare_positions:
 qwen4_prepare_positions:
     push    rbx
     cmp     edi, [rel g_cfg_max_seq]

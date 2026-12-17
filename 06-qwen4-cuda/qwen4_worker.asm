@@ -2,10 +2,8 @@
 bits 64
 default rel
 %include "constants.inc"
+%include "model.inc"
 %define PROMPT_BYTES (4 * 1024 * 1024)
-%define VISION_START 248053
-%define VISION_END   248054
-%define IMAGE_PAD    248056
 extern g_cfg_hidden, g_vision_count, g_vision_grids, g_vision_rows
 extern qwen4_prepare_positions
 extern g_d_logits
@@ -280,9 +278,9 @@ _start:
     je      .selected
     call    sample_token
 .selected:
-    cmp     eax, 248044
+    cmp     eax, Q4_TOK_ENDOFTEXT
     je      .stop
-    cmp     eax, 248046
+    cmp     eax, Q4_TOK_IM_END
     je      .stop
     cmp     eax, [g_cfg_eos]
     je      .stop
@@ -372,7 +370,7 @@ sample_token:
 ; Vision markers arrive as control segments, never by interpreting user text.
 ; Validate the exact token spans before consuming each packed FP16 matrix.
 read_images:
-    cmp     dword [g_cfg_hidden], 2048
+    cmp     dword [g_cfg_hidden], MODEL_VISION_HIDDEN
     jne     fail
     call    read_word
     test    eax, eax

@@ -16,17 +16,30 @@ assert lib.cuDeviceGet(ctypes.byref(dev), 0) == 0
 ctx = ctypes.c_void_p()
 assert lib.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
 
-ptx_path = os.path.join(os.path.dirname(__file__), "kernels", "qwen4_kernels.ptx")
-ptx = open(os.path.join(os.path.dirname(ptx_path), "rotary.ptx"), "rb").read()
-ptx += open(ptx_path, "rb").read() + b"\x00"
-mod = ctypes.c_void_p()
-assert lib.cuModuleLoadData(ctypes.byref(mod), ptx) == 0
+KERNEL_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "shared", "cuda", "kernels"))
+
+
+def _load_ptx(*names: str) -> ctypes.c_void_p:
+    raw = b"".join(open(os.path.join(KERNEL_DIR, n), "rb").read() for n in names) + b"\x00"
+    m = ctypes.c_void_p()
+    assert lib.cuModuleLoadData(ctypes.byref(m), raw) == 0
+    return m
+
+
+MODULES = [
+    _load_ptx("hyperconnection.ptx"),
+    _load_ptx("deltanet.ptx"),
+    _load_ptx("rotary.ptx", "attention.ptx"),
+    _load_ptx("moe.ptx"),
+]
 
 
 def get_fn(name: str):
     fn = ctypes.c_void_p()
-    assert lib.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode()) == 0
-    return fn
+    for m in MODULES:
+        if lib.cuModuleGetFunction(ctypes.byref(fn), m, name.encode()) == 0:
+            return fn
+    raise AssertionError(f"Kernel not found in domain modules: {name}")
 
 
 def alloc_upload(arr: np.ndarray) -> ctypes.c_uint64:
@@ -242,7 +255,7 @@ def quantize_q4_0_split(w: np.ndarray):
 
 
 def test_hc_mix_mega():
-    mega_path = os.path.join(os.path.dirname(__file__), "kernels", "qwen4_megakernel.ptx")
+    mega_path = os.path.join(KERNEL_DIR, "hyperconnection_mega.ptx")
     mega_ptx = open(mega_path, "rb").read() + b"\x00"
     mega_mod = ctypes.c_void_p()
     assert lib.cuModuleLoadData(ctypes.byref(mega_mod), mega_ptx) == 0
@@ -299,7 +312,7 @@ def test_hc_mix_mega():
 
 
 def test_hc_fused_noncoop():
-    gemv_path = os.path.join(os.path.dirname(__file__), "kernels", "gemv_q4_0.ptx")
+    gemv_path = os.path.join(KERNEL_DIR, "gemv_q4_0.ptx")
     gemv_ptx = open(gemv_path, "rb").read() + b"\x00"
     gemv_mod = ctypes.c_void_p()
     assert lib.cuModuleLoadData(ctypes.byref(gemv_mod), gemv_ptx) == 0

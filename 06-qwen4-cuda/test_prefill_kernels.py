@@ -17,24 +17,27 @@ ctx = ctypes.c_void_p()
 assert lib.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
 
 
-def load_mod(rel_path: str):
-    p = os.path.join(os.path.dirname(__file__), rel_path)
-    raw = open(p, "rb").read() + b"\x00"
-    if os.path.basename(p) in ("qwen4_kernels.ptx", "qwen4_prefill.ptx"):
-        raw = open(os.path.join(os.path.dirname(p), "rotary.ptx"), "rb").read() + raw
+KERNEL_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "shared", "cuda", "kernels"))
+
+
+def load_mod(*names: str):
+    raw = b"".join(open(os.path.join(KERNEL_DIR, n), "rb").read() for n in names) + b"\x00"
     m = ctypes.c_void_p()
     log = ctypes.create_string_buffer(8192)
     opts = (ctypes.c_int * 2)(5, 6)
     vals = (ctypes.c_void_p * 2)(ctypes.cast(log, ctypes.c_void_p), 8192)
     rc = lib.cuModuleLoadDataEx(ctypes.byref(m), raw, 2, opts, vals)
-    assert rc == 0, f"JIT failed for {rel_path}: {rc}\n{log.value.decode()}"
+    assert rc == 0, f"JIT failed for {names}: {rc}\n{log.value.decode()}"
     return m
 
 
-def get_fn(m, name: str):
+def get_fn(mods, name: str):
     fn = ctypes.c_void_p()
-    assert lib.cuModuleGetFunction(ctypes.byref(fn), m, name.encode()) == 0
-    return fn
+    seq = mods if isinstance(mods, (list, tuple)) else (mods,)
+    for m in seq:
+        if lib.cuModuleGetFunction(ctypes.byref(fn), m, name.encode()) == 0:
+            return fn
+    raise AssertionError(f"Kernel not found: {name}")
 
 
 def alloc_upload(arr: np.ndarray) -> ctypes.c_uint64:
@@ -107,9 +110,15 @@ def quantize_q8_0_rowmajor_ref(x: np.ndarray) -> np.ndarray:
     return (q.astype(np.float32) * sx).reshape(B, K)
 
 
-mod_tc = load_mod(os.path.join("kernels", "gemm_q4_0_tc.ptx"))
-mod_q4 = load_mod(os.path.join("kernels", "qwen4_kernels.ptx"))
-mod_pf = load_mod(os.path.join("kernels", "qwen4_prefill.ptx"))
+mod_tc = load_mod("gemm_q4_0_tc.ptx")
+mod_domains = [
+    load_mod("hyperconnection.ptx"),
+    load_mod("deltanet.ptx"),
+    load_mod("rotary.ptx", "attention.ptx"),
+    load_mod("moe.ptx"),
+]
+mod_q4 = mod_domains
+mod_pf = mod_domains
 rng = np.random.default_rng(2026)
 
 

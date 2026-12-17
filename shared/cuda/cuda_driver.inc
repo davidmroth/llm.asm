@@ -3,6 +3,9 @@
 ; Pure x86-64 NASM (links directly against libcuda.so.1, zero C / zero nvcc)
 ; ============================================================================
 
+%ifndef SHARED_CUDA_DRIVER_INC
+%define SHARED_CUDA_DRIVER_INC
+
 %define CUDA_SUCCESS            0
 %define PF_MAX_B                4096
 
@@ -13,7 +16,7 @@
 %define Q4_BYTES_PER_BLOCK      16
 %define Q4_SCALE_BYTES          2
 
-; --- CudaRuntime struct (208 bytes) ---
+; --- CudaRuntime struct (192 bytes) ---
 %define CU_RT_DEVICE            0       ; int32 CUdevice
 %define CU_RT_CTX               8       ; CUcontext (void*)
 %define CU_RT_MODULE            16      ; CUmodule (void*)
@@ -34,3 +37,5 @@
 %define LAUNCH_PARAMS_PTR       32      ; void**
 %define LAUNCH_STREAM           40      ; CUstream (0 = default stream)
 %define LAUNCH_CFG_SIZE         48
+
+%endif

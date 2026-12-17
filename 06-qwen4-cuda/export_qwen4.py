@@ -2,7 +2,7 @@
 """
 export_qwen4.py — Streaming Qwen4-35B-A3B safetensors -> .asmbin v3 (Q4_0) + PLE table.
 
-Produces two directly mmap-able files matching 06-qwen4-cuda/qwen4_format.inc:
+Produces two directly mmap-able files matching shared/cuda/model_format.inc:
   1. <out>.asmbin   — Header + Tokenizer + FP16 embed_tokens (host) + Q4_0 GPU slab (~19.8 GB)
   2. <out>.ple.bin  — Host-mmap Per-Layer N-gram Embedding (PLE) table (0 VRAM)
 

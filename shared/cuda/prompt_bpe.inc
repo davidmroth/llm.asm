@@ -1,5 +1,8 @@
-; For long prompts, maintain a tournament of (rank, original byte position).
+; ============================================================================
+; prompt_bpe.inc — Fast O(N log N) tournament-tree BPE encoder for long prompts
 ; Only the merged token and its left neighbour can gain new outgoing pairs.
+; Requires PROMPT_BYTES, tok_encode_bpe, and g_ctx to be defined/imported.
+; ============================================================================
 section .bss
 alignb 8
 pair_tree: resq 2 * PROMPT_BYTES
