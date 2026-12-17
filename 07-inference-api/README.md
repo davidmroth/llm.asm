@@ -120,7 +120,8 @@ and `default_reasoning_effort: "off"` under `capabilities`. Populate the
 reasoning menu from this list and send the selected `reasoning_effort`
 on chat requests. Default omits the field. The mock reports `reasoning: false`.
 For pickers that group model IDs by suffix, discovery also lists chat aliases
-`qwen4-35b-a3b-{none,low,high,xhigh}`. They share one worker. `none` means
+`qwen4-35b-a3b-{none,low,high,xhigh}` or
+`qwen3.8-flash-next-{none,low,medium,xhigh}`. They share one worker. `none` means
 off; the base ID remains the default. Send the selected alias as `model`
 without a conflicting `reasoning_effort` or `enable_thinking`.
 

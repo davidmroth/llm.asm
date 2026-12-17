@@ -4,30 +4,46 @@ use model::Adapter;
 
 #[tokio::test]
 async fn picker_variants_select_the_advertised_effort() {
+    check_picker(qwen::MODEL, &qwen::Qwen, "high", "off").await;
+    for profile in [&qwen::Profile::FlashNext, &qwen::Profile::FlashNext512K] {
+        check_picker("qwen3.8-flash-next", profile, "medium", "xhigh").await;
+    }
+}
+
+async fn check_picker(
+    model: &'static str,
+    adapter: &'static dyn Adapter,
+    middle: &str,
+    default: &str,
+) {
     let app = App {
         queue: Queue::new(1, 4096),
-        model: qwen::MODEL,
-        adapter: &qwen::Qwen,
+        model,
+        adapter,
     };
     let Json(list) = models(State(app.clone())).await;
     assert_eq!(list["data"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        list["data"][0]["capabilities"]["default_reasoning_effort"],
+        default
+    );
     for (suffix, effort) in [
         ("none", "off"),
         ("low", "low"),
-        ("high", "high"),
+        (middle, middle),
         ("xhigh", "xhigh"),
     ] {
         let queue = Queue::new(1, 4096);
         if effort == "off" {
             tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
         } else {
-            tokio::spawn(queue.clone().run(ThinkingBackend(true)));
+            tokio::spawn(queue.clone().run(ThinkingBackend(true, adapter.flash_next())));
         }
         let app = App {
             queue: queue.clone(),
             ..app.clone()
         };
-        let id = format!("{}-{suffix}", qwen::MODEL);
+        let id = format!("{model}-{suffix}");
         let row = list["data"]
             .as_array()
             .unwrap()
@@ -242,7 +258,7 @@ async fn queue_heartbeats_and_disconnect() {
     assert!(q.submit(vec![1; 128], 1).is_some());
 }
 
-struct ThinkingBackend(bool);
+struct ThinkingBackend(bool, bool);
 
 fn post_tool_request(stream: bool) -> model::Request {
     serde_json::from_value(json!({
@@ -614,10 +630,12 @@ async fn enforced_reasoning_budget_forces_close_and_completes_tool_call() {
 
 impl scheduler::Backend for ThinkingBackend {
     async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
-        assert!(
-            job.input
-                .ends_with(&[0x80000000u32 | 248068, 0].map(u32::to_le_bytes).concat())
-        );
+        let mut suffix = vec![0x80000000u32 | 248068];
+        if self.1 {
+            suffix.push(0x80000000 | 198);
+        }
+        suffix.push(0);
+        assert!(job.input.ends_with(&suffix.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()));
         job.record_token(b"<tool_call>private", tokio::time::Instant::now());
         job.emit(Event::Text("<tool_call>private".into())).await;
         tokio::time::sleep(Duration::from_millis(12)).await;
@@ -647,7 +665,7 @@ async fn reasoning_is_separate_before_tool_parsing() {
     for stream in [false, true] {
         for answer in [false, true] {
             let queue = Queue::new(1, 4096);
-            tokio::spawn(queue.clone().run(ThinkingBackend(answer)));
+            tokio::spawn(queue.clone().run(ThinkingBackend(answer, false)));
             let app = App {
                 queue: queue.clone(),
                 model: "test",

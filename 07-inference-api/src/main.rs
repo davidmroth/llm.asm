@@ -48,16 +48,14 @@ fn failure(status: u16, message: &str) -> Response {
 }
 
 fn model(app: &App, id: &str, default: model::Effort) -> Value {
-    let mut efforts: Vec<_> = app
+    let efforts: Vec<_> = app
         .adapter
         .reasoning_variants()
         .iter()
         .map(|(_, level)| level)
         .collect();
-    let default = if app.adapter.flash_next() {
-        use model::Effort::*;
-        efforts = vec![&Off, &Low, &Medium, &Xhigh];
-        Xhigh
+    let default = if id == app.model && app.adapter.flash_next() {
+        model::Effort::Xhigh
     } else {
         default
     };

@@ -184,7 +184,12 @@ impl Adapter for Profile {
     }
     fn reasoning_variants(&self) -> &'static [(&'static str, Effort)] {
         if !matches!(self, Self::Qwen) {
-            return &[];
+            return &[
+                ("qwen3.8-flash-next-none", Effort::Off),
+                ("qwen3.8-flash-next-low", Effort::Low),
+                ("qwen3.8-flash-next-medium", Effort::Medium),
+                ("qwen3.8-flash-next-xhigh", Effort::Xhigh),
+            ];
         }
         &[
             ("qwen4-35b-a3b-none", Effort::Off),
