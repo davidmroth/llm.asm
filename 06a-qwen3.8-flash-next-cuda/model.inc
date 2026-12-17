@@ -19,6 +19,13 @@
 %define MODEL_MAX_Q8_META_BYTES     4096
 %define MODEL_EXPERT_CACHE_MODE     0       ; overridden by Q4F_HOST_EXPERTS
 %define MODEL_DUAL_GPU              1
+%define MODEL_Q2_GGUF               1
+%define Q2_LAYERS                   48
+%define Q2_EXPERTS                  512
+%define Q2_BLOCKS                   (2560 * 640 / 64)
+%define Q2_PLANE_BYTES              (Q2_EXPERTS * Q2_BLOCKS * 18)
+%define Q2_LAYER_BYTES              (3 * Q2_PLANE_BYTES)
+%define Q2_DEVICE_BYTES             (Q2_LAYER_BYTES * (Q2_LAYERS / 2))
 
 %define MODEL_BANNER_STR            "=== llm.asm Qwen3.8-Flash-Next Pure NASM + sm_86 PTX Engine ==="
 %define MODEL_BIN_NAME              "flash-next-gpu"

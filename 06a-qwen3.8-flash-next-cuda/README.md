@@ -20,7 +20,33 @@ state, residual stream and PLE input. Each GPU has local prefill scratch
 and a separate expert cache;
 `--expert-cache-mb` limits each cache individually. The banner reports their
 combined capacity, not the number of populated slots. Cold disk reads can
-dominate latency. Use single GPU for `--profile-prefill`.
+dominate latency. `--profile-prefill` reports the first dual-GPU chunk in
+device order (GPU 0 then GPU 1). Single GPU samples at position 49152.
+
+## Fully resident Q2_0 experts
+
+Pass the first [GSQ-RCO Q2_0 GGUF shard](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
+alongside the existing host-expert export. The GGUF replaces only routed
+experts, not the tokenizer, dense weights, shared experts or PLE. No second
+GGUF shard or additional conversion is required.
+
+```sh
+gguf="$HOME/models/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+./build/flash-next-gpu -m "$model" --ple "$model.ple.bin" --q2-gguf "$gguf" \
+  -c 8192 --bench-prefill 8192 -n 1
+./build/flash-next-worker "$model" "$model.ple.bin" --q2-gguf "$gguf"
+```
+
+`--q2-gguf` implies dual GPU, defaults to a 32768-token context and cannot
+be combined with `--expert-cache-mb`. Use two peer-connected GPUs with
+24 GiB each available. Each holds 24 layers of compressed experts, a local
+dense slab and temporary space for one expanded layer. PTX widens Q2 codes
+into the existing Q4 dot-product layout without changing their values.
+Decode expands only the routed experts. Q2 weights differ from the original
+Q4 weights, so generated answers and quality can change. Omit `--q2-gguf`
+to return to the original model. Benchmarks exclude startup weight uploads.
+
+## Host-cached Q4 benchmarking
 
 Keep the `.asmbin` on local NVMe. Dual-GPU Tensor Core prefill uses up to
 4096 tokens per chunk, limited by context and memory. Measure the full

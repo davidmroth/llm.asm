@@ -2,6 +2,98 @@
 .target sm_86
 .address_size 64
 
+// Flash Next: [gate, up, down][512 experts][25600 blocks of 64].
+// Four lanes per block widen consecutive 2-bit codes to split Q4 nibbles
+// without rounding: (code - 1) == ((code + 7) - 8).
+.visible .entry expand_q2_experts(
+    .param .u64 src, .param .u64 ids, .param .u64 dst, .param .u64 scales,
+    .param .u64 tasks
+)
+{
+    .reg .u32 %t, %y, %e, %p, %in, %out, %lane, %a, %b, %tmp;
+    .reg .u64 %base, %ptr, %off;
+    .reg .pred %selected, %down, %first, %skip;
+    mov.u32 %y, %ctaid.y;
+    div.u32 %e, %y, 3;
+    rem.u32 %p, %y, 3;
+    // Short prefill: sorted tasks have one or more adjacent tiles per expert.
+    // Only the first tile writes its expert's expansion.
+    ld.param.u64 %base, [tasks];
+    setp.eq.u64 %skip, %base, 0;
+    @%skip bra Q2_IDS;
+    ld.global.u32 %tmp, [%base];
+    setp.ge.u32 %skip, %e, %tmp;
+    @%skip ret;
+    mul.wide.u32 %off, %e, 16;
+    add.u64 %ptr, %base, %off;
+    setp.eq.u32 %first, %e, 0;
+    ld.global.u32 %e, [%ptr+16];
+    @%first bra Q2_EXPAND;
+    ld.global.u32 %tmp, [%ptr];
+    setp.eq.u32 %skip, %tmp, %e;
+    @%skip ret;
+    bra Q2_EXPAND;
+Q2_IDS:
+    ld.param.u64 %base, [ids];
+    setp.ne.u64 %selected, %base, 0;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %ptr, %base, %off;
+    @%selected ld.global.u32 %e, [%ptr];
+Q2_EXPAND:
+    mad.lo.u32 %in, %p, 512, %e;
+    mad.lo.u32 %out, %e, 2, %p;
+    setp.eq.u32 %down, %p, 2;
+    @%down add.u32 %out, %e, 1024;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %tmp, %tid.x;
+    mad.lo.u32 %t, %t, 256, %tmp;
+    and.b32 %lane, %t, 3;
+    shr.u32 %t, %t, 2;
+    mad.lo.u32 %in, %in, 25600, %t;
+    mad.lo.u32 %out, %out, 25600, %t;
+    ld.param.u64 %base, [src];
+    mad.lo.u32 %tmp, %in, 18, 0;
+    mad.lo.u32 %tmp, %lane, 4, %tmp;
+    cvt.u64.u32 %off, %tmp;
+    add.u64 %ptr, %base, %off;
+    ld.global.u16 %a, [%ptr+2];
+    ld.global.u16 %b, [%ptr+4];
+    setp.eq.u32 %first, %lane, 0;
+    @%first ld.global.u16 %tmp, [%ptr];
+    @%first mad.lo.u32 %tmp, %tmp, 65536, %tmp;
+    ld.param.u64 %base, [scales];
+    mul.wide.u32 %off, %out, 4;
+    add.u64 %ptr, %base, %off;
+    @%first st.global.u32 [%ptr], %tmp;
+
+    shl.b32 %tmp, %a, 8;
+    or.b32 %a, %a, %tmp;
+    and.b32 %a, %a, 0x00ff00ff;
+    shl.b32 %tmp, %a, 4;
+    or.b32 %a, %a, %tmp;
+    and.b32 %a, %a, 0x0f0f0f0f;
+    shl.b32 %tmp, %a, 2;
+    or.b32 %a, %a, %tmp;
+    and.b32 %a, %a, 0x33333333;
+    add.u32 %a, %a, 0x77777777;
+    shl.b32 %tmp, %b, 8;
+    or.b32 %b, %b, %tmp;
+    and.b32 %b, %b, 0x00ff00ff;
+    shl.b32 %tmp, %b, 4;
+    or.b32 %b, %b, %tmp;
+    and.b32 %b, %b, 0x0f0f0f0f;
+    shl.b32 %tmp, %b, 2;
+    or.b32 %b, %b, %tmp;
+    and.b32 %b, %b, 0x33333333;
+    add.u32 %b, %b, 0x77777777;
+    ld.param.u64 %base, [dst];
+    mad.lo.u32 %tmp, %out, 4, %lane;
+    mul.wide.u32 %off, %tmp, 8;
+    add.u64 %ptr, %base, %off;
+    st.global.v2.u32 [%ptr], {%a, %b};
+    ret;
+}
+
 // ============================================================================
 // moe.ptx -- MoE Softmax Top-K Router, DP4A Routed Experts & Shared Expert SwiGLU sm_86 PTX Kernels
 // Pure ASCII PTX (no nvcc, JIT-compiled by libcuda.so.1 via cuModuleLoadDataEx)

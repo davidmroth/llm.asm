@@ -8,6 +8,7 @@
 ;   - EXPERT_HOST_CACHED (1): NVMe/RAM mmap-backed EXP_SLAB with a bounded
 ;     VRAM LRU slot cache, pinned DMA staging ring, async HtoD streaming,
 ;     and multi-wave batched prefill scheduling.
+;   - EXPERT_Q2_RESIDENT (2): GGUF planes in VRAM with local expansion scratch.
 ; ============================================================================
 
 bits 64
@@ -103,6 +104,9 @@ g_pf_wave_cursor:           resd 1
 g_pf_wave_pad:              resd 1
 
 section .text
+%ifdef MODEL_Q2_GGUF
+%include "q2_gguf.inc"
+%endif
 %ifdef MODEL_DUAL_GPU
 global swap_expert_cache
 swap_expert_cache:
@@ -119,7 +123,7 @@ global expert_cache_next_prefill_wave
 
 ; ----------------------------------------------------------------------------
 ; void expert_cache_init(const void *model_hdr)
-; Initializes expert residency from header flags (0=resident slab, 1=host LRU).
+; A GGUF override bypasses the base model's host LRU.
 ; ----------------------------------------------------------------------------
 expert_cache_init:
     push    rbx
@@ -133,6 +137,14 @@ expert_cache_init:
     mov     qword [rel g_expert_cache_hits], 0
     mov     qword [rel g_expert_cache_misses], 0
     mov     qword [rel g_expert_cache_total], 0
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .base
+    mov     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    call    q2_load
+    jmp     .ret
+.base:
+%endif
 
     test    dword [r12 + Q4H_FLAGS], Q4F_HOST_EXPERTS
     jnz     .host_mode
@@ -664,8 +676,8 @@ expert_resolve_slot:
 ; the CUdeviceptr of slot IDs for moe_gate_up_dp4a / moe_down_dp4a.
 ; ----------------------------------------------------------------------------
 expert_cache_prepare_decode:
-    cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
-    jne     .host_decode
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    je      .host_decode
     mov     rax, [rel g_d_exp_ids]
     ret
 

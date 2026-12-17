@@ -118,6 +118,50 @@ mod_moe = load_mod("moe.ptx")
 rng = np.random.default_rng(2027)
 
 
+def test_q2_expert_expansion():
+    # Probe both ends of each plane, including the last expert and negative scales.
+    blocks = 25600
+    plane = blocks * 512
+    ids = np.array([511, 0], dtype=np.uint32)
+    src = alloc_empty(3 * plane * 18)
+    dst = alloc_empty(3 * plane * 32)
+    scales = alloc_empty(3 * plane * 4)
+    selected = alloc_upload(ids)
+    tasks = alloc_upload(np.array([[3, 0, 0, 0], [0, 0, 33, 0], [0, 32, 33, 0],
+                                   [511, 33, 34, 0]], dtype=np.uint32))
+    kernel = get_fn(mod_moe, "expand_q2_experts")
+    try:
+        for expert in ids.tolist():
+            for proj in range(3):
+                raw = np.arange(18, dtype=np.uint8) * 13 + (expert % 13 + proj)
+                raw[:2] = np.array([(-1)**proj * (expert + 1)], dtype="<f2").view(np.uint8)
+                for block in (0, blocks - 1):
+                    offset = ((proj * 512 + expert) * blocks + block) * 18
+                    ptr = ctypes.c_uint64(src.value + offset)
+                    assert lib.cuMemcpyHtoD_v2(ptr, raw.ctypes.data_as(ctypes.c_void_p), 18) == 0
+        null = ctypes.c_uint64(0)
+        for index, table, count in ((selected, null, len(ids)), (null, tasks, 4), (null, null, 512)):
+            assert lib.cuMemsetD8_v2(dst, 0, 3 * plane * 32) == 0
+            assert lib.cuMemsetD8_v2(scales, 0, 3 * plane * 4) == 0
+            launch(kernel, (400, count * 3, 1), (256, 1, 1), [src, index, dst, scales, table])
+            for expert in ids.tolist():
+                for proj in range(3):
+                    row = 2 * expert + proj if proj < 2 else 1024 + expert
+                    for block in (0, blocks - 1):
+                        i = (proj * 512 + expert) * blocks + block
+                        j = row * blocks + block
+                        raw = download(ctypes.c_uint64(src.value + i * 18), 18, np.uint8)
+                        codes = ((raw[2:, None] >> np.arange(0, 8, 2)) & 3).flatten() + 7
+                        expected = codes[::2] | (codes[1::2] << 4)
+                        got = download(ctypes.c_uint64(dst.value + j * 32), 32, np.uint8)
+                        scale = download(ctypes.c_uint64(scales.value + j * 4), 4, np.uint8)
+                        np.testing.assert_array_equal(got, expected)
+                        np.testing.assert_array_equal(scale, np.tile(raw[:2], 2))
+    finally:
+        free_dptr(src, dst, scales, selected, tasks)
+    print("  [PASS] Q2_0 gate/up/down codes and signed scales (selected, bucketed and full)")
+
+
 def test_moe_router_512_top10():
     nexp, topk = 512, 10
     # Single-token router: include high logits in 256..511 to force upper-half selection
@@ -530,6 +574,7 @@ def test_end_to_end_synthetic_and_tokenizer():
 
 if __name__ == "__main__":
     print("=== Running Qwen3.8-Flash-Next Kernel & End-to-End Parity Tests ===")
+    test_q2_expert_expansion()
     test_moe_router_512_top10()
     test_moe_512_top10_decode_and_prefill()
     test_hc_and_deltanet_flash_next_dims()

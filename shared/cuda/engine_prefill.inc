@@ -144,9 +144,10 @@ pf_run_deltanet_chunks:
     imul    rcx, 128
     shl     rcx, 1              ; stride = nvh * B * 128 * 2 bytes (per FP16 buffer)
     lea     rdx, [rcx * 4]      ; 4 buffers (W, U, Qd, Kd)
-    mov     eax, r14d
-    imul    rax, [rel g_pf_capacity]
-    shl     rax, 2
+    ; QKV is also the MoE scatter buffer. Its allocation can be larger
+    ; than qkv_dim * capacity, notably for Flash Next's 48 value heads.
+    mov     rax, [rel g_d_pf_qkv_conv]
+    sub     rax, [rel g_d_pf_qkv]
     cmp     rdx, rax
     ja      .dn_serial
 
@@ -717,8 +718,16 @@ pf_run_moe_and_shared:
     shr     r8d, 5
     call    run_quant_q8_bm
 
-    cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
-    jne     .pf_moe_cached
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    je      .pf_moe_cached
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .gu_ready
+    mov     edi, r13d
+    xor     esi, esi
+    call    expand_q2_layer
+.gu_ready:
+%endif
 
     mark expert_conversion
     ; moe_gate_up_grouped_tc -> g_d_pf_moe_act [B*topk, moe_inter]
@@ -1005,8 +1014,17 @@ qwen4_prefill_chunk:
     mov     qword [rsp + 16], 0 ; full_idx
     cmp     byte [rel pf_profile], 0
     je      .stage_input
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      .single_sample
+    test    esi, esi
+    jnz     .stage_input
+    jmp     .sample
+.single_sample:
+%endif
     cmp     esi, 49152
     jne     .stage_input
+.sample:
     mov     byte [rel pf_active], 1
     call    sys_clock_ns
     mov     [rel pf_start], rax
@@ -1082,7 +1100,38 @@ qwen4_prefill_chunk:
 .layer_lp:
     cmp     ebp, [rel g_cfg_nlayers]
     jge     .finish
+%ifdef MODEL_DUAL_GPU
+    ; Flush each device's events before switching CUDA contexts.
+    cmp     byte [rel pf_active], 0
+    je      .select
+    cmp     ebp, [rel split_layer]
+    jne     .select
+    test    ebp, ebp
+    jz      .select
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    call    pf_report
+    mov     byte [rel pf_active], 1
+.select:
+%endif
     SELECT_LAYER_DEVICE
+%ifdef MODEL_DUAL_GPU
+    cmp     ebp, [rel split_layer]
+    jne     .not_boundary
+    test    ebp, ebp
+    jz      .not_boundary
+    mark host_input
+.not_boundary:
+%endif
+%ifdef MODEL_Q2_GGUF
+    extern peer_prefill_input
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .have_input
+    cmp     ebp, [rel split_layer]
+    jne     .have_input
+    call    peer_prefill_input
+.have_input:
+%endif
 
     mov     eax, ebp
     imul    rax, LD_SIZE
@@ -1465,13 +1514,13 @@ qwen4_prefill_chunk:
     jmp     .layer_lp
 
 .finish:
-    RESTORE_PRIMARY
     cmp     byte [rel pf_active], 0
     je      .pf_return
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     call    pf_report
 .pf_return:
+    RESTORE_PRIMARY
 
     add     rsp, 40
     pop     r15

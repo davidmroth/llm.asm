@@ -57,11 +57,19 @@ section .rodata
 msg_banner:     db MODEL_BANNER_STR, 10, 0
 msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [--expert-cache-mb <MB>] [-p <prompt> | --prompt-file <path> | --bench-prefill <N>]"
 %ifdef MODEL_DUAL_GPU
-                db " [--dual-gpu | --profile-prefill]"
+                db " [--dual-gpu] [--profile-prefill]"
 %else
                 db " [--profile-prefill]"
 %endif
+%ifdef MODEL_Q2_GGUF
+                db " [--q2-gguf <first-shard.gguf>]"
+%endif
                 db " [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
+%ifdef MODEL_Q2_GGUF
+extern g_q2_path
+flag_q2: db "--q2-gguf", 0
+msg_q2: db "Experts     : Q2_0 GGUF, all 24576 resident across two GPUs", 10, 0
+%endif
 flag_file: db "--prompt-file",0
 flag_profile: db "--profile-prefill",0
 flag_reference: db "--reference-prefill",0
@@ -207,12 +215,28 @@ _start:
     and     rsp, -16
 
     mov     qword [rel g_n_tokens], 64
-    mov     qword [rel g_max_seq], 524288
+    mov     qword [rel g_max_seq], -1
     mov     r14, 1
 .arg_lp:
     cmp     r14, r12
     jge     .args_done
     mov     rbx, [r13 + r14 * 8]
+%ifdef MODEL_Q2_GGUF
+    mov     rdi, rbx
+    lea     rsi, [rel flag_q2]
+    call    str_eq
+    test    eax, eax
+    jz      .not_q2
+    inc     r14
+    cmp     r14, r12
+    jae     .usage
+    mov     rax, [r13 + r14 * 8]
+    mov     [rel g_q2_path], rax
+    mov     byte [rel g_dual_gpu], 1
+    inc     r14
+    jmp     .arg_lp
+.not_q2:
+%endif
 %ifdef MODEL_DUAL_GPU
     mov     rdi, rbx
     lea     rsi, [rel flag_dual]
@@ -397,13 +421,21 @@ _start:
     jmp     .arg_lp
 
 .args_done:
-%ifdef MODEL_DUAL_GPU
-    ; CUDA event elapsed times cannot span contexts.
-    cmp     byte [rel g_dual_gpu], 0
-    je      .check_file
-    cmp     byte [rel pf_profile], 0
+    cmp     qword [rel g_max_seq], -1
+    jne     .ctx_ready
+    mov     qword [rel g_max_seq], 524288
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .ctx_ready
+    mov     qword [rel g_max_seq], 32768
+%endif
+.ctx_ready:
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .check_profile
+    cmp     qword [rel g_expert_cache_budget_mb], 0
     jne     .usage
-.check_file:
+.check_profile:
 %endif
     cmp     qword [rel g_file_path], 0
     je      .check_model
@@ -475,6 +507,15 @@ _start:
     lea     rsi, [rel msg_nl]
     call    write_cstr
 
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .cache_banner
+    mov     edi, 1
+    lea     rsi, [rel msg_q2]
+    call    write_cstr
+    jmp     .skip_exp_banner
+.cache_banner:
+%endif
     cmp     dword [rel g_expert_cache_mode], 0
     je      .skip_exp_banner
     mov     edi, 1

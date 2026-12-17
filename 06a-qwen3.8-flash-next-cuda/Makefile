@@ -75,7 +75,7 @@ $(BUILD)/worker_memory_manager.o: AFLAGS += -DQWEN4_WORKER
 $(BUILD)/worker_memory_manager.o: $(SHARED_CUDA)/memory_manager.asm $(SHARED_CUDA)/vision_positions.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(ENGINE_HDRS) | $(BUILD)
+$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm q2_gguf.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)

@@ -639,6 +639,14 @@ record_qwen4_pass:
     mov     esi, ebp
     call    expert_cache_prepare_decode
     mov     r13, rax
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .gu_ready
+    mov     edi, ebp
+    mov     rsi, r13
+    call    expand_q2_layer
+.gu_ready:
+%endif
 
     ; Batched Top-K gate_up + SiLU -> g_d_moe_act
     mov     rdi, r12

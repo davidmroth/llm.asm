@@ -63,6 +63,9 @@ ptx_attn_mod:
 ptx_moe_mod:
     incbin "kernels/moe.ptx"
     db 0
+%ifdef MODEL_Q2_GGUF
+kn_expand_q2: db "expand_q2_experts", 0
+%endif
 
 ; --- Kernel entry names ---
 ; gemv_q4_0.ptx
@@ -207,6 +210,9 @@ fn_qsa_topk_blk:    resq 1
 fn_gqa_flash_tc:    resq 1
 fn_dn_wy_prep:      resq 1
 fn_dn_wy_recur:     resq 1
+%ifdef MODEL_Q2_GGUF
+fn_expand_q2:       resq 1
+%endif
 handles_end:
 %ifdef MODEL_DUAL_GPU
 global g_dual_gpu
@@ -246,8 +252,8 @@ engine_init_peer:
     cmp     byte [rel g_dual_gpu], 0
     je      .done
     sub     rsp, 8
-    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
-    jne     .invalid
+    cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
+    je      .invalid
     mov     eax, [rel g_cfg_nlayers]
     shr     eax, 1
     jz      .invalid
@@ -255,7 +261,7 @@ engine_init_peer:
     lea     rdi, [rel peer_rt]
     mov     esi, 1
     call    cuda_init_device
-    ; Permanent weights, recurrent state and scratch stay in GPU 0's UVA.
+    ; Recurrent state stays in GPU 0's UVA. Q2 replicates the dense slab.
     ; Each GPU owns its own stream, PTX handles and routed expert LRU.
     mov     rdi, [rel g_engine_rt + CU_RT_CTX]
     xor     esi, esi
@@ -444,9 +450,54 @@ engine_load_kernels:
     LOAD_MOD_FN kn_router_quad,   fn_router_quad
     LOAD_MOD_FN kn_swiglu_b,      fn_swiglu_b
     LOAD_MOD_FN kn_moe_rtr_b,     fn_moe_rtr_b
+%ifdef MODEL_Q2_GGUF
+    LOAD_MOD_FN kn_expand_q2,     fn_expand_q2
+%endif
 
     pop     r15
     ret
+
+%ifdef MODEL_Q2_GGUF
+extern g_q2_device
+; edi = layer, rsi = selected IDs for decode or NULL for batched prefill.
+expand_q2_layer:
+    sub     rsp, 8
+    mov     eax, edi
+    mov     rcx, [rel g_q2_device]
+    cmp     eax, Q2_LAYERS / 2
+    jb      .local
+    sub     eax, Q2_LAYERS / 2
+    mov     rcx, [rel g_q2_device + 8]
+.local:
+    imul    rax, Q2_LAYER_BYTES
+    add     rax, rcx
+    mov     [rel g_kargs], rax
+    mov     [rel g_kargs + 8], rsi
+    call    expert_cache_gate_up_ptrs
+    mov     [rel g_kargs + 16], rax
+    mov     [rel g_kargs + 24], rcx
+    mov     qword [rel g_kargs + 32], 0
+    mov     edx, [rel g_cfg_topk]
+    cmp     qword [rel g_kargs + 8], 0
+    jne     .launch
+    imul    edx, [rel g_pf_B]
+    cmp     edx, Q2_EXPERTS
+    jae     .dense
+    mov     rax, [rel g_d_pf_moe_tasks]
+    mov     [rel g_kargs + 32], rax
+    jmp     .launch
+.dense:
+    mov     edx, Q2_EXPERTS
+.launch:
+    imul    edx, 3
+    mov     rdi, [rel fn_expand_q2]
+    mov     esi, Q2_BLOCKS * 4 / 256
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 5
+    add     rsp, 8
+    jmp     dispatch_kernel
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void engine_capture_graphs(void)

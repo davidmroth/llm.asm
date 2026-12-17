@@ -37,7 +37,8 @@ stage expert_gate_up
 stage expert_down
 stage shared_and_merge
 pf_error: db "[ERR] Prefill timing failed",10,0
-pf_header: db "Prefill sample at token 49152, tokens: ",0
+pf_header: db "Prefill sample at token ",0
+pf_tokens: db ", tokens: ",0
 pf_newline: db 10,0
 pf_scale: dq 1000000.0
 
@@ -119,6 +120,12 @@ pf_report:
     lea rsi, [rel pf_header]
     call write_cstr
     mov edi, 2
+    mov esi, [rel g_pf_start_pos]
+    call write_u64
+    mov edi, 2
+    lea rsi, [rel pf_tokens]
+    call write_cstr
+    mov edi, 2
     mov esi, [rel g_pf_B]
     call write_u64
     xor ebx, ebx
@@ -137,6 +144,11 @@ pf_report:
     inc ebx
     jmp .print
 .done:
+    mov dword [rel pf_count], 0
+    lea rdi, [rel pf_totals]
+    xor eax, eax
+    mov ecx, stages
+    rep stosq
     mov byte [rel pf_active], 0
     add rsp, 16
     pop rbx

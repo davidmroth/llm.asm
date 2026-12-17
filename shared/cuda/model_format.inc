@@ -25,6 +25,7 @@
 ; --- Expert residency modes & capability flags ---
 %define EXPERT_RESIDENT_SLAB    0           ; All routed experts reside in GPU_SLAB
 %define EXPERT_HOST_CACHED      1           ; Host-backed dynamic MoE expert cache
+%define EXPERT_Q2_RESIDENT      2           ; Raw Q2_0 GGUF expert planes split across devices
 %define Q4F_HOST_EXPERTS        1           ; Bit 0 of Q4H_FLAGS: routed experts live in EXP_SLAB
 
 ; --- .asmbin v3 Header Offsets (256 bytes) ---

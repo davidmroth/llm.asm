@@ -30,6 +30,7 @@ extern cuda_host_register
 extern cuda_htod
 extern cuda_sync
 extern cuda_stream_create
+extern cuMemcpyDtoDAsync_v2, cuda_check_or_die
 extern cuda_stream_sync
 extern cuda_free_bytes
 
@@ -285,6 +286,9 @@ g_d_pf_ple_cout:    resq 1
 pf_alias_end:
 pf_alloc_bytes:     resq 1
 peer_pf:            resb pf_alias_end - pf_scratch_begin
+%ifdef MODEL_Q2_GGUF
+peer_slab:          resq 1
+%endif
 extern g_dual_gpu
 %endif
 
@@ -1178,11 +1182,31 @@ qwen4_init:
     call    sys_exit_group
 
 %ifdef MODEL_DUAL_GPU
-; Keep the residual stream and PLE input shared. Rebase all other pointers,
-; including phase aliases, onto the same layout in GPU 1's local memory.
+; Rebase scratch and phase aliases onto the same layout in GPU 1 memory.
 global init_peer_prefill, swap_peer_prefill
+%ifdef MODEL_Q2_GGUF
+extern cuMemcpyDtoD_v2
+section .rodata
+peer_copy_op: db "CUDA peer copy (GPU 0 -> GPU 1)", 0
+section .text
+%endif
 init_peer_prefill:
     push    rbx
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .scratch
+    mov     rdi, [rel g_slab_bytes]
+    call    cuda_alloc
+    mov     [rel peer_slab], rax
+    mov     rdi, rax
+    mov     rsi, [rel g_d_slab]
+    mov     rdx, [rel g_slab_bytes]
+    call    cuMemcpyDtoD_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_copy_op]
+    call    cuda_check_or_die
+.scratch:
+%endif
     mov     rdi, [rel pf_alloc_bytes]
     call    cuda_alloc
     mov     rbx, rax
@@ -1198,8 +1222,13 @@ init_peer_prefill:
     mov     rax, [rsi + rcx]
     test    rax, rax
     jz      .store
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel peer_slab], 0
+    jne     .local
+%endif
     cmp     ecx, g_d_pf_h - pf_scratch_begin
     je      .store
+.local:
     cmp     ecx, g_d_pf_ple_emb - pf_scratch_begin
     je      .store
     add     rax, rbx
@@ -1211,8 +1240,33 @@ init_peer_prefill:
     pop     rbx
     ret
 swap_peer_prefill:
+%ifdef MODEL_Q2_GGUF
+    mov     rax, [rel peer_slab]
+    test    rax, rax
+    jz      .scratch
+    mov     rdx, [rel g_d_slab]
+    mov     [rel g_d_slab], rax
+    mov     [rel peer_slab], rdx
+.scratch:
+%endif
     SWAP_DEVICE_BLOCK pf_scratch_begin, pf_alias_end, peer_pf
     ret
+%ifdef MODEL_Q2_GGUF
+global peer_prefill_input
+peer_prefill_input:
+    sub     rsp, 8
+    mov     rdi, [rel g_d_pf_h]
+    mov     rsi, [rel peer_pf + g_d_pf_h - pf_scratch_begin]
+    mov     edx, [rel g_pf_B]
+    imul    edx, [rel g_cfg_hc_d]
+    shl     rdx, 2
+    mov     rcx, [rel g_stream]
+    call    cuMemcpyDtoDAsync_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_copy_op]
+    add     rsp, 8
+    jmp     cuda_check_or_die
+%endif
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -1227,7 +1281,6 @@ section .rodata
 prefix_copy_op: db "cuMemcpyDtoDAsync_v2", 0
 
 section .text
-extern cuMemcpyDtoDAsync_v2, cuda_check_or_die
 extern snapshot_region
 
 global engine_prefix

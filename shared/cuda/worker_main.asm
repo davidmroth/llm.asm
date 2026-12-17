@@ -26,6 +26,10 @@ extern tok_encode_bpe, sys_write_all, sys_exit_group
 extern str_eq, g_dual_gpu
 section .rodata
 dual_flag: db "--dual-gpu", 0
+%ifdef MODEL_Q2_GGUF
+extern g_q2_path
+q2_flag: db "--q2-gguf", 0
+%endif
 %endif
 section .bss
 word_buf: resd 1
@@ -45,6 +49,23 @@ candidates: resq 256
 section .text
 global _start
 _start:
+%ifdef MODEL_Q2_GGUF
+    mov     rax, [rsp]
+    cmp     rax, 5
+    jb      .check_dual
+    mov     rdi, [rsp + rax*8 - 8]
+    lea     rsi, [rel q2_flag]
+    call    str_eq
+    test    eax, eax
+    jz      .check_dual
+    mov     rax, [rsp]
+    mov     rax, [rsp + rax*8]
+    mov     [rel g_q2_path], rax
+    mov     byte [rel g_dual_gpu], 1
+    sub     qword [rsp], 2
+    jmp     .protocol
+.check_dual:
+%endif
 %ifdef MODEL_DUAL_GPU
     cmp     qword [rsp], 4
     jb      .protocol
@@ -78,6 +99,12 @@ _start:
     mov     rdi, [rsp+16]
     mov     rsi, [rsp+24]
     mov     edx, 524288
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .init_ctx
+    mov     edx, 32768
+.init_ctx:
+%endif
     call    engine_init
     mov     eax, 'Q4W4'
     cmp     byte [discovery], 0
