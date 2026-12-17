@@ -450,13 +450,34 @@ lru_move_to_head:
 
 ; ----------------------------------------------------------------------------
 ; Helper: lru_acquire_victim(void) -> eax = unpinned victim slot
-; Walks backward from LRU tail, invalidates any prior key mapping.
+; Dense prefill scans all layers cyclically. Once full, recycle the previous
+; layer's slots first rather than evicting the next chunk's earliest layers.
 ; ----------------------------------------------------------------------------
 lru_acquire_victim:
     sub     rsp, 8              ; 16B aligned if err prints
     mov     rcx, [rel g_slot_nodes]
     mov     edx, [rel g_cache_stamp]
     mov     eax, [rel g_lru_tail]
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      .scan
+    cmp     qword [rel g_pf_cur_ld], 0
+    je      .scan
+    mov     r8, rax
+    shl     r8, 4
+    cmp     dword [rcx + r8], -1
+    je      .scan
+    mov     eax, [rel g_lru_head]
+.recent:
+    test    eax, eax
+    js      .full
+    mov     r8, rax
+    shl     r8, 4
+    cmp     [rcx + r8 + 12], edx
+    jne     .found
+    mov     eax, [rcx + r8 + 8]
+    jmp     .recent
+%endif
 .scan:
     test    eax, eax
     js      .full
@@ -649,6 +670,7 @@ expert_cache_prepare_decode:
     ret
 
 .host_decode:
+    mov     qword [rel g_pf_cur_ld], 0
     push    rbx
     push    rbp
     push    r12
