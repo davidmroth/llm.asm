@@ -427,12 +427,16 @@ _start:
 %ifdef MODEL_Q2_GGUF
     cmp     qword [rel g_q2_path], 0
     je      .ctx_ready
-    mov     qword [rel g_max_seq], 32768
+    mov     qword [rel g_max_seq], Q2_NATIVE_CTX
 %endif
 .ctx_ready:
 %ifdef MODEL_Q2_GGUF
     cmp     qword [rel g_q2_path], 0
     je      .check_profile
+    cmp     qword [rel g_max_seq], Q2_EXTENDED_CTX
+    ja      .usage
+    cmp     qword [rel g_max_seq], 0
+    je      .usage
     cmp     qword [rel g_expert_cache_budget_mb], 0
     jne     .usage
 .check_profile:

@@ -288,6 +288,15 @@ pf_alloc_bytes:     resq 1
 peer_pf:            resb pf_alias_end - pf_scratch_begin
 %ifdef MODEL_Q2_GGUF
 peer_slab:          resq 1
+peer_begin:         resq 1
+peer_bytes:         resq 1
+peer_kv:            resq 5
+global tail_delta
+tail_delta:         resq 1
+extern g_q2_path
+section .rodata
+long_notice: db "Experimental 512K: 2x NTK RoPE scaling beyond native 256K", 10, 0
+section .bss
 %endif
 extern g_dual_gpu
 %endif
@@ -417,6 +426,23 @@ qwen4_init:
     mov     [rel g_cfg_rms_eps], eax
     mov     eax, [r14 + Q4H_ROPE_THETA]
     mov     [rel g_cfg_rope_theta], eax
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .native
+    cmp     dword [rel g_cfg_max_seq], Q2_NATIVE_CTX
+    jbe     .native
+    ; Static NTK scaling: theta * 2^(64/(64-2)). Keep frequencies fixed
+    ; for the entire session so a restored prefix has the same rotation.
+    cmp     eax, __float32__(10000000.0)
+    jne     .err_magic
+    cmp     dword [rel g_cfg_rope_dim], 64
+    jne     .err_magic
+    mov     dword [rel g_cfg_rope_theta], __float32__(20452228.712025367)
+    mov     edi, 2
+    lea     rsi, [rel long_notice]
+    call    write_cstr
+.native:
+%endif
     mov     eax, [r14 + Q4H_FLAGS]
     mov     [rel g_cfg_flags], eax
 
@@ -537,6 +563,35 @@ qwen4_init:
 
     ; 4. Upload GPU weight slab in 512 MiB chunks & initialize expert cache
     mov     rax, [r14 + Q4H_GPU_SLAB_BYTES]
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    je      .slab_ready
+    cmp     dword [rel g_cfg_nlayers], Q2_LAYERS
+    jne     .err_magic
+    cmp     dword [rel g_cfg_n_full_layers], 12
+    jne     .err_magic
+    cmp     dword [rel g_cfg_flags], Q4F_HOST_EXPERTS
+    jne     .err_magic
+    ; Flash Next stores contiguous layer weights, followed by PLE and head.
+    mov     rcx, [rel g_layer_descs]
+    mov     rdx, [rcx + (Q2_LAYERS / 2) * LD_SIZE + LD_AHC_NORM]
+    mov     [rel peer_begin], rdx
+    mov     rcx, [rel g_off_ple_gpu]
+    test    rcx, rcx
+    jz      .err_magic
+    cmp     rcx, rax
+    jae     .err_magic
+    add     rcx, [r14 + Q4H_OFF_GPU_SLAB]
+    mov     rcx, [r14 + rcx + PLE_GPU_KEY_WQ]
+    cmp     rcx, rax
+    jae     .err_magic
+    sub     rcx, rdx
+    jbe     .err_magic
+    mov     [rel peer_bytes], rcx
+    mov     [rel tail_delta], rcx
+    sub     rax, rcx
+.slab_ready:
+%endif
     mov     [rel g_slab_bytes], rax
     mov     rdi, rax
     call    cuda_alloc
@@ -546,6 +601,19 @@ qwen4_init:
     add     rbx, r14            ; host src
     mov     r12, rax            ; dev dst
     mov     r13, [rel g_slab_bytes] ; remaining
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel peer_bytes], 0
+    je      .up_lp
+    mov     rdx, [rel peer_begin]
+    sub     r13, rdx
+    add     rbx, rdx
+    add     rbx, [rel peer_bytes]
+    add     r12, rdx
+    mov     rdi, rax
+    mov     rsi, [r14 + Q4H_OFF_GPU_SLAB]
+    add     rsi, r14
+    call    cuda_htod
+%endif
 .up_lp:
     test    r13, r13
     jz      .up_done
@@ -730,6 +798,15 @@ qwen4_init:
     ALLOC_RECURRENT rax, g_d_lin_ssm
 
     ; Q4_0 KV caches (only for n_full_layers)
+%macro KV_LAYER_COUNT 0
+    mov     ecx, [rel g_cfg_n_full_layers]
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel peer_bytes], 0
+    je      %%done
+    shr     ecx, 1
+%%done:
+%endif
+%endmacro
     mov     eax, [rel g_cfg_max_seq]
     mov     ecx, [rel g_cfg_nkvh]
     imul    rax, rcx
@@ -737,7 +814,7 @@ qwen4_init:
     shr     ecx, 1
     imul    rax, rcx
     mov     [rel g_kvq_layer_stride], rax
-    mov     ecx, [rel g_cfg_n_full_layers]
+    KV_LAYER_COUNT
     imul    rax, rcx
     mov     r12, rax
     ALLOC_ZERO r12, g_d_kq_caches
@@ -751,7 +828,7 @@ qwen4_init:
     shl     ecx, 1              ; * 2 bytes per FP16 scale
     imul    rax, rcx
     mov     [rel g_kvs_layer_stride], rax
-    mov     ecx, [rel g_cfg_n_full_layers]
+    KV_LAYER_COUNT
     imul    rax, rcx
     mov     r12, rax
     ALLOC_ZERO r12, g_d_ks_caches
@@ -787,7 +864,7 @@ qwen4_init:
     shl     rax, 1              ; * 2 bytes (FP16)
     imul    rax, r13
     mov     [rel g_idx_k_layer_stride], rax
-    mov     ecx, [rel g_cfg_n_full_layers]
+    KV_LAYER_COUNT
     imul    rax, rcx
     ALLOC_ZERO rax, g_d_idx_k_caches
 
@@ -1185,7 +1262,6 @@ qwen4_init:
 ; Rebase scratch and phase aliases onto the same layout in GPU 1 memory.
 global init_peer_prefill, swap_peer_prefill
 %ifdef MODEL_Q2_GGUF
-extern cuMemcpyDtoD_v2
 section .rodata
 peer_copy_op: db "CUDA peer copy (GPU 0 -> GPU 1)", 0
 section .text
@@ -1195,16 +1271,32 @@ init_peer_prefill:
 %ifdef MODEL_Q2_GGUF
     cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
     jne     .scratch
-    mov     rdi, [rel g_slab_bytes]
+    mov     rdi, [rel peer_bytes]
     call    cuda_alloc
-    mov     [rel peer_slab], rax
     mov     rdi, rax
-    mov     rsi, [rel g_d_slab]
-    mov     rdx, [rel g_slab_bytes]
-    call    cuMemcpyDtoD_v2 wrt ..plt
-    mov     edi, eax
-    lea     rsi, [rel peer_copy_op]
-    call    cuda_check_or_die
+    sub     rax, [rel peer_begin]
+    mov     [rel peer_slab], rax
+    mov     rsi, [rel g_model_base]
+    add     rsi, [rsi + Q4H_OFF_GPU_SLAB]
+    add     rsi, [rel peer_begin]
+    mov     rdx, [rel peer_bytes]
+    call    cuda_htod
+    ; Bias peer pointers so kernels retain their global layer ordinals.
+%macro PEER_KV 2
+    imul    rbx, [rel %2], 6
+    mov     rdi, rbx
+    call    cuda_alloc
+    mov     rdi, rax
+    sub     rax, rbx
+    mov     [rel peer_kv + %1 * 8], rax
+    mov     rsi, rbx
+    call    cuda_memset_zero
+%endmacro
+    PEER_KV 0, g_kvq_layer_stride
+    PEER_KV 1, g_kvs_layer_stride
+    PEER_KV 2, g_kvq_layer_stride
+    PEER_KV 3, g_kvs_layer_stride
+    PEER_KV 4, g_idx_k_layer_stride
 .scratch:
 %endif
     mov     rdi, [rel pf_alloc_bytes]
@@ -1247,6 +1339,11 @@ swap_peer_prefill:
     mov     rdx, [rel g_d_slab]
     mov     [rel g_d_slab], rax
     mov     [rel peer_slab], rdx
+    SWAP_DEVICE_BLOCK g_d_kq_caches, g_lin_cstate_stride, peer_kv
+    mov     rax, [rel g_d_idx_k_caches]
+    mov     rdx, [rel peer_kv + 32]
+    mov     [rel g_d_idx_k_caches], rdx
+    mov     [rel peer_kv + 32], rax
 .scratch:
 %endif
     SWAP_DEVICE_BLOCK pf_scratch_begin, pf_alias_end, peer_pf
@@ -1363,6 +1460,18 @@ qwen4_snapshot:
 %%loop:
     test    r14, r14
     jz      %%end
+%ifdef MODEL_Q2_GGUF
+    extern peer_rt, switch_device
+    cmp     qword [rel peer_bytes], 0
+    je      %%local
+    cmp     r14d, 6
+    jne     %%local
+    lea     rdi, [rel peer_rt]
+    call    switch_device
+    imul    rbx, r12, 6
+    add     rbx, [rel %1]
+%%local:
+%endif
     mov     rdi, rbx
     mov     rsi, r13
     call    snapshot_region
@@ -1370,6 +1479,13 @@ qwen4_snapshot:
     dec     r14
     jmp     %%loop
 %%end:
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel peer_bytes], 0
+    je      %%primary
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+%%primary:
+%endif
 %endmacro
     SNAP_LAYERS g_d_kq_caches, g_kvq_layer_stride
     SNAP_LAYERS g_d_vq_caches, g_kvq_layer_stride

@@ -219,6 +219,7 @@ global g_dual_gpu
 g_dual_gpu:         resq 1
 split_layer:        resq 1
 peer_rt:            resb CU_RT_SIZE
+global peer_rt, switch_device
 peer_stream:        resq 1
 peer_handles:       resb handles_end - g_mod_gemv
 %endif
@@ -319,6 +320,15 @@ swap_device:
     mov     [rel g_stream], rdx
     jmp     swap_expert_cache
 %endif
+
+; PLE and the output head follow the omitted GPU 1 region in the file.
+%macro TAIL_SLAB 1
+%ifdef MODEL_Q2_GGUF
+    extern tail_delta
+    mov     rax, [rel tail_delta]
+    %1     [rel g_d_slab], rax
+%endif
+%endmacro
 
 %macro SELECT_LAYER_DEVICE 0
 %ifdef MODEL_DUAL_GPU

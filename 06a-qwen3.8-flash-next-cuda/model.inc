@@ -20,6 +20,8 @@
 %define MODEL_EXPERT_CACHE_MODE     0       ; overridden by Q4F_HOST_EXPERTS
 %define MODEL_DUAL_GPU              1
 %define MODEL_Q2_GGUF               1
+%define Q2_NATIVE_CTX               262144
+%define Q2_EXTENDED_CTX             524288
 %define Q2_LAYERS                   48
 %define Q2_EXPERTS                  512
 %define Q2_BLOCKS                   (2560 * 640 / 64)

@@ -21,7 +21,11 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(dir: OsString, command: &[OsString; 3]) -> io::Result<Self> {
+    pub fn open(
+        dir: OsString,
+        command: &[OsString],
+        profile: crate::qwen::Profile,
+    ) -> io::Result<Self> {
         let dir = PathBuf::from(dir).canonicalize()?;
         if !dir.is_dir() || dir.metadata()?.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::other(
@@ -30,6 +34,10 @@ impl Store {
         }
         let mut hash = blake3::Hasher::new();
         hash.update(b"Q4S1");
+        if let Some(flag) = profile.expert_flag() {
+            // The same GGUF with different rotary frequencies cannot reuse KV.
+            hash.update(flag.as_bytes());
+        }
         for arg in command {
             let mut content = blake3::Hasher::new();
             content.update_reader(File::open(arg)?)?;

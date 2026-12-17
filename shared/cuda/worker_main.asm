@@ -29,6 +29,7 @@ dual_flag: db "--dual-gpu", 0
 %ifdef MODEL_Q2_GGUF
 extern g_q2_path
 q2_flag: db "--q2-gguf", 0
+q2_long_flag: db "--q2-gguf-512k", 0
 %endif
 %endif
 section .bss
@@ -50,6 +51,7 @@ section .text
 global _start
 _start:
 %ifdef MODEL_Q2_GGUF
+    mov     r15d, Q2_NATIVE_CTX
     mov     rax, [rsp]
     cmp     rax, 5
     jb      .check_dual
@@ -57,7 +59,15 @@ _start:
     lea     rsi, [rel q2_flag]
     call    str_eq
     test    eax, eax
+    jnz     .q2
+    mov     rax, [rsp]
+    mov     rdi, [rsp + rax*8 - 8]
+    lea     rsi, [rel q2_long_flag]
+    call    str_eq
+    test    eax, eax
     jz      .check_dual
+    mov     r15d, Q2_EXTENDED_CTX
+.q2:
     mov     rax, [rsp]
     mov     rax, [rsp + rax*8]
     mov     [rel g_q2_path], rax
@@ -102,7 +112,7 @@ _start:
 %ifdef MODEL_Q2_GGUF
     cmp     qword [rel g_q2_path], 0
     je      .init_ctx
-    mov     edx, 32768
+    mov     edx, r15d
 .init_ctx:
 %endif
     call    engine_init

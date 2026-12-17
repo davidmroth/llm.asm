@@ -37,10 +37,19 @@ gguf="$HOME/models/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 ./build/flash-next-worker "$model" "$model.ple.bin" --q2-gguf "$gguf"
 ```
 
-`--q2-gguf` implies dual GPU, defaults to a 32768-token context and cannot
+`--q2-gguf` defaults to 262144 tokens. Use CLI `-c 524288` or worker
+`--q2-gguf-512k` for experimental static 2x NTK scaling across the entire
+session. On two RTX 3090s, `python3 test_long_context.py MODEL PLE GGUF`
+retrieved the initial word at 131056, 262128 and 524272 tokens in 62.49,
+125.60 and 258.63 seconds respectively (prefill to first token, excluding
+startup and tokenization). This repeated-log test does not establish general
+retrieval accuracy beyond native context.
+
+`--q2-gguf` implies dual GPU and cannot
 be combined with `--expert-cache-mb`. Use two peer-connected GPUs with
 24 GiB each available. Each holds 24 layers of compressed experts, a local
-dense slab and temporary space for one expanded layer. PTX widens Q2 codes
+partition of dense weights, six attention layers of KV and temporary space
+for one expanded layer. PTX widens Q2 codes
 into the existing Q4 dot-product layout without changing their values.
 Decode expands only the routed experts. Q2 weights differ from the original
 Q4 weights, so generated answers and quality can change. Omit `--q2-gguf`

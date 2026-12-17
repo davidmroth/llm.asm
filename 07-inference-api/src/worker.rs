@@ -128,13 +128,14 @@ pub struct Worker {
     encoder: Option<Child>,
     cache: bool,
     discovery: Option<Discovery>,
-    command: [OsString; 3],
+    command: Vec<OsString>,
+    profile: crate::qwen::Profile,
     process: Child,
     socket: UnixStream,
 }
 
 impl Worker {
-    pub async fn start(command: [OsString; 3]) -> io::Result<Self> {
+    pub async fn start(command: Vec<OsString>, profile: crate::qwen::Profile) -> io::Result<Self> {
         let cache = match std::env::var("PREFIX_CACHE").as_deref() {
             Ok("0") => false,
             Ok("1") | Err(std::env::VarError::NotPresent) => true,
@@ -156,7 +157,7 @@ impl Worker {
                     Some(dir) if dir.is_empty() => {
                         return Err(io::Error::other("empty PREFIX_ANCHOR_DIR"));
                     }
-                    Some(dir) => crate::anchors::History::open(dir, &command)?,
+                    Some(dir) => crate::anchors::History::open(dir, &command, profile)?,
                     None => Default::default(),
                 });
             }
@@ -164,7 +165,7 @@ impl Worker {
         }
         let disk = match std::env::var_os("PREFIX_KV_DIR") {
             Some(dir) if discovery.as_ref().is_some_and(|d| d.anchors.is_some()) => {
-                Some(crate::disk::Store::open(dir, &command)?)
+                Some(crate::disk::Store::open(dir, &command, profile)?)
             }
             Some(_) => return Err(io::Error::other("PREFIX_KV_DIR requires PREFIX_ANCHORS=1")),
             None => None,
@@ -179,8 +180,10 @@ impl Worker {
         let mut socket = UnixStream::from_std(server)?;
         let process = Command::new(&command[0])
             .env_remove("API_KEY")
-            .args(&command[1..])
+            .args(&command[1..3])
             .args(mode)
+            .args(profile.expert_flag())
+            .args(&command[3..])
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(worker.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(worker)))
@@ -189,15 +192,19 @@ impl Worker {
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
         let expected = mode.unwrap_or("Q4W4").as_bytes();
-        if version != expected || socket.read_u32_le().await? != 524288 {
-            return Err(io::Error::other("incompatible Qwen4 worker"));
+        if version != expected || socket.read_u32_le().await? != profile.context() {
+            return Err(io::Error::other("incompatible Qwen worker"));
         }
         Ok(Self {
             disk,
-            encoder: crate::vision::start()?,
+            encoder: match profile {
+                crate::qwen::Qwen => crate::vision::start()?,
+                _ => None,
+            },
             cache,
             discovery,
             command,
+            profile,
             process,
             socket,
         })
@@ -229,7 +236,7 @@ impl Backend for Worker {
         if self.process.try_wait()?.is_none() {
             self.process.kill().await?;
         }
-        *self = Self::start(self.command.clone()).await?;
+        *self = Self::start(self.command.clone(), self.profile).await?;
         Ok(())
     }
 
@@ -262,7 +269,10 @@ impl Backend for Worker {
             return Ok(());
         }
         let mut cached = socket.read_u32_le().await?;
-        if prompt > 524288 || cached >= prompt || ((!self.cache || vision) && cached != 0) {
+        if prompt > self.profile.context()
+            || cached >= prompt
+            || ((!self.cache || vision) && cached != 0)
+        {
             return Err(io::Error::other("invalid cached token count"));
         }
         let mut pending = None;

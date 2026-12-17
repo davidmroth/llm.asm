@@ -1143,7 +1143,9 @@ qwen4_prefill_chunk:
     je      .do_attn_hc
     cmp     qword [rel g_ple_base], 0
     je      .do_attn_hc
+    TAIL_SLAB sub
     call    pf_run_ple_layer
+    TAIL_SLAB add
     mark ple
 
 .do_attn_hc:

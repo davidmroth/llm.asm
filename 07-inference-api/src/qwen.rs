@@ -6,7 +6,30 @@ const MAX_INPUT: usize = 4 * 1024 * 1024;
 pub const CONTEXT_TOKENS: u32 = 524_288;
 pub const MODEL: &str = "qwen4-35b-a3b";
 
-pub struct Qwen;
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Qwen,
+    FlashNext,
+    FlashNext512K,
+}
+pub use Profile::Qwen;
+
+impl Profile {
+    pub fn context(self) -> u32 {
+        match self {
+            Self::FlashNext => 262_144,
+            Self::FlashNext512K | Self::Qwen => CONTEXT_TOKENS,
+        }
+    }
+
+    pub fn expert_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Qwen => None,
+            Self::FlashNext => Some("--q2-gguf"),
+            Self::FlashNext512K => Some("--q2-gguf-512k"),
+        }
+    }
+}
 
 #[test]
 fn images_follow_content_order_across_messages() {
@@ -103,12 +126,16 @@ impl Prompt {
     }
 }
 
-impl Adapter for Qwen {
+impl Adapter for Profile {
     fn vision(&self) -> bool {
-        std::env::var_os("QWEN4_VISION_BIN").is_some()
+        matches!(self, Self::Qwen)
+            && std::env::var_os("QWEN4_VISION_BIN").is_some()
             && std::env::var_os("QWEN4_VISION_WEIGHTS").is_some()
     }
     fn reasoning_variants(&self) -> &'static [(&'static str, Effort)] {
+        if !matches!(self, Self::Qwen) {
+            return &[];
+        }
         &[
             ("qwen4-35b-a3b-none", Effort::Off),
             ("qwen4-35b-a3b-low", Effort::Low),
@@ -122,7 +149,7 @@ impl Adapter for Qwen {
     }
 
     fn context_limit(&self) -> Option<u32> {
-        Some(CONTEXT_TOKENS)
+        Some(self.context())
     }
 
     fn close_thinking_token(&self) -> Option<u32> {
@@ -141,7 +168,7 @@ impl Adapter for Qwen {
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
         let effort = request.effort()?;
         let limit = request.output_limit()?;
-        if !(1..CONTEXT_TOKENS).contains(&limit) {
+        if !(1..self.context()).contains(&limit) {
             return Err("invalid max_tokens");
         }
         let mut p = Prompt::default();

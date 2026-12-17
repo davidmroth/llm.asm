@@ -505,15 +505,25 @@ async fn main() -> io::Result<()> {
             tokio::spawn(queue.clone().run(worker::Mock(delay)));
             ("mock", &model::PlainText)
         }
-        [worker, model, ple] => {
-            let backend =
-                worker::Worker::start([worker.clone(), model.clone(), ple.clone()]).await?;
+        [_, _, _] => {
+            let backend = worker::Worker::start(args, qwen::Qwen).await?;
             tokio::spawn(queue.clone().run(backend));
             (qwen::MODEL, &qwen::Qwen)
         }
+        [worker, model, ple, flag, gguf] if flag == "--q2-gguf" || flag == "--q2-gguf-512k" => {
+            let profile = if flag == "--q2-gguf" {
+                &qwen::Profile::FlashNext
+            } else {
+                &qwen::Profile::FlashNext512K
+            };
+            let files = vec![worker.clone(), model.clone(), ple.clone(), gguf.clone()];
+            let backend = worker::Worker::start(files, *profile).await?;
+            tokio::spawn(queue.clone().run(backend));
+            ("qwen3.8-flash-next", profile)
+        }
         _ => {
             return Err(io::Error::other(
-                "usage: inference-api --mock | WORKER MODEL PLE",
+                "usage: inference-api --mock | WORKER MODEL PLE [--q2-gguf|--q2-gguf-512k GGUF]",
             ));
         }
     };

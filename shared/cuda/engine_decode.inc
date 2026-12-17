@@ -41,6 +41,7 @@ record_qwen4_pass:
     je      .do_attn_hc
 
     ; r13 = host pointer to PLE_GPU_DESC inside mmap'd file
+    TAIL_SLAB sub
     mov     rax, [rel g_model_base]
     add     rax, [rax + Q4H_OFF_GPU_SLAB]
     add     rax, [rel g_off_ple_gpu]
@@ -164,6 +165,7 @@ record_qwen4_pass:
     mov     r9d, 3
     call    dispatch_kernel
 
+   TAIL_SLAB add
 .do_attn_hc:
     ; --- 3b. Attention Hyper-Connection ---
     mov     rdi, [r12 + LD_AHC_NORM]
@@ -782,6 +784,7 @@ record_qwen4_pass:
     je      .rec_done
 
     ; 4. Final hyper_connection_mixer -> g_d_x [hidden]
+    TAIL_SLAB sub
     mov     rax, [rel g_model_base]
     add     rax, [rax + Q4H_OFF_GPU_SLAB]
     add     rax, [rel g_off_final_hc]
@@ -819,6 +822,7 @@ record_qwen4_pass:
     mov     r9d, 3
     call    dispatch_kernel
 
+    TAIL_SLAB add
 .rec_done:
     add     rsp, 40
     pop     r15

@@ -177,9 +177,16 @@ impl Comparison {
 }
 
 impl History {
-    pub fn open(dir: OsString, command: &[OsString; 3]) -> io::Result<Self> {
+    pub fn open(
+        dir: OsString,
+        command: &[OsString],
+        profile: crate::qwen::Profile,
+    ) -> io::Result<Self> {
         let mut scope = blake3::Hasher::new();
         scope.update(b"anchor-history-v2");
+        if let Some(flag) = profile.expert_flag() {
+            scope.update(flag.as_bytes());
+        }
         for arg in command {
             let path = std::fs::canonicalize(arg)?;
             let meta = path.metadata()?;
