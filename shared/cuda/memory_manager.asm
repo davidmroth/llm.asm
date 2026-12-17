@@ -281,6 +281,12 @@ g_d_pf_ple_v:       resq 1
 g_d_pf_ple_gated:   resq 1
 g_d_pf_ple_gnorm:   resq 1
 g_d_pf_ple_cout:    resq 1
+%ifdef MODEL_DUAL_GPU
+pf_alias_end:
+pf_alloc_bytes:     resq 1
+peer_pf:            resb pf_alias_end - pf_scratch_begin
+extern g_dual_gpu
+%endif
 
 ; Host scratch buffers (pinned page-aligned DMA block: MODEL_HOST_DMA_BYTES)
 global g_host_h, g_host_ple, g_pos_host, g_out_tok_host, g_prev_tok1, g_prev_tok2
@@ -1034,12 +1040,16 @@ qwen4_init:
     cmp     rsi, rdi
     jb      .sum_scratch
 
-    ; Leave room for graphs and other GPU users. Preserve one unit for
-    ; host-cached expert models or reference mode so free VRAM funds the expert cache.
+    ; Amortize host expert transfers across a full batch on dual GPUs.
     call    cuda_free_bytes
     mov     r14d, 1
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    jne     .size_batch
+%endif
     test    dword [rel g_cfg_flags], Q4F_HOST_EXPERTS
     jnz     .capacity_ready
+.size_batch:
     cmp     byte [rel pf_reference], 0
     jne     .capacity_ready
     sub     rax, 512 * 1024 * 1024
@@ -1065,6 +1075,9 @@ qwen4_init:
     imul    rax, rbp
     mov     [rel g_pf_capacity], rax
     imul    rbx, r14
+%ifdef MODEL_DUAL_GPU
+    mov     [rel pf_alloc_bytes], rbx
+%endif
     mov     rdi, rbx
     call    cuda_alloc
     mov     r15, rax
@@ -1163,6 +1176,44 @@ qwen4_init:
     call    write_cstr
     mov     edi, 1
     call    sys_exit_group
+
+%ifdef MODEL_DUAL_GPU
+; Keep the residual stream and PLE input shared. Rebase all other pointers,
+; including phase aliases, onto the same layout in GPU 1's local memory.
+global init_peer_prefill, swap_peer_prefill
+init_peer_prefill:
+    push    rbx
+    mov     rdi, [rel pf_alloc_bytes]
+    call    cuda_alloc
+    mov     rbx, rax
+    mov     rdi, rax
+    mov     rsi, [rel pf_alloc_bytes]
+    call    cuda_memset_zero
+    call    cuda_sync
+    sub     rbx, [rel g_d_pf_h]
+    lea     rsi, [rel pf_scratch_begin]
+    lea     rdi, [rel peer_pf]
+    xor     ecx, ecx
+.rebase:
+    mov     rax, [rsi + rcx]
+    test    rax, rax
+    jz      .store
+    cmp     ecx, g_d_pf_h - pf_scratch_begin
+    je      .store
+    cmp     ecx, g_d_pf_ple_emb - pf_scratch_begin
+    je      .store
+    add     rax, rbx
+.store:
+    mov     [rdi + rcx], rax
+    add     ecx, 8
+    cmp     ecx, pf_alias_end - pf_scratch_begin
+    jb      .rebase
+    pop     rbx
+    ret
+swap_peer_prefill:
+    SWAP_DEVICE_BLOCK pf_scratch_begin, pf_alias_end, peer_pf
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 %ifdef ENGINE_WORKER

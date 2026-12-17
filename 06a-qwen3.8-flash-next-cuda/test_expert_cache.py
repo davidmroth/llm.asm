@@ -148,9 +148,10 @@ def test_synthetic_resident_vs_cached():
         if "--dual-gpu" in sys.argv:
             dual, log = run_prefill_bytes(gpu_bin, [
                 "--dual-gpu", "-m", host_bin, "--ple", host_bin + ".ple.bin",
-                "-c", "2048", "--expert-cache-mb", "1", "--bench-prefill", "140", "-n", "10",
+                "-c", "4096", "--expert-cache-mb", "1", "--bench-prefill", "140", "-n", "10",
             ])
             assert "GPU 1 starts at layer 2" in log and "32/2048 experts" in log
+            assert re.search(r"Chunk size\s*:\s*4096\b", log)
             assert dual == pf_wave
             worker = subprocess.run(
                 [worker_bin, host_bin, host_bin + ".ple.bin", "--dual-gpu"],

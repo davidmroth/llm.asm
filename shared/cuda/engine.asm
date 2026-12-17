@@ -233,6 +233,7 @@ global qwen4_prefill_chunk
 %ifdef MODEL_DUAL_GPU
 extern cuda_init_device, cuda_stream_create, cuda_check_or_die
 extern cuCtxEnablePeerAccess, cuCtxSetCurrent, swap_expert_cache
+extern init_peer_prefill, swap_peer_prefill
 global engine_init_peer
 section .rodata
 peer_error: db "--dual-gpu requires a host-expert model with at least two layers", 10, 0
@@ -262,6 +263,7 @@ engine_init_peer:
     mov     edi, eax
     lea     rsi, [rel peer_access]
     call    cuda_check_or_die
+    call    init_peer_prefill
     call    swap_device
     call    engine_load_kernels
     call    cuda_stream_create
@@ -301,6 +303,9 @@ switch_device:
     call    cuda_check_or_die
     pop     rdi
 swap_device:
+    sub     rsp, 8
+    call    swap_peer_prefill
+    add     rsp, 8
     SWAP_DEVICE_BLOCK g_mod_gemv, handles_end, peer_handles
     mov     rax, [rel g_stream]
     mov     rdx, [rel peer_stream]
