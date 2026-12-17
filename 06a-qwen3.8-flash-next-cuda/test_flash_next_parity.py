@@ -173,123 +173,118 @@ def test_moe_router_512_top10():
 
 
 def test_moe_512_top10_decode_and_prefill():
-    nexp, topk, hid, inter = 512, 10, 2560, 640
-    # 1. Decode MoE (dp4a, nb=20 for down_proj)
-    x = rng.standard_normal(hid).astype(np.float32) * 0.3
-    ids = np.array([3, 127, 255, 256, 301, 389, 412, 460, 499, 511], dtype=np.uint32)
-    w_exp = np.linspace(0.05, 0.15, topk, dtype=np.float32)
-    w_exp /= np.sum(w_exp)
+    cases = [
+        # 1. Full 512 experts + top-10 (hits expert IDs 256..511; ~71 MB VRAM)
+        (512, 10, 512, 160, np.array([3, 127, 255, 256, 301, 389, 412, 460, 499, 511], dtype=np.uint32)),
+        # 2. Exact Flash-Next hidden=2560, moe_inter=640, top-10 (nb=20; ~177 MB VRAM)
+        (64, 10, 2560, 640, np.array([1, 7, 13, 19, 25, 31, 38, 44, 52, 63], dtype=np.uint32)),
+    ]
+    for nexp, topk, hid, inter, ids in cases:
+        x = rng.standard_normal(hid).astype(np.float32) * 0.3
+        w_exp = np.linspace(0.05, 0.15, topk, dtype=np.float32)
+        w_exp /= np.sum(w_exp)
 
-    # Sparse weights: populate only active experts inside a 512-expert zero-padded slab
-    gu_f32 = np.zeros((nexp, 2 * inter, hid), dtype=np.float32)
-    dn_f32 = np.zeros((nexp, hid, inter), dtype=np.float32)
-    for e in ids:
-        gu_f32[e] = rng.standard_normal((2 * inter, hid)).astype(np.float32) * 0.05
-        dn_f32[e] = rng.standard_normal((hid, inter)).astype(np.float32) * 0.05
-    gu_wq, gu_ws, gu_deq = quant_q4_ref(gu_f32)
-    dn_wq, dn_ws, dn_deq = quant_q4_ref(dn_f32)
+        gu_f32 = np.zeros((nexp, 2 * inter, hid), dtype=np.float32)
+        dn_f32 = np.zeros((nexp, hid, inter), dtype=np.float32)
+        for e in ids:
+            gu_f32[e] = rng.standard_normal((2 * inter, hid)).astype(np.float32) * 0.05
+            dn_f32[e] = rng.standard_normal((hid, inter)).astype(np.float32) * 0.05
+        gu_wq, gu_ws, gu_deq = quant_q4_ref(gu_f32)
+        dn_wq, dn_ws, dn_deq = quant_q4_ref(dn_f32)
 
-    ref_act = np.zeros((topk, inter), dtype=np.float32)
-    ref_y = np.zeros(hid, dtype=np.float32)
-    for k_i, eid in enumerate(ids):
-        gu_out = gu_deq[eid] @ x
-        act = silu(gu_out[:inter]) * gu_out[inter:]
-        ref_act[k_i] = act
-        ref_y += (dn_deq[eid] @ act) * w_exp[k_i]
-
-    dx = alloc_upload(x)
-    dxq = alloc_empty(hid)
-    dxm = alloc_empty((hid // 32) * 8)
-    dguq, dgus = alloc_upload(gu_wq), alloc_upload(gu_ws)
-    ddnq, ddns = alloc_upload(dn_wq), alloc_upload(dn_ws)
-    dids = alloc_upload(ids)
-    dew = alloc_upload(w_exp)
-    dact = alloc_empty(topk * inter * 4)
-    dmq = alloc_empty(topk * inter)
-    dmm = alloc_empty((topk * inter // 32) * 8)
-    dy = alloc_empty(hid * 4)
-
-    launch(get_fn(mod_gemv, "quantize_q8_0"), (hid // 32, 1, 1), (32, 1, 1), [dx, dxq, dxm])
-    launch(get_fn(mod_moe, "gemv_q4_0_moe_gate_up_dp4a"), ((inter + 3) // 4, topk, 1), (32, 4, 1), [
-        dguq, dgus, dxq, dxm, dids, dact, ctypes.c_uint32(inter), ctypes.c_uint32(hid // 32)
-    ])
-    launch(get_fn(mod_gemv, "quantize_q8_0"), (topk * inter // 32, 1, 1), (32, 1, 1), [dact, dmq, dmm])
-    launch(get_fn(mod_moe, "gemv_q4_0_moe_down_dp4a"), ((hid + 3) // 4, 1, 1), (32, 4, 1), [
-        ddnq, ddns, dmq, dmm, dids, dew, dy, ctypes.c_uint32(topk), ctypes.c_uint32(hid), ctypes.c_uint32(inter // 32)
-    ])
-    got_y = download(dy, hid)
-    free_dptr(dx, dxq, dxm, dguq, dgus, ddnq, ddns, dids, dew, dact, dmq, dmm, dy)
-    cos = float(np.dot(got_y, ref_y) / (np.linalg.norm(got_y) * np.linalg.norm(ref_y) + 1e-12))
-    err = float(np.max(np.abs(got_y - ref_y)))
-    assert cos > 0.999 and err < 0.05, f"decode MoE 512E top-10 cos={cos}, err={err}"
-    print(f"  [PASS] moe_dp4a (512E top-10, D=2560, I=640) max_err={err:.2e}, cos={cos:.6f}")
-
-    # 2. Prefill MoE (moe_bucket_tokens + grouped Tensor Core GEMM) at 512E top-10, D=2560, I=640
-    B = 129
-    bx = rng.standard_normal((B, hid)).astype(np.float32) * 0.25
-    # Ensure assignments cover both 0..255 and 256..511 across all 10 slots
-    bids = np.stack([
-        np.roll(ids, b % topk) for b in range(B)
-    ]).astype(np.uint32)
-    bw = np.tile(w_exp, (B, 1)).astype(np.float32)
-
-    ref_by = np.zeros((B, hid), dtype=np.float32)
-    for b in range(B):
-        for k_i in range(topk):
-            eid = int(bids[b, k_i])
-            gu_out = gu_deq[eid] @ bx[b]
+        ref_y = np.zeros(hid, dtype=np.float32)
+        for k_i, eid in enumerate(ids):
+            gu_out = gu_deq[eid] @ x
             act = silu(gu_out[:inter]) * gu_out[inter:]
-            ref_by[b] += (dn_deq[eid] @ act) * bw[b, k_i]
+            ref_y += (dn_deq[eid] @ act) * w_exp[k_i]
 
-    ntot = B * topk
-    max_tasks = nexp + (ntot // 32) + 16
-    pitch_b = (B + 31) & ~31
-    pitch_tot = (ntot + 31) & ~31
+        dx = alloc_upload(x)
+        dxq = alloc_empty(hid)
+        dxm = alloc_empty((hid // 32) * 8)
+        dguq, dgus = alloc_upload(gu_wq), alloc_upload(gu_ws)
+        ddnq, ddns = alloc_upload(dn_wq), alloc_upload(dn_ws)
+        dids = alloc_upload(ids)
+        dew = alloc_upload(w_exp)
+        dact = alloc_empty(topk * inter * 4)
+        dmq = alloc_empty(topk * inter)
+        dmm = alloc_empty((topk * inter // 32) * 8)
+        dy = alloc_empty(hid * 4)
 
-    dbx = alloc_upload(bx)
-    dbxq = alloc_empty(pitch_b * hid)
-    dbxm = alloc_empty(pitch_b * (hid // 32) * 8)
-    dguq, dgus = alloc_upload(gu_wq), alloc_upload(gu_ws)
-    ddnq, ddns = alloc_upload(dn_wq), alloc_upload(dn_ws)
-    dbids, dbw = alloc_upload(bids), alloc_upload(bw)
-    dtasks = alloc_empty(max_tasks * 16)
-    dtok = alloc_empty(ntot * 4)
-    dorig = alloc_empty(ntot * 4)
-    dsw = alloc_empty(ntot * 4)
-    dmact = alloc_empty(ntot * inter * 4)
-    dmxq = alloc_empty(pitch_tot * inter)
-    dmxm = alloc_empty(pitch_tot * (inter // 32) * 8)
-    dpart = alloc_empty(ntot * hid * 4)
-    dby = alloc_empty(B * hid * 4)
+        launch(get_fn(mod_gemv, "quantize_q8_0"), (hid // 32, 1, 1), (32, 1, 1), [dx, dxq, dxm])
+        launch(get_fn(mod_moe, "gemv_q4_0_moe_gate_up_dp4a"), ((inter + 3) // 4, topk, 1), (32, 4, 1), [
+            dguq, dgus, dxq, dxm, dids, dact, ctypes.c_uint32(inter), ctypes.c_uint32(hid // 32)
+        ])
+        launch(get_fn(mod_gemv, "quantize_q8_0"), (topk * inter // 32, 1, 1), (32, 1, 1), [dact, dmq, dmm])
+        launch(get_fn(mod_moe, "gemv_q4_0_moe_down_dp4a"), ((hid + 3) // 4, 1, 1), (32, 4, 1), [
+            ddnq, ddns, dmq, dmm, dids, dew, dy, ctypes.c_uint32(topk), ctypes.c_uint32(hid), ctypes.c_uint32(inter // 32)
+        ])
+        got_y = download(dy, hid)
+        free_dptr(dx, dxq, dxm, dids, dew, dact, dmq, dmm, dy)
+        cos = float(np.dot(got_y, ref_y) / (np.linalg.norm(got_y) * np.linalg.norm(ref_y) + 1e-12))
+        err = float(np.max(np.abs(got_y - ref_y)))
+        assert cos > 0.999 and err < 0.05, f"decode MoE ({nexp}E, D={hid}, I={inter}) cos={cos}, err={err}"
+        print(f"  [PASS] moe_dp4a ({nexp}E top-{topk}, D={hid}, I={inter}) max_err={err:.2e}, cos={cos:.6f}")
 
-    launch(get_fn(mod_tc, "moe_bucket_tokens"), (1, 1, 1), (256, 1, 1), [
-        dbids, dbw, dtasks, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp), dorig
-    ])
-    launch(get_fn(mod_tc, "quantize_q8_0_blockmajor"), (hid // 32 // 4, B, 1), (32, 4, 1), [
-        dbx, dbxq, dbxm, ctypes.c_uint32(B), ctypes.c_uint32(hid // 32), ctypes.c_float(0.0)
-    ])
-    grid_y = nexp + (ntot // 32)
-    launch(get_fn(mod_tc, "moe_gate_up_grouped_tc"), ((inter + 63) // 64, grid_y, 1), (32, 4, 1), [
-        dguq, dgus, dbxq, dbxm, dtasks, dtok, dmact,
-        ctypes.c_uint32(inter), ctypes.c_uint32(hid // 32), ctypes.c_uint32(B)
-    ])
-    launch(get_fn(mod_tc, "quantize_q8_0_blockmajor"), (inter // 32 // 4, ntot, 1), (32, 4, 1), [
-        dmact, dmxq, dmxm, ctypes.c_uint32(ntot), ctypes.c_uint32(inter // 32), ctypes.c_float(0.0)
-    ])
-    launch(get_fn(mod_tc, "moe_down_grouped_tc"), ((hid + 63) // 64, grid_y, 1), (32, 4, 1), [
-        ddnq, ddns, dmxq, dmxm, dtasks, dorig, dsw, dpart,
-        ctypes.c_uint32(hid), ctypes.c_uint32(inter // 32), ctypes.c_uint32(ntot)
-    ])
-    launch(get_fn(mod_tc, "sum_experts"), ((hid + 255) // 256, B, 1), (256, 1, 1), [
-        dpart, dby, ctypes.c_uint32(hid), ctypes.c_uint32(topk)
-    ])
+        B = 129
+        bx = rng.standard_normal((B, hid)).astype(np.float32) * 0.25
+        bids = np.stack([np.roll(ids, b % topk) for b in range(B)]).astype(np.uint32)
+        bw = np.tile(w_exp, (B, 1)).astype(np.float32)
 
-    got_by = download(dby, (B, hid))
-    free_dptr(dbx, dbxq, dbxm, dguq, dgus, ddnq, ddns, dbids, dbw, dtasks, dtok, dorig, dsw, dmact, dmxq, dmxm, dpart, dby)
-    cos_b = float(np.dot(got_by.ravel(), ref_by.ravel()) / (np.linalg.norm(got_by) * np.linalg.norm(ref_by) + 1e-12))
-    err_b = float(np.max(np.abs(got_by - ref_by)))
-    assert cos_b > 0.999 and err_b < 0.05, f"grouped TC MoE 512E top-10 cos={cos_b}, err={err_b}"
-    print(f"  [PASS] moe_grouped_tc (B={B}, 512E top-10, D=2560, I=640) max_err={err_b:.2e}, cos={cos_b:.6f}")
+        ref_by = np.zeros((B, hid), dtype=np.float32)
+        for b in range(B):
+            for k_i in range(topk):
+                eid = int(bids[b, k_i])
+                gu_out = gu_deq[eid] @ bx[b]
+                act = silu(gu_out[:inter]) * gu_out[inter:]
+                ref_by[b] += (dn_deq[eid] @ act) * bw[b, k_i]
+
+        ntot = B * topk
+        max_tasks = nexp + (ntot // 32) + 16
+        pitch_b = (B + 31) & ~31
+        pitch_tot = (ntot + 31) & ~31
+
+        dbx = alloc_upload(bx)
+        dbxq = alloc_empty(pitch_b * hid)
+        dbxm = alloc_empty(pitch_b * (hid // 32) * 8)
+        dbids, dbw = alloc_upload(bids), alloc_upload(bw)
+        dtasks = alloc_empty(max_tasks * 16)
+        dtok = alloc_empty(ntot * 4)
+        dorig = alloc_empty(ntot * 4)
+        dsw = alloc_empty(ntot * 4)
+        dmact = alloc_empty(ntot * inter * 4)
+        dmxq = alloc_empty(pitch_tot * inter)
+        dmxm = alloc_empty(pitch_tot * (inter // 32) * 8)
+        dpart = alloc_empty(ntot * hid * 4)
+        dby = alloc_empty(B * hid * 4)
+
+        launch(get_fn(mod_tc, "moe_bucket_tokens"), (1, 1, 1), (256, 1, 1), [
+            dbids, dbw, dtasks, dtok, dsw, ctypes.c_uint32(B), ctypes.c_uint32(topk), ctypes.c_uint32(nexp), dorig
+        ])
+        launch(get_fn(mod_tc, "quantize_q8_0_blockmajor"), ((hid // 32 + 3) // 4, B, 1), (32, 4, 1), [
+            dbx, dbxq, dbxm, ctypes.c_uint32(B), ctypes.c_uint32(hid // 32), ctypes.c_float(0.0)
+        ])
+        grid_y = nexp + (ntot // 32)
+        launch(get_fn(mod_tc, "moe_gate_up_grouped_tc"), ((inter + 63) // 64, grid_y, 1), (32, 4, 1), [
+            dguq, dgus, dbxq, dbxm, dtasks, dtok, dmact,
+            ctypes.c_uint32(inter), ctypes.c_uint32(hid // 32), ctypes.c_uint32(B)
+        ])
+        launch(get_fn(mod_tc, "quantize_q8_0_blockmajor"), ((inter // 32 + 3) // 4, ntot, 1), (32, 4, 1), [
+            dmact, dmxq, dmxm, ctypes.c_uint32(ntot), ctypes.c_uint32(inter // 32), ctypes.c_float(0.0)
+        ])
+        launch(get_fn(mod_tc, "moe_down_grouped_tc"), ((hid + 63) // 64, grid_y, 1), (32, 4, 1), [
+            ddnq, ddns, dmxq, dmxm, dtasks, dorig, dsw, dpart,
+            ctypes.c_uint32(hid), ctypes.c_uint32(inter // 32), ctypes.c_uint32(ntot)
+        ])
+        launch(get_fn(mod_tc, "sum_experts"), ((hid + 255) // 256, B, 1), (256, 1, 1), [
+            dpart, dby, ctypes.c_uint32(hid), ctypes.c_uint32(topk)
+        ])
+
+        got_by = download(dby, (B, hid))
+        free_dptr(dbx, dbxq, dbxm, dguq, dgus, ddnq, ddns, dbids, dbw, dtasks, dtok, dorig, dsw, dmact, dmxq, dmxm, dpart, dby)
+        cos_b = float(np.dot(got_by.ravel(), ref_by.ravel()) / (np.linalg.norm(got_by) * np.linalg.norm(ref_by) + 1e-12))
+        err_b = float(np.max(np.abs(got_by - ref_by)))
+        assert cos_b > 0.999 and err_b < 0.05, f"grouped TC MoE ({nexp}E, D={hid}, I={inter}) cos={cos_b}, err={err_b}"
+        print(f"  [PASS] moe_grouped_tc (B={B}, {nexp}E top-{topk}, D={hid}, I={inter}) max_err={err_b:.2e}, cos={cos_b:.6f}")
 
 
 def test_hc_and_deltanet_flash_next_dims():
@@ -470,6 +465,10 @@ def test_gqa_24_heads_grp12():
 
 
 def test_end_to_end_synthetic_and_tokenizer():
+    global ctx
+    if ctx.value:
+        assert lib.cuCtxDestroy_v2(ctx) == 0
+        ctx = ctypes.c_void_p()
     gpu_bin = os.path.join(THIS_DIR, "build", "flash-next-gpu")
     worker_bin = os.path.join(THIS_DIR, "build", "flash-next-worker")
     if not (os.path.exists(gpu_bin) and os.path.exists(worker_bin)):
@@ -484,7 +483,8 @@ def test_end_to_end_synthetic_and_tokenizer():
         # 1. Decode mode
         dec = subprocess.run(
             [gpu_bin, "-m", model_path, "--ple", ple_path, "-c", "2048", "-n", "16"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True, timeout=60
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace", check=True, timeout=60
         )
         m = re.search(r"Generated token IDs:\s*([0-9 ]+)", dec.stdout)
         assert m, f"Missing Generated token IDs in:\n{dec.stdout}"
@@ -493,14 +493,14 @@ def test_end_to_end_synthetic_and_tokenizer():
         # 2. Default prefill vs --reference-prefill parity
         pf_def = subprocess.run(
             [gpu_bin, "-m", model_path, "--ple", ple_path, "-c", "2048", "--bench-prefill", "140", "-n", "12"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True, timeout=60
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=60
         )
         pf_ref = subprocess.run(
             [gpu_bin, "-m", model_path, "--ple", ple_path, "-c", "2048", "--bench-prefill", "140", "--reference-prefill", "-n", "12"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True, timeout=60
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=60
         )
-        toks_def = pf_def.stdout.split("ms)\n", 1)[1].split("\nDecode speed:")[0]
-        toks_ref = pf_ref.stdout.split("ms)\n", 1)[1].split("\nDecode speed:")[0]
+        toks_def = pf_def.stdout.split(b"ms)\n", 1)[1].split(b"\nDecode speed:")[0]
+        toks_ref = pf_ref.stdout.split(b"ms)\n", 1)[1].split(b"\nDecode speed:")[0]
         assert toks_def == toks_ref, f"Prefill parity mismatch: {toks_def!r} != {toks_ref!r}"
         print("  [PASS] flash-next-gpu prefill parity (Tensor Core vs --reference-prefill)")
 

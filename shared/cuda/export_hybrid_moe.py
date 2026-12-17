@@ -120,7 +120,8 @@ def quantize_q4_0_split(w: np.ndarray) -> tuple[bytes, bytes]:
     scale_f32 = np.where(amax > 0.0, amax / np.float32(7.0), np.float32(0.0)).astype(np.float32)
     scale_f16 = scale_f32.astype(np.float16)
     scale_eff = scale_f16.astype(np.float32)
-    inv_scale = np.where(scale_eff > 0.0, np.float32(1.0) / scale_eff, np.float32(0.0)).astype(np.float32)
+    inv_scale = np.zeros_like(scale_eff)
+    np.divide(np.float32(1.0), scale_eff, out=inv_scale, where=scale_eff > 0.0)
 
     q_signed = np.clip(np.rint(blocks * inv_scale[:, :, None]), -8, 7).astype(np.int16)
     q_u4 = (q_signed + 8).astype(np.uint8).reshape(M, nb, 16, 2)
