@@ -207,6 +207,15 @@ fn_qsa_topk_blk:    resq 1
 fn_gqa_flash_tc:    resq 1
 fn_dn_wy_prep:      resq 1
 fn_dn_wy_recur:     resq 1
+handles_end:
+%ifdef MODEL_DUAL_GPU
+global g_dual_gpu
+g_dual_gpu:         resq 1
+split_layer:        resq 1
+peer_rt:            resb CU_RT_SIZE
+peer_stream:        resq 1
+peer_handles:       resb handles_end - g_mod_gemv
+%endif
 
 ; Reusable kernel launch state
 g_lcfg:             resb LAUNCH_CFG_SIZE
@@ -220,6 +229,107 @@ global engine_forward_token
 global qwen4_forward_token
 global engine_prefill_chunk
 global qwen4_prefill_chunk
+
+%ifdef MODEL_DUAL_GPU
+extern cuda_init_device, cuda_stream_create, cuda_check_or_die
+extern cuCtxEnablePeerAccess, cuCtxSetCurrent, swap_expert_cache
+global engine_init_peer
+section .rodata
+peer_error: db "--dual-gpu requires a host-expert model with at least two layers", 10, 0
+peer_access: db "cuCtxEnablePeerAccess (GPU 1 -> GPU 0)", 0
+peer_context: db "cuCtxSetCurrent", 0
+peer_banner: db "Dual GPU: layer split, GPU 1 starts at layer ", 0
+peer_nl: db 10, 0
+section .text
+engine_init_peer:
+    cmp     byte [rel g_dual_gpu], 0
+    je      .done
+    sub     rsp, 8
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .invalid
+    mov     eax, [rel g_cfg_nlayers]
+    shr     eax, 1
+    jz      .invalid
+    mov     [rel split_layer], eax
+    lea     rdi, [rel peer_rt]
+    mov     esi, 1
+    call    cuda_init_device
+    ; Permanent weights, recurrent state and scratch stay in GPU 0's UVA.
+    ; Each GPU owns its own stream, PTX handles and routed expert LRU.
+    mov     rdi, [rel g_engine_rt + CU_RT_CTX]
+    xor     esi, esi
+    call    cuCtxEnablePeerAccess wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_access]
+    call    cuda_check_or_die
+    call    swap_device
+    call    engine_load_kernels
+    call    cuda_stream_create
+    mov     [rel g_stream], rax
+    mov     rdi, [rel g_model_base]
+    call    expert_cache_init
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+    mov     edi, 2
+    lea     rsi, [rel peer_banner]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rel split_layer]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel peer_nl]
+    call    write_cstr
+    add     rsp, 8
+.done:
+    ret
+.invalid:
+    mov     edi, 2
+    lea     rsi, [rel peer_error]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+switch_device:
+    push    rdi
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    mov     rax, [rsp]
+    mov     rdi, [rax + CU_RT_CTX]
+    call    cuCtxSetCurrent wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_context]
+    call    cuda_check_or_die
+    pop     rdi
+swap_device:
+    SWAP_DEVICE_BLOCK g_mod_gemv, handles_end, peer_handles
+    mov     rax, [rel g_stream]
+    mov     rdx, [rel peer_stream]
+    mov     [rel peer_stream], rax
+    mov     [rel g_stream], rdx
+    jmp     swap_expert_cache
+%endif
+
+%macro SELECT_LAYER_DEVICE 0
+%ifdef MODEL_DUAL_GPU
+    cmp     ebp, [rel split_layer]
+    jne     %%local
+    test    ebp, ebp
+    jz      %%local
+    lea     rdi, [rel peer_rt]
+    call    switch_device
+%%local:
+%endif
+%endmacro
+
+%macro RESTORE_PRIMARY 0
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      %%primary
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+%%primary:
+%endif
+%endmacro
 
 ; ----------------------------------------------------------------------------
 ; void engine_load_kernels(void)
@@ -339,6 +449,10 @@ engine_load_kernels:
 ; CUDA Graphs onto g_stream.
 ; ----------------------------------------------------------------------------
 engine_capture_graphs:
+    cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
+    je      .capture
+    ret
+.capture:
     sub     rsp, 8
     mov     rdi, [rel g_stream]
     call    cuda_graph_begin

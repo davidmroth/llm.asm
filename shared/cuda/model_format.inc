@@ -22,9 +22,10 @@
 %define LAYER_LINEAR_ATTN       0           ; Gated DeltaNet
 %define LAYER_FULL_ATTN         1           ; Sparse / Full GQA Attention
 
-; --- Expert residency modes ---
+; --- Expert residency modes & capability flags ---
 %define EXPERT_RESIDENT_SLAB    0           ; All routed experts reside in GPU_SLAB
 %define EXPERT_HOST_CACHED      1           ; Host-backed dynamic MoE expert cache
+%define Q4F_HOST_EXPERTS        1           ; Bit 0 of Q4H_FLAGS: routed experts live in EXP_SLAB
 
 ; --- .asmbin v3 Header Offsets (256 bytes) ---
 %define Q4H_MAGIC               0           ; u32 "ASM4"
@@ -72,6 +73,18 @@
 %define Q4H_IDX_HEAD_DIM        200         ; u32 QSA indexer head_dim
 %define Q4H_IDX_BUDGET          204         ; u32 QSA token budget
 %define Q4H_IDX_COMPRESS        208         ; u32 QSA compress ratio
+%define Q4H_EXP_PAD             212         ; u32 reserved (0)
+%define Q4H_OFF_EXP_SLAB        216         ; u64 64B-aligned file offset to host routed-expert slab (0 if resident)
+%define Q4H_EXP_SLAB_BYTES      224         ; u64 total byte size of host routed-expert slab
+%define Q4H_EXP_BUNDLE_BYTES    232         ; u64 contiguous bytes per (layer, expert) bundle
+; Note on Q4F_HOST_EXPERTS = 1:
+;   EXP_SLAB stores [n_layers, n_experts] contiguous per-expert bundles, each:
+;     +0                   : gu_wq [(2*moe_inter) * (hidden/2)]
+;     +off_gu_ws           : gu_ws [(2*moe_inter) * (hidden/32) * 2]
+;     +off_dn_wq           : dn_wq [hidden * (moe_inter/2)]
+;     +off_dn_ws           : dn_ws [hidden * (moe_inter/32) * 2]
+;   In LayerDesc[L], LD_MOE_GATE_UP_WQ stores layer_exp_off(L) relative to EXP_SLAB base,
+;   and LD_MOE_GATE_UP_WS / LD_MOE_DOWN_WQ / LD_MOE_DOWN_WS store layer_exp_off(L) + slice_off.
 
 ; --- Per-Layer Descriptor (288 bytes, all offsets relative to GPU_SLAB base) ---
 ; Every Q4_0 matrix stores (wq_off, ws_off) as a pair of u64 offsets.

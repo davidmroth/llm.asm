@@ -17,7 +17,8 @@
 %define MODEL_MAX_VISION_TOKENS     16384
 %define MODEL_MAX_Q8_BYTES          16384
 %define MODEL_MAX_Q8_META_BYTES     4096
-%define MODEL_EXPERT_CACHE_MODE     0       ; EXPERT_RESIDENT_SLAB (Phase 5 switches to host cache)
+%define MODEL_EXPERT_CACHE_MODE     0       ; overridden by Q4F_HOST_EXPERTS
+%define MODEL_DUAL_GPU              1
 
 %define MODEL_BANNER_STR            "=== llm.asm Qwen3.8-Flash-Next Pure NASM + sm_86 PTX Engine ==="
 %define MODEL_BIN_NAME              "flash-next-gpu"

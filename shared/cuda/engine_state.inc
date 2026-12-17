@@ -12,6 +12,23 @@
 %include "model_format.inc"
 %include "model.inc"
 
+%ifdef MODEL_DUAL_GPU
+%macro SWAP_DEVICE_BLOCK 3
+    lea     rdi, [rel %1]
+    lea     rsi, [rel %3]
+    mov     ecx, (%2 - %1) / 8
+%%next:
+    mov     rax, [rdi]
+    mov     rdx, [rsi]
+    mov     [rsi], rax
+    mov     [rdi], rdx
+    add     rdi, 8
+    add     rsi, 8
+    dec     ecx
+    jnz     %%next
+%endmacro
+%endif
+
 ; --- Worker build flag normalization ---
 %ifdef QWEN4_WORKER
     %ifndef ENGINE_WORKER
@@ -83,6 +100,7 @@ extern g_cfg_hidden
 extern g_cfg_hc
 extern g_cfg_hc_d
 extern g_cfg_hc_lr
+extern g_cfg_flags
 extern g_cfg_nlayers
 extern g_cfg_nheads
 extern g_cfg_nkvh
@@ -254,11 +272,22 @@ extern g_prev_tok1
 extern g_prev_tok2
 %endif
 
-; --- Cross-module functions owned by expert_cache.asm ---
+; --- Cross-module functions & state owned by expert_cache.asm ---
 %ifndef ENGINE_EXP_OWNER
+extern g_expert_cache_mode
+extern g_expert_cache_budget_mb
+extern g_expert_cache_slots
+extern g_expert_cache_total
+extern g_expert_cache_bytes
+extern g_expert_cache_hits
+extern g_expert_cache_misses
 extern expert_cache_init
 extern expert_cache_gate_up_ptrs
 extern expert_cache_down_ptrs
+extern expert_cache_prepare_decode
+extern expert_cache_begin_prefill
+extern expert_cache_rewind_prefill
+extern expert_cache_next_prefill_wave
 %endif
 
 ; --- Cross-module functions owned by ple.asm ---

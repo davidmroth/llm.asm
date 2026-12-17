@@ -45,10 +45,23 @@ extern g_cfg_nlayers
 extern g_cfg_vocab
 extern g_cfg_eos
 extern g_cfg_max_seq
+extern g_expert_cache_mode
+extern g_expert_cache_budget_mb
+extern g_expert_cache_slots
+extern g_expert_cache_total
+extern g_expert_cache_bytes
+extern g_expert_cache_hits
+extern g_expert_cache_misses
 
 section .rodata
 msg_banner:     db MODEL_BANNER_STR, 10, 0
-msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [-p <prompt> | --prompt-file <path> | --bench-prefill <N>] [--profile-prefill] [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
+msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [--expert-cache-mb <MB>] [-p <prompt> | --prompt-file <path> | --bench-prefill <N>]"
+%ifdef MODEL_DUAL_GPU
+                db " [--dual-gpu | --profile-prefill]"
+%else
+                db " [--profile-prefill]"
+%endif
+                db " [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
 flag_file: db "--prompt-file",0
 flag_profile: db "--profile-prefill",0
 flag_reference: db "--reference-prefill",0
@@ -71,12 +84,26 @@ msg_perf:       db 10, "Decode speed: ", 0
 msg_perf_u:     db " tok/s (", 0
 msg_perf_ms:    db " ms/tok, ", 0
 msg_perf_toks:  db " tokens)", 10, 0
+msg_exp_hdr:    db "Expert cache: ", 0
+msg_exp_slash:  db "/", 0
+msg_exp_mid:    db " experts (", 0
+msg_exp_pct:    db "% resident, ", 0
+msg_exp_mib:    db " MiB VRAM)", 10, 0
+msg_hits_hdr:   db "Expert hits : ", 0
+msg_hits_pct:   db "% (", 0
+msg_hits_comma: db ", ", 0
+msg_hits_tail:  db " HtoD loads)", 10, 0
 msg_nl:         db 10, 0
 
 flag_m:         db "-m", 0
 flag_ple:       db "--ple", 0
 flag_c:         db "-c", 0
 flag_ctx:       db "--ctx", 0
+flag_exp_mb:    db "--expert-cache-mb", 0
+%ifdef MODEL_DUAL_GPU
+extern g_dual_gpu
+flag_dual:      db "--dual-gpu", 0
+%endif
 flag_p:         db "-p", 0
 flag_bench_pre: db "--bench-prefill", 0
 flag_raw:       db "--raw", 0
@@ -86,6 +113,8 @@ flag_n:         db "-n", 0
 align 8
 f64_1e9:        dq 1000000000.0
 f64_1e6:        dq 1000000.0
+f64_100:        dq 100.0
+f64_mib:        dq 1048576.0
 
 section .bss
 g_model_path:   resq 1
@@ -184,6 +213,17 @@ _start:
     cmp     r14, r12
     jge     .args_done
     mov     rbx, [r13 + r14 * 8]
+%ifdef MODEL_DUAL_GPU
+    mov     rdi, rbx
+    lea     rsi, [rel flag_dual]
+    call    str_eq
+    test    eax, eax
+    jz      .not_dual
+    mov     byte [rel g_dual_gpu], 1
+    inc     r14
+    jmp     .arg_lp
+.not_dual:
+%endif
 
     mov     rdi, rbx
     lea     rsi, [rel flag_m]
@@ -208,6 +248,12 @@ _start:
     call    str_eq
     test    eax, eax
     jnz     .opt_c
+
+    mov     rdi, rbx
+    lea     rsi, [rel flag_exp_mb]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_exp_mb
 
     mov     rdi, rbx
     lea     rsi, [rel flag_p]
@@ -285,6 +331,16 @@ _start:
     inc     r14
     jmp     .arg_lp
 
+.opt_exp_mb:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rdi, [r13 + r14 * 8]
+    call    parse_u64
+    mov     [rel g_expert_cache_budget_mb], rax
+    inc     r14
+    jmp     .arg_lp
+
 .opt_profile:
     mov     byte [rel pf_profile], 1
     inc     r14
@@ -341,6 +397,14 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+%ifdef MODEL_DUAL_GPU
+    ; CUDA event elapsed times cannot span contexts.
+    cmp     byte [rel g_dual_gpu], 0
+    je      .check_file
+    cmp     byte [rel pf_profile], 0
+    jne     .usage
+.check_file:
+%endif
     cmp     qword [rel g_file_path], 0
     je      .check_model
     cmp     qword [rel g_prompt_str], 0
@@ -410,6 +474,41 @@ _start:
     mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
+
+    cmp     dword [rel g_expert_cache_mode], 0
+    je      .skip_exp_banner
+    mov     edi, 1
+    lea     rsi, [rel msg_exp_hdr]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_expert_cache_slots]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_exp_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_expert_cache_total]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_exp_mid]
+    call    write_cstr
+    cvtsi2sd xmm0, qword [rel g_expert_cache_slots]
+    mulsd   xmm0, [rel f64_100]
+    cvtsi2sd xmm1, qword [rel g_expert_cache_total]
+    divsd   xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_exp_pct]
+    call    write_cstr
+    cvtsi2sd xmm0, qword [rel g_expert_cache_bytes]
+    divsd   xmm0, [rel f64_mib]
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_exp_mib]
+    call    write_cstr
+.skip_exp_banner:
 
     ; Check if --bench-prefill <N> or -p <prompt> was given
     cmp     qword [rel g_bench_prefill], 0
@@ -700,6 +799,44 @@ _start:
     add     rsp, 16
 
 .exit_ok:
+    cmp     dword [rel g_expert_cache_mode], 0
+    je      .do_exit
+    mov     rbx, [rel g_expert_cache_hits]
+    mov     r12, [rel g_expert_cache_misses]
+    lea     r13, [rbx + r12]
+    test    r13, r13
+    jz      .do_exit
+    mov     edi, 1
+    lea     rsi, [rel msg_hits_hdr]
+    call    write_cstr
+    cvtsi2sd xmm0, rbx
+    mulsd   xmm0, [rel f64_100]
+    cvtsi2sd xmm1, r13
+    divsd   xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_hits_pct]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, rbx
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_exp_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_hits_comma]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r12
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_hits_tail]
+    call    write_cstr
+.do_exit:
     xor     edi, edi
     call    sys_exit_group
 

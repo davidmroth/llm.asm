@@ -73,7 +73,7 @@ global g_cfg_nlayers, g_cfg_nheads, g_cfg_nkvh, g_cfg_head_dim, g_cfg_rope_dim
 global g_cfg_linkh, g_cfg_linvh, g_cfg_linhd, g_cfg_convk
 global g_cfg_nexp, g_cfg_topk, g_cfg_moe_inter, g_cfg_sh_inter
 global g_cfg_vocab, g_cfg_ple_idx, g_cfg_ple_convk, g_cfg_ple_dil
-global g_cfg_eos, g_cfg_max_seq, g_cfg_rms_eps, g_cfg_rope_theta, g_cfg_inv_hc
+global g_cfg_eos, g_cfg_max_seq, g_cfg_rms_eps, g_cfg_rope_theta, g_cfg_inv_hc, g_cfg_flags
 global g_cfg_idx_nh, g_cfg_idx_kvh, g_cfg_idx_hd, g_cfg_idx_budget
 global g_cfg_idx_comp, g_cfg_idx_gbudget, g_cfg_n_lin_layers, g_cfg_n_full_layers
 g_cfg_hidden:       resd 1
@@ -102,6 +102,7 @@ g_cfg_max_seq:      resd 1
 g_cfg_rms_eps:      resd 1
 g_cfg_rope_theta:   resd 1
 g_cfg_inv_hc:       resd 1
+g_cfg_flags:        resd 1
 g_cfg_idx_nh:       resd 1
 g_cfg_idx_kvh:      resd 1
 g_cfg_idx_hd:       resd 1
@@ -310,11 +311,12 @@ global qwen4_init
 engine_init:
 qwen4_init:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, 32             ; 5*8 + 8 + 32 = 80 (16B aligned)
+    sub     rsp, 24             ; 6*8 + 8 + 24 = 80 (16B aligned)
     mov     r12, rdi            ; model_path
     mov     r13, rsi            ; ple_path (nullable)
     mov     [rel g_cfg_max_seq], edx
@@ -405,6 +407,8 @@ qwen4_init:
     mov     [rel g_cfg_rms_eps], eax
     mov     eax, [r14 + Q4H_ROPE_THETA]
     mov     [rel g_cfg_rope_theta], eax
+    mov     eax, [r14 + Q4H_FLAGS]
+    mov     [rel g_cfg_flags], eax
 
     ; QSA sparse indexer config (0 if older unpatched file)
     mov     eax, [r14 + Q4H_IDX_N_HEADS]
@@ -549,9 +553,6 @@ qwen4_init:
     sub     r13, rax
     jmp     .up_lp
 .up_done:
-
-    mov     rdi, r14
-    call    expert_cache_init
 
     ; 5. Allocate GPU scratch & persistent state buffers
 %assign reset_count 0
@@ -814,27 +815,46 @@ qwen4_init:
     imul    rax, SPLIT_K * 8
     ALLOC_ZERO rax, g_d_gqa_part_ml
 
-    ; Size one 1024-token unit before selecting the number that fit.
+    ; Size one chunk unit before selecting the number that fit.
+    ; Use 128 for host-cached models on tight VRAM to preserve expert cache capacity.
+    mov     ebp, PF_UNIT
+    test    dword [rel g_cfg_flags], Q4F_HOST_EXPERTS
+    jz      .pf_unit_ready
+    call    cuda_free_bytes
+    mov     rcx, 1536 * 1024 * 1024
+    cmp     rax, rcx
+    jb      .pf_unit_small
+    cmp     dword [rel g_cfg_max_seq], PF_UNIT
+    jae     .pf_unit_ready
+.pf_unit_small:
+    mov     ebp, 128
+.pf_unit_ready:
 %macro PF_SIZE 2
     mov     qword [rel %2], %1
 %endmacro
     mov     eax, [rel g_cfg_hc_d]
-    imul    r12, rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
+    mov     r12, rax
     PF_SIZE r12, g_d_pf_h
     PF_SIZE r12, g_d_pf_hnorm
 
     mov     eax, [rel g_cfg_hidden]
-    imul    r13, rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
+    mov     r13, rax
     PF_SIZE r13, g_d_pf_x
     PF_SIZE r13, g_d_pf_y
     PF_SIZE r13, g_d_pf_ple_emb
     PF_SIZE r13, g_d_pf_sh_out
 
     mov     eax, [rel g_cfg_hc_lr]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_hc_lr
     mov     eax, [rel g_cfg_hc]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_hc_inj
 
     ; Max K across Q4_0 batched GEMMs: max(hc_d, nheads*head_dim, linvh*linhd)
@@ -848,11 +868,11 @@ qwen4_init:
     cmovb   eax, ecx
     cmp     eax, [rel g_cfg_hc_d]
     cmovb   eax, [rel g_cfg_hc_d]
-    imul    rax, PF_UNIT        ; max_K * PF_UNIT bytes (int8 q8_0)
+    imul    rax, rbp            ; max_K * unit bytes (int8 q8_0)
     mov     rbx, rax
     PF_SIZE rbx, g_d_pf_xq
     shr     rbx, 5
-    shl     rbx, 3              ; (max_K / 32) * PF_UNIT * 8 bytes
+    shl     rbx, 3              ; (max_K / 32) * unit * 8 bytes
     PF_SIZE rbx, g_d_pf_xmeta
 
     ; qkv_dim = 2*linkh*linhd + v_dim
@@ -861,7 +881,7 @@ qwen4_init:
     shl     eax, 1
     add     eax, r15d           ; qkv_dim
     shl     rax, 2
-    ; Ensure g_d_pf_qkv fits max(qkv_dim*4, hc_d*4, 2*q_dim*4, topk*moe_inter*4, topk*hidden*4) * PF_UNIT
+    ; Ensure g_d_pf_qkv fits max(qkv_dim*4, hc_d*4, 2*q_dim*4, topk*moe_inter*4, topk*hidden*4) * unit
     mov     ecx, [rel g_cfg_hc_d]
     shl     rcx, 2
     cmp     rax, rcx
@@ -879,10 +899,10 @@ qwen4_init:
     shl     rcx, 2
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_UNIT
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_qkv
 
-    ; Ensure g_d_pf_qkv_conv fits max(qkv_dim*4, hc_d*4, q_dim*4, (topk*moe_inter/32)*8) * PF_UNIT
+    ; Ensure g_d_pf_qkv_conv fits max(qkv_dim*4, hc_d*4, q_dim*4, (topk*moe_inter/32)*8) * unit
     mov     eax, [rel g_cfg_linkh]
     imul    eax, [rel g_cfg_linhd]
     shl     eax, 1
@@ -900,10 +920,10 @@ qwen4_init:
     shr     ecx, 2              ; / 32 * 8
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_UNIT
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_qkv_conv
 
-    ; Ensure g_d_pf_z fits max(v_dim*4, q_dim*4, hidden*4, topk*moe_inter) * PF_UNIT
+    ; Ensure g_d_pf_z fits max(v_dim*4, q_dim*4, hidden*4, topk*moe_inter) * unit
     mov     eax, r15d
     cmp     eax, r14d
     cmovb   eax, r14d
@@ -916,10 +936,10 @@ qwen4_init:
     imul    ecx, [rel g_cfg_moe_inter]
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_UNIT
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_z
 
-    ; Ensure g_d_pf_attn_out fits max(v_dim*4, q_dim*4, 2*sh_inter*4) * PF_UNIT
+    ; Ensure g_d_pf_attn_out fits max(v_dim*4, q_dim*4, 2*sh_inter*4) * unit
     mov     eax, r15d
     cmp     eax, r14d
     cmovb   eax, r14d
@@ -928,28 +948,32 @@ qwen4_init:
     shl     rcx, 3
     cmp     rax, rcx
     cmovb   rax, rcx
-    imul    rax, PF_UNIT
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_attn_out
 
     mov     eax, [rel g_cfg_nkvh]
     imul    eax, [rel g_cfg_head_dim]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     mov     rbx, rax
     PF_SIZE rbx, g_d_pf_k
     PF_SIZE rbx, g_d_pf_v
 
     mov     eax, [rel g_cfg_linvh]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     mov     rbx, rax
     PF_SIZE rbx, g_d_pf_a
     PF_SIZE rbx, g_d_pf_b
 
     mov     eax, [rel g_cfg_nexp]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_router
 
     mov     eax, [rel g_cfg_topk]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     mov     rbx, rax
     PF_SIZE rbx, g_d_pf_exp_ids
     PF_SIZE rbx, g_d_pf_exp_w
@@ -960,7 +984,9 @@ qwen4_init:
     inc     eax
     ; One header, one partial tile per expert and all complete tiles.
     mov     ecx, [rel g_cfg_topk]
-    imul    ecx, PF_UNIT / 32
+    mov     esi, ebp
+    shr     esi, 5
+    imul    ecx, esi
     add     eax, ecx
     shl     rax, 4
     add     rax, 4095
@@ -968,20 +994,24 @@ qwen4_init:
     PF_SIZE rax, g_d_pf_moe_tasks
 
     mov     eax, [rel g_cfg_sh_inter]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_sh_act
-    PF_SIZE PF_UNIT * 4, g_d_pf_sh_glogit
+    lea     rax, [rbp * 4]
+    PF_SIZE rax, g_d_pf_sh_glogit
 
     cmp     dword [rel g_cfg_idx_hd], 0
     je      .skip_pf_idx_alloc
     mov     eax, [rel g_cfg_idx_nh]
     add     eax, [rel g_cfg_idx_kvh]
     imul    eax, [rel g_cfg_idx_hd]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_idx_qk
     mov     eax, [rel g_cfg_idx_nh]
     imul    eax, [rel g_cfg_idx_hd]
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_idx_q
     mov     rax, [rel g_idx_max_groups]
     imul    rax, QSA_SUB_B * 4
@@ -991,7 +1021,8 @@ qwen4_init:
     jnz     .alloc_pf_topk
     mov     eax, 4
 .alloc_pf_topk:
-    imul    rax, PF_UNIT * 4
+    shl     rax, 2
+    imul    rax, rbp
     PF_SIZE rax, g_d_pf_idx_topk
 .skip_pf_idx_alloc:
     lea     rsi, [rel pf_scratch_begin]
@@ -1003,10 +1034,12 @@ qwen4_init:
     cmp     rsi, rdi
     jb      .sum_scratch
 
-    ; Leave room for graphs and other GPU users. Preserve the original
-    ; one-unit minimum and the reference mode's chunk boundaries.
+    ; Leave room for graphs and other GPU users. Preserve one unit for
+    ; host-cached expert models or reference mode so free VRAM funds the expert cache.
     call    cuda_free_bytes
     mov     r14d, 1
+    test    dword [rel g_cfg_flags], Q4F_HOST_EXPERTS
+    jnz     .capacity_ready
     cmp     byte [rel pf_reference], 0
     jne     .capacity_ready
     sub     rax, 512 * 1024 * 1024
@@ -1016,10 +1049,10 @@ qwen4_init:
 .try_larger:
     cmp     r14, rax
     jae     .capacity_ready
-    cmp     r14d, PF_MAX_B / PF_UNIT
-    jae     .capacity_ready
     lea     ecx, [r14 + 1]
-    imul    ecx, PF_UNIT
+    imul    ecx, ebp
+    cmp     ecx, PF_MAX_B
+    ja      .capacity_ready
     cmp     ecx, [rel g_cfg_max_seq]
     ja      .capacity_ready
     imul    ecx, [rel g_cfg_topk]
@@ -1028,7 +1061,8 @@ qwen4_init:
     inc     r14d
     jmp     .try_larger
 .capacity_ready:
-    imul    rax, r14, PF_UNIT
+    mov     rax, r14
+    imul    rax, rbp
     mov     [rel g_pf_capacity], rax
     imul    rbx, r14
     mov     rdi, rbx
@@ -1091,16 +1125,23 @@ qwen4_init:
     mov     rax, [rel g_d_pf_hnorm]
     mov     [rel g_d_pf_ple_gated], rax
 
-    ; 6. Create non-blocking stream & capture decode + prefill CUDA Graphs
+    ; 6. Create non-blocking stream, init expert cache & capture graphs
     call    cuda_stream_create
     mov     [rel g_stream], rax
+    mov     rdi, [rel g_model_base]
+    call    expert_cache_init
+%ifdef MODEL_DUAL_GPU
+    extern engine_init_peer
+    call    engine_init_peer
+%endif
     call    engine_capture_graphs
 
-    add     rsp, 32
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 

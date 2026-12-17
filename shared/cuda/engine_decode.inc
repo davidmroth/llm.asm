@@ -26,6 +26,7 @@ record_qwen4_pass:
 .layer_lp:
     cmp     ebp, [rel g_cfg_nlayers]
     jge     .final_head
+    SELECT_LAYER_DEVICE
 
     ; r12 = &layer_descs[L]
     mov     eax, ebp
@@ -633,6 +634,12 @@ record_qwen4_pass:
     shr     ecx, 5
     call    run_quant_q8
 
+    ; Resolve host-cached expert slots (or return g_d_exp_ids when resident)
+    mov     rdi, r12
+    mov     esi, ebp
+    call    expert_cache_prepare_decode
+    mov     r13, rax
+
     ; Batched Top-K gate_up + SiLU -> g_d_moe_act
     mov     rdi, r12
     call    expert_cache_gate_up_ptrs
@@ -642,8 +649,7 @@ record_qwen4_pass:
     mov     [rel g_kargs + 16], rax
     mov     rax, [rel g_d_xmeta]
     mov     [rel g_kargs + 24], rax
-    mov     rax, [rel g_d_exp_ids]
-    mov     [rel g_kargs + 32], rax
+    mov     [rel g_kargs + 32], r13
     mov     rax, [rel g_d_moe_act]
     mov     [rel g_kargs + 40], rax
     mov     eax, [rel g_cfg_moe_inter]
@@ -679,8 +685,7 @@ record_qwen4_pass:
     mov     [rel g_kargs + 16], rax
     mov     rax, [rel g_d_moe_xmeta]
     mov     [rel g_kargs + 24], rax
-    mov     rax, [rel g_d_exp_ids]
-    mov     [rel g_kargs + 32], rax
+    mov     [rel g_kargs + 32], r13
     mov     rax, [rel g_d_exp_w]
     mov     [rel g_kargs + 40], rax
     mov     rax, [rel g_d_y]
@@ -764,6 +769,7 @@ record_qwen4_pass:
     jmp     .layer_lp
 
 .final_head:
+    RESTORE_PRIMARY
     cmp     dword [rsp + 0], 0
     je      .rec_done
 
@@ -857,7 +863,9 @@ qwen4_forward_token:
     mov     rcx, [rel g_stream]
     call    cuda_htod_async
 
-    ; 4. Single cuGraphLaunch for ALL layers
+    ; 4. Execute all layers (CUDA Graph when resident, direct launch when host-cached)
+    cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
+    jne     .direct_pass
     mov     rdi, [rel g_graph_prefill]
     cmp     dword [rsp + 8], 0
     je      .do_launch
@@ -865,6 +873,11 @@ qwen4_forward_token:
 .do_launch:
     mov     rsi, [rel g_stream]
     call    cuda_graph_launch
+    jmp     .post_pass
+.direct_pass:
+    mov     edi, [rsp + 8]
+    call    record_forward_pass
+.post_pass:
 
     ; 5. Download 4-byte next_token (only if compute_logits != 0) & sync stream
     cmp     dword [rsp + 8], 0

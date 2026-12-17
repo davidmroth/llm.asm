@@ -22,6 +22,11 @@ extern engine_init, engine_reset, engine_prefix, engine_prefill_chunk, engine_fo
 extern tok_encode_bpe, sys_write_all, sys_exit_group
 %include "prompt_bpe.inc"
 
+%ifdef MODEL_DUAL_GPU
+extern str_eq, g_dual_gpu
+section .rodata
+dual_flag: db "--dual-gpu", 0
+%endif
 section .bss
 word_buf: resd 1
 limit: resd 1
@@ -40,6 +45,19 @@ candidates: resq 256
 section .text
 global _start
 _start:
+%ifdef MODEL_DUAL_GPU
+    cmp     qword [rsp], 4
+    jb      .protocol
+    mov     rax, [rsp]
+    mov     rdi, [rsp + rax*8]
+    lea     rsi, [rel dual_flag]
+    call    str_eq
+    test    eax, eax
+    jz      .protocol
+    mov     byte [rel g_dual_gpu], 1
+    dec     qword [rsp]
+.protocol:
+%endif
     cmp     qword [rsp], 4
     jne     .normal
     mov     rax, [rsp+32]

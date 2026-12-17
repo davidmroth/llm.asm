@@ -19,4 +19,4 @@ from export_hybrid_moe import (  # noqa: E402, F401
 )
 
 if __name__ == "__main__":
-    run_cli(default_profile="flash-next")
+    run_cli(default_profile="flash-next", default_host_experts=True)

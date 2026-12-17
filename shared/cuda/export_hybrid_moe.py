@@ -95,6 +95,83 @@ def align64(n: int) -> int:
     return (n + 63) & ~63
 
 
+def compute_expert_bundle_sizes(hidden: int, moe_inter: int) -> tuple[int, int, int, int, int]:
+    """Return byte sizes (gu_wq, gu_ws, dn_wq, dn_ws, total_bundle) for one Q4_0 MoE expert."""
+    gu_wq_b = (2 * moe_inter) * (hidden // 2)
+    gu_ws_b = (2 * moe_inter) * (hidden // 32) * 2
+    dn_wq_b = hidden * (moe_inter // 2)
+    dn_ws_b = hidden * (moe_inter // 32) * 2
+    return gu_wq_b, gu_ws_b, dn_wq_b, dn_ws_b, gu_wq_b + gu_ws_b + dn_wq_b + dn_ws_b
+
+
+def write_layer_expert_bundles_chunks(
+    f,
+    gu_f32: np.ndarray,
+    dn_f32: np.ndarray,
+    n_experts: int,
+    hidden: int,
+    moe_inter: int,
+    chunk_experts: int = 64,
+):
+    """Stream-quantize and write [n_experts] contiguous per-expert bundles without large peak buffers."""
+    gu_wq_b, gu_ws_b, dn_wq_b, dn_ws_b, _ = compute_expert_bundle_sizes(hidden, moe_inter)
+    for e0 in range(0, n_experts, chunk_experts):
+        e1 = min(n_experts, e0 + chunk_experts)
+        cnt = e1 - e0
+        gu_wq, gu_ws = quantize_q4_0_split(gu_f32[e0:e1])
+        dn_wq, dn_ws = quantize_q4_0_split(dn_f32[e0:e1])
+        gu_wq_v = np.frombuffer(gu_wq, dtype=np.uint8).reshape(cnt, gu_wq_b)
+        gu_ws_v = np.frombuffer(gu_ws, dtype=np.uint8).reshape(cnt, gu_ws_b)
+        dn_wq_v = np.frombuffer(dn_wq, dtype=np.uint8).reshape(cnt, dn_wq_b)
+        dn_ws_v = np.frombuffer(dn_ws, dtype=np.uint8).reshape(cnt, dn_ws_b)
+        bundles = np.concatenate([gu_wq_v, gu_ws_v, dn_wq_v, dn_ws_v], axis=1)
+        f.write(np.ascontiguousarray(bundles).tobytes())
+
+
+def write_layer_expert_bundles(
+    f,
+    exp_slab_start: int,
+    gu_f32: np.ndarray,
+    dn_f32: np.ndarray,
+    n_experts: int,
+    hidden: int,
+    moe_inter: int,
+) -> tuple[int, int, int, int]:
+    """Write [n_experts] contiguous per-expert bundles and return relative (gu_wq, gu_ws, dn_wq, dn_ws) offsets."""
+    gu_wq_b, gu_ws_b, dn_wq_b, _, _ = compute_expert_bundle_sizes(hidden, moe_inter)
+    layer_off = pad64_file(f) - exp_slab_start
+    write_layer_expert_bundles_chunks(f, gu_f32, dn_f32, n_experts, hidden, moe_inter)
+    off_gu_ws = layer_off + gu_wq_b
+    off_dn_wq = off_gu_ws + gu_ws_b
+    off_dn_ws = off_dn_wq + dn_wq_b
+    return layer_off, off_gu_ws, off_dn_wq, off_dn_ws
+
+
+def write_layer_expert_bundles_streaming(
+    f,
+    exp_slab_start: int,
+    reader: "SafetensorsReader",
+    lp: str,
+    n_experts: int,
+    hidden: int,
+    moe_inter: int,
+    chunk_experts: int = 64,
+) -> tuple[int, int, int, int]:
+    """Stream one layer's routed experts directly from safetensors slices to disk (<1 GB peak RAM)."""
+    gu_wq_b, gu_ws_b, dn_wq_b, _, _ = compute_expert_bundle_sizes(hidden, moe_inter)
+    layer_off = pad64_file(f) - exp_slab_start
+    for e0 in range(0, n_experts, chunk_experts):
+        e1 = min(n_experts, e0 + chunk_experts)
+        gu_slice = reader.read_outer_slice_f32(f"{lp}.mlp.experts.gate_up_proj", e0, e1)
+        dn_slice = reader.read_outer_slice_f32(f"{lp}.mlp.experts.down_proj", e0, e1)
+        write_layer_expert_bundles_chunks(f, gu_slice, dn_slice, e1 - e0, hidden, moe_inter, chunk_experts=chunk_experts)
+        del gu_slice, dn_slice
+    off_gu_ws = layer_off + gu_wq_b
+    off_dn_wq = off_gu_ws + gu_ws_b
+    off_dn_ws = off_dn_wq + dn_wq_b
+    return layer_off, off_gu_ws, off_dn_wq, off_dn_ws
+
+
 def pad64_file(f) -> int:
     pos = f.tell()
     aligned = align64(pos)
@@ -115,19 +192,27 @@ def quantize_q4_0_split(w: np.ndarray) -> tuple[bytes, bytes]:
     M = int(np.prod(orig_shape[:-1]))
     nb = K // 32
 
-    blocks = w.reshape(M, nb, 32).astype(np.float32, copy=False)
-    amax = np.max(np.abs(blocks), axis=2)  # [M, nb]
-    scale_f32 = np.where(amax > 0.0, amax / np.float32(7.0), np.float32(0.0)).astype(np.float32)
-    scale_f16 = scale_f32.astype(np.float16)
-    scale_eff = scale_f16.astype(np.float32)
-    inv_scale = np.zeros_like(scale_eff)
-    np.divide(np.float32(1.0), scale_eff, out=inv_scale, where=scale_eff > 0.0)
+    blocks_2d = w.reshape(M, nb, 32)
+    packed_out = np.empty((M, nb, 16), dtype=np.uint8)
+    scale_out = np.empty((M, nb), dtype="<f2")
 
-    q_signed = np.clip(np.rint(blocks * inv_scale[:, :, None]), -8, 7).astype(np.int16)
-    q_u4 = (q_signed + 8).astype(np.uint8).reshape(M, nb, 16, 2)
-    packed = (q_u4[:, :, :, 0] | (q_u4[:, :, :, 1] << 4)).astype(np.uint8)
+    chunk_rows = 4096
+    for s in range(0, M, chunk_rows):
+        e = min(M, s + chunk_rows)
+        blocks = blocks_2d[s:e].astype(np.float32, copy=False)
+        amax = np.max(np.abs(blocks), axis=2)
+        scale_f32 = np.where(amax > 0.0, amax / np.float32(7.0), np.float32(0.0)).astype(np.float32)
+        scale_f16 = scale_f32.astype(np.float16)
+        scale_eff = scale_f16.astype(np.float32)
+        inv_scale = np.zeros_like(scale_eff)
+        np.divide(np.float32(1.0), scale_eff, out=inv_scale, where=scale_eff > 0.0)
 
-    return packed.tobytes(), scale_f16.astype("<f2").tobytes()
+        q_signed = np.clip(np.rint(blocks * inv_scale[:, :, None]), -8, 7).astype(np.int16)
+        q_u4 = (q_signed + 8).astype(np.uint8).reshape(e - s, nb, 16, 2)
+        packed_out[s:e] = q_u4[:, :, :, 0] | (q_u4[:, :, :, 1] << 4)
+        scale_out[s:e] = scale_f16.astype("<f2")
+
+    return packed_out.tobytes(), scale_out.tobytes()
 
 
 class SafetensorsReader:
@@ -149,16 +234,8 @@ class SafetensorsReader:
             self._headers[shard_name] = (hdr, 8 + hlen)
         return self._headers[shard_name]
 
-    def read_f32(self, name: str) -> np.ndarray:
-        shard = self.weight_map[name]
-        hdr, data_off = self._get_header(shard)
-        meta = hdr[name]
-        dtype = meta["dtype"]
-        shape = tuple(meta["shape"])
-        start, end = meta["data_offsets"]
-        with open(os.path.join(self.model_dir, shard), "rb") as f:
-            f.seek(data_off + start)
-            raw = f.read(end - start)
+    @staticmethod
+    def _decode_raw(raw: bytes, dtype: str, shape: tuple[int, ...], name: str) -> np.ndarray:
         if dtype == "BF16":
             u16 = np.frombuffer(raw, dtype=np.uint16)
             return (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
@@ -169,6 +246,37 @@ class SafetensorsReader:
         if dtype == "I64":
             return np.frombuffer(raw, dtype=np.int64).reshape(shape).copy()
         raise ValueError(f"Unsupported dtype {dtype} for {name}")
+
+    def read_f32(self, name: str) -> np.ndarray:
+        shard = self.weight_map[name]
+        hdr, data_off = self._get_header(shard)
+        meta = hdr[name]
+        shape = tuple(meta["shape"])
+        start, end = meta["data_offsets"]
+        with open(os.path.join(self.model_dir, shard), "rb") as f:
+            f.seek(data_off + start)
+            raw = f.read(end - start)
+        return self._decode_raw(raw, meta["dtype"], shape, name)
+
+    def read_outer_slice_f32(self, name: str, start_idx: int, end_idx: int) -> np.ndarray:
+        """Read tensor[start_idx:end_idx] along axis 0 directly from disk without loading full tensor."""
+        shard = self.weight_map[name]
+        hdr, data_off = self._get_header(shard)
+        meta = hdr[name]
+        dtype = meta["dtype"]
+        shape = tuple(meta["shape"])
+        outer = shape[0]
+        assert 0 <= start_idx < end_idx <= outer, f"Slice [{start_idx}:{end_idx}] out of range for {name} shape {shape}"
+        start, end = meta["data_offsets"]
+        total_bytes = end - start
+        stride_bytes = total_bytes // outer
+        read_start = data_off + start + start_idx * stride_bytes
+        read_bytes = (end_idx - start_idx) * stride_bytes
+        with open(os.path.join(self.model_dir, shard), "rb") as f:
+            f.seek(read_start)
+            raw = f.read(read_bytes)
+        slice_shape = (end_idx - start_idx,) + shape[1:]
+        return self._decode_raw(raw, dtype, slice_shape, name)
 
     def read_raw_fp16_bytes(self, name: str) -> bytes:
         arr = self.read_f32(name)
@@ -240,7 +348,7 @@ def build_minimal_synthetic_tokenizer(vocab_size: int) -> bytes:
     return bytes(out)
 
 
-def export_synthetic(out_path: str, profile: str = "qwen4"):
+def export_synthetic(out_path: str, profile: str = "qwen4", host_experts: bool = False):
     """Generates a tiny valid hybrid-MoE .asmbin v3 + .ple.bin for GPU unit tests."""
     if profile not in SYNTHETIC_PROFILES:
         raise ValueError(f"Unknown synthetic profile {profile!r}; expected one of {sorted(SYNTHETIC_PROFILES)}")
@@ -273,7 +381,9 @@ def export_synthetic(out_path: str, profile: str = "qwen4"):
     IDX_COMP = cfg["IDX_COMP"]
 
     def randn(*shape, scale=0.02):
-        return (rng.standard_normal(shape) * scale).astype(np.float32)
+        if profile == "qwen4":
+            return (rng.standard_normal(shape) * scale).astype(np.float32)
+        return rng.standard_normal(shape, dtype=np.float32) * np.float32(scale)
 
     ple_path = out_path + ".ple.bin"
     with open(ple_path, "wb") as pf:
@@ -310,6 +420,7 @@ def export_synthetic(out_path: str, profile: str = "qwen4"):
         slab = GpuSlabWriter(f, off_gpu_slab)
 
         layer_descs = []
+        host_expert_layers = []
         for L in range(N_LAYERS):
             is_full = 1 if (L % 4 == 3) else 0
             has_ple = 1 if (L == PLE_IDX) else 0
@@ -357,13 +468,19 @@ def export_synthetic(out_path: str, profile: str = "qwen4"):
             struct.pack_into("<QQQQQQ", ld, 152, mhc_norm, mhc_dn_q, mhc_dn_s, mhc_up_q, mhc_up_s, mhc_inj)
 
             router = slab.write_f32(randn(N_EXPERTS, D))
-            gu_q, gu_s = slab.write_q4(randn(N_EXPERTS, 2 * MOE_INTER, D))
-            dn_q, dn_s = slab.write_q4(randn(N_EXPERTS, D, MOE_INTER))
+            gu_arr = randn(N_EXPERTS, 2 * MOE_INTER, D)
+            dn_arr = randn(N_EXPERTS, D, MOE_INTER)
+            if not host_experts:
+                gu_q, gu_s = slab.write_q4(gu_arr)
+                dn_q, dn_s = slab.write_q4(dn_arr)
+            else:
+                host_expert_layers.append((gu_arr, dn_arr))
+                gu_q = gu_s = dn_q = dn_s = 0
             sgu_q, sgu_s = slab.write_q4(randn(2 * SH_INTER, D))
             sdn_q, sdn_s = slab.write_q4(randn(D, SH_INTER))
             sgate = slab.write_f32(randn(D))
             struct.pack_into("<QQQQQQQQQQ", ld, 200, router, gu_q, gu_s, dn_q, dn_s, sgu_q, sgu_s, sdn_q, sdn_s, sgate)
-            layer_descs.append(bytes(ld))
+            layer_descs.append(ld)
 
         ple_k_q, ple_k_s = slab.write_q4(randn(HC_D, D))
         ple_v_q, ple_v_s = slab.write_q4(randn(D, D))
@@ -382,15 +499,30 @@ def export_synthetic(out_path: str, profile: str = "qwen4"):
 
         lm_q, lm_s = slab.write_q4(randn(VOCAB, D))
         gpu_slab_bytes = slab.total_bytes()
+
+        flags = 1 if host_experts else 0
+        off_exp_slab = 0
+        exp_slab_bytes = 0
+        exp_bundle_bytes = 0
+        if host_experts:
+            _, _, _, _, exp_bundle_bytes = compute_expert_bundle_sizes(D, MOE_INTER)
+            off_exp_slab = pad64_file(f)
+            for L, (gu_arr, dn_arr) in enumerate(host_expert_layers):
+                gu_q, gu_s, dn_q, dn_s = write_layer_expert_bundles(
+                    f, off_exp_slab, gu_arr, dn_arr, N_EXPERTS, D, MOE_INTER
+                )
+                struct.pack_into("<QQQQ", layer_descs[L], 208, gu_q, gu_s, dn_q, dn_s)
+            exp_slab_bytes = pad64_file(f) - off_exp_slab
+
         file_size = f.tell()
 
         f.seek(off_layer_desc)
         for ld in layer_descs:
-            f.write(ld)
+            f.write(bytes(ld))
 
         hdr = bytearray(Q4_HDR_SIZE)
         struct.pack_into(
-            "<4s24IffIQQQQQQQQQQ5I",
+            "<4s24IffIQQQQQQQQQQ6IQQQ",
             hdr,
             0,
             Q4_MAGIC, Q4_VERSION, D, HC, HC_LR, N_LAYERS, 4,
@@ -398,15 +530,17 @@ def export_synthetic(out_path: str, profile: str = "qwen4"):
             LIN_KH, LIN_VH, LIN_HD, CONV_K,
             N_EXPERTS, TOP_K, MOE_INTER, SH_INTER, VOCAB,
             PLE_IDX, CONV_K, 3, EOS_ID, HT_MASK,
-            1e-6, 10000000.0, 0,
+            1e-6, 10000000.0, flags,
             off_tok, off_embed, off_gpu_slab, gpu_slab_bytes,
             off_layer_desc, off_final_hc, lm_q, lm_s, off_ple_gpu, file_size,
             IDX_NH, IDX_KVH, IDX_HD, IDX_BUDGET, IDX_COMP,
+            0, off_exp_slab, exp_slab_bytes, exp_bundle_bytes,
         )
         f.seek(0)
         f.write(hdr)
 
-    print(f"Wrote synthetic {profile} .asmbin ({file_size / 1e6:.2f} MB, GPU slab {gpu_slab_bytes / 1e6:.2f} MB) + {ple_path}")
+    extra = f", EXP slab {exp_slab_bytes / 1e6:.2f} MB" if host_experts else ""
+    print(f"Wrote synthetic {profile} .asmbin ({file_size / 1e6:.2f} MB, GPU slab {gpu_slab_bytes / 1e6:.2f} MB{extra}) + {ple_path}")
 
 
 def write_qsa_indexer_desc(slab: GpuSlabWriter, reader: SafetensorsReader, lp: str) -> int:
@@ -518,7 +652,13 @@ def export_vision(model_dir, out):
     print(f"Exported {len(names)} vision tensors to {path}")
 
 
-def export_model(model_dir: str, out_path: str):
+def export_model(
+    model_dir: str,
+    out_path: str,
+    host_experts: bool = False,
+    max_layers: int | None = None,
+    no_ple: bool = False,
+):
     t0 = time.time()
     cfg_path = os.path.join(model_dir, "config.json")
     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -529,6 +669,8 @@ def export_model(model_dir: str, out_path: str):
     HC = tc["hc_count"]
     HC_LR = tc["hc_lowrank"]
     N_LAYERS = tc["num_hidden_layers"]
+    if max_layers is not None:
+        N_LAYERS = min(N_LAYERS, max_layers)
     FULL_INT = tc["full_attention_interval"]
     N_HEADS = tc["num_attention_heads"]
     N_KV_HEADS = tc["num_key_value_heads"]
@@ -545,6 +687,8 @@ def export_model(model_dir: str, out_path: str):
     VOCAB = tc["vocab_size"]
     PLE_IDS = tc.get("ple_layer_ids", [])
     PLE_IDX = (PLE_IDS[0] - 1) if PLE_IDS else 0xFFFFFFFF
+    if no_ple or PLE_IDX >= N_LAYERS:
+        PLE_IDX = 0xFFFFFFFF
     PLE_CONV_K = tc.get("ple_conv_kernel_size", 4)
     NGRAM_SIZE = tc.get("ngram_size", 3)
     EOS_ID = tc["eos_token_id"] if isinstance(tc["eos_token_id"], int) else tc["eos_token_id"][0]
@@ -650,15 +794,18 @@ def export_model(model_dir: str, out_path: str):
             struct.pack_into("<QQQQQQ", ld, 152, mhc_norm, mhc_dn_q, mhc_dn_s, mhc_up_q, mhc_up_s, mhc_inj)
 
             router = slab.write_f32(reader.read_f32(f"{lp}.mlp.gate.weight"))
-            gu_q, gu_s = slab.write_q4(reader.read_f32(f"{lp}.mlp.experts.gate_up_proj"))
-            dn_q, dn_s = slab.write_q4(reader.read_f32(f"{lp}.mlp.experts.down_proj"))
+            if not host_experts:
+                gu_q, gu_s = slab.write_q4(reader.read_f32(f"{lp}.mlp.experts.gate_up_proj"))
+                dn_q, dn_s = slab.write_q4(reader.read_f32(f"{lp}.mlp.experts.down_proj"))
+            else:
+                gu_q = gu_s = dn_q = dn_s = 0
             sh_g = reader.read_f32(f"{lp}.mlp.shared_expert.gate_proj.weight")
             sh_u = reader.read_f32(f"{lp}.mlp.shared_expert.up_proj.weight")
             sgu_q, sgu_s = slab.write_q4(np.concatenate([sh_g, sh_u], axis=0))
             sdn_q, sdn_s = slab.write_q4(reader.read_f32(f"{lp}.mlp.shared_expert.down_proj.weight"))
             sgate = slab.write_f32(reader.read_f32(f"{lp}.mlp.shared_expert_gate.weight").reshape(-1))
             struct.pack_into("<QQQQQQQQQQ", ld, 200, router, gu_q, gu_s, dn_q, dn_s, sgu_q, sgu_s, sdn_q, sdn_s, sgate)
-            layer_descs.append(bytes(ld))
+            layer_descs.append(ld)
 
         off_ple_gpu = 0
         if PLE_IDX != 0xFFFFFFFF:
@@ -681,15 +828,32 @@ def export_model(model_dir: str, out_path: str):
         print("Exporting lm_head (Q4_0)...")
         lm_q, lm_s = slab.write_q4(reader.read_f32("lm_head.weight"))
         gpu_slab_bytes = slab.total_bytes()
+
+        flags = 1 if host_experts else 0
+        off_exp_slab = 0
+        exp_slab_bytes = 0
+        exp_bundle_bytes = 0
+        if host_experts:
+            _, _, _, _, exp_bundle_bytes = compute_expert_bundle_sizes(D, MOE_INTER)
+            off_exp_slab = pad64_file(f)
+            for L in range(N_LAYERS):
+                lp = f"model.language_model.layers.{L}"
+                print(f"Exporting host expert slab layer {L + 1}/{N_LAYERS}...")
+                gu_q, gu_s, dn_q, dn_s = write_layer_expert_bundles_streaming(
+                    f, off_exp_slab, reader, lp, N_EXPERTS, D, MOE_INTER
+                )
+                struct.pack_into("<QQQQ", layer_descs[L], 208, gu_q, gu_s, dn_q, dn_s)
+            exp_slab_bytes = pad64_file(f) - off_exp_slab
+
         file_size = f.tell()
 
         f.seek(off_layer_desc)
         for ld in layer_descs:
-            f.write(ld)
+            f.write(bytes(ld))
 
         hdr = bytearray(Q4_HDR_SIZE)
         struct.pack_into(
-            "<4s24IffIQQQQQQQQQQ5I",
+            "<4s24IffIQQQQQQQQQQ6IQQQ",
             hdr,
             0,
             Q4_MAGIC, Q4_VERSION, D, HC, HC_LR, N_LAYERS, FULL_INT,
@@ -697,23 +861,33 @@ def export_model(model_dir: str, out_path: str):
             LIN_KH, LIN_VH, LIN_HD, CONV_K,
             N_EXPERTS, TOP_K, MOE_INTER, SH_INTER, VOCAB,
             PLE_IDX, PLE_CONV_K, NGRAM_SIZE, EOS_ID, HT_MASK,
-            RMS_EPS, ROPE_THETA, 0,
+            RMS_EPS, ROPE_THETA, flags,
             off_tok, off_embed, off_gpu_slab, gpu_slab_bytes,
             off_layer_desc, off_final_hc, lm_q, lm_s, off_ple_gpu, file_size,
             IDX_NH, IDX_KVH, IDX_HD, IDX_BUDGET, IDX_COMP,
+            0, off_exp_slab, exp_slab_bytes, exp_bundle_bytes,
         )
         f.seek(0)
         f.write(hdr)
 
-    print(f"Done in {time.time() - t0:.1f}s: {out_path} ({file_size / 1e9:.2f} GB, GPU slab {gpu_slab_bytes / 1e9:.2f} GB)")
+    extra = f", EXP slab {exp_slab_bytes / 1e9:.2f} GB" if host_experts else ""
+    print(f"Done in {time.time() - t0:.1f}s: {out_path} ({file_size / 1e9:.2f} GB, GPU slab {gpu_slab_bytes / 1e9:.2f} GB{extra})")
 
 
-def run_cli(default_profile: str = "qwen4"):
+def run_cli(default_profile: str = "qwen4", default_host_experts: bool = False):
     ap = argparse.ArgumentParser(description="Export Hybrid MoE checkpoint to .asmbin v3 (Q4_0) + PLE table")
     ap.add_argument("--model-dir", help="Path to local HuggingFace model directory")
     ap.add_argument("--out", required=True, help="Output .asmbin path")
     ap.add_argument("--profile", choices=sorted(SYNTHETIC_PROFILES), default=default_profile,
                     help="Synthetic model profile when --synthetic is set")
+    ap.add_argument("--host-experts", action="store_true",
+                    help="Store routed experts in host EXP_SLAB (Q4F_HOST_EXPERTS=1) for dynamic caching")
+    ap.add_argument("--resident-experts", action="store_true",
+                    help="Force all routed experts into GPU_SLAB even for profiles defaulting to host cache")
+    ap.add_argument("--max-layers", type=int, default=None,
+                    help="Export only the first N layers (for fast real-weight validation)")
+    ap.add_argument("--no-ple", action="store_true",
+                    help="Skip exporting host .ple.bin and PLE GPU projection weights")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--synthetic", action="store_true", help="Generate tiny synthetic model for unit tests")
     mode.add_argument("--patch-indexer", action="store_true", help="Patch QSA indexer weights into existing .asmbin v3")
@@ -721,7 +895,8 @@ def run_cli(default_profile: str = "qwen4"):
     args = ap.parse_args()
 
     if args.synthetic:
-        export_synthetic(args.out, profile=args.profile)
+        use_host = bool(args.host_experts) and not bool(args.resident_experts)
+        export_synthetic(args.out, profile=args.profile, host_experts=use_host)
         return
 
     if not args.model_dir:
@@ -735,7 +910,14 @@ def run_cli(default_profile: str = "qwen4"):
         patch_indexer(args.model_dir, args.out)
         return
 
-    export_model(args.model_dir, args.out)
+    use_host = False if args.resident_experts else (True if args.host_experts else default_host_experts)
+    export_model(
+        args.model_dir,
+        args.out,
+        host_experts=use_host,
+        max_layers=args.max_layers,
+        no_ple=bool(args.no_ple),
+    )
 
 
 if __name__ == "__main__":

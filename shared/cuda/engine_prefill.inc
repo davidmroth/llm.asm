@@ -626,8 +626,13 @@ pf_run_qsa_indexer:
 %endmacro
 
 pf_run_moe_and_shared:
+    push    rbx
     push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8              ; 4*8 + 8 + 8 = 48 (16B aligned)
     mov     r12, rdi
+    mov     r13d, esi
 
     mov     rdi, [r12 + LD_MOE_ROUTER]
     mov     rsi, [rel g_d_pf_x]
@@ -712,6 +717,9 @@ pf_run_moe_and_shared:
     shr     r8d, 5
     call    run_quant_q8_bm
 
+    cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
+    jne     .pf_moe_cached
+
     mark expert_conversion
     ; moe_gate_up_grouped_tc -> g_d_pf_moe_act [B*topk, moe_inter]
     mov     rdi, r12
@@ -791,6 +799,117 @@ pf_run_moe_and_shared:
     mov     r8d, 4
     mov     r9d, 11
     call    dispatch_kernel
+    jmp     .pf_moe_sum
+
+.pf_moe_cached:
+    ; Phase 1: All moe_gate_up_grouped_tc waves into g_d_pf_moe_act (aliased to g_d_pf_qkv)
+    mov     rdi, r12
+    mov     esi, r13d
+    call    expert_cache_begin_prefill
+    test    eax, eax
+    jz      .pf_moe_sum
+    xor     r14d, r14d          ; wave_count = 0
+
+.pf_gu_wave_lp:
+    call    expert_cache_next_prefill_wave
+    test    eax, eax
+    jz      .pf_gu_done
+    mov     ebx, eax            ; ebx = wave_tiles
+    inc     r14d
+
+    mov     rdi, r12
+    call    expert_cache_gate_up_ptrs
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rcx
+    mov     rax, [rel g_d_pf_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_pf_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     rax, [rel g_d_pf_moe_tasks]
+    mov     [rel g_kargs + 32], rax
+    mov     rax, [rel g_d_pf_moe_tok_idx]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_pf_moe_act]
+    mov     [rel g_kargs + 48], rax
+    mov     eax, [rel g_cfg_moe_inter]
+    mov     [rel g_kargs + 56], eax
+    mov     ecx, [rel g_cfg_hidden]
+    shr     ecx, 5
+    mov     [rel g_kargs + 64], ecx
+    mov     ecx, [rel g_pf_B]
+    mov     [rel g_kargs + 72], ecx
+    mov     rdi, [rel fn_moe_gu_tc]
+    lea     esi, [eax + 63]
+    shr     esi, 6
+    mov     edx, ebx
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 10
+    call    dispatch_kernel
+    jmp     .pf_gu_wave_lp
+
+.pf_gu_done:
+    ; Single quantization of g_d_pf_moe_act -> g_d_pf_moe_xq/xmeta before Phase 2 scatters to g_d_pf_qkv
+    mov     rdi, [rel g_d_pf_moe_act]
+    mov     rsi, [rel g_d_pf_moe_xq]
+    mov     rdx, [rel g_d_pf_moe_xmeta]
+    mov     ecx, [rel g_pf_B]
+    imul    ecx, [rel g_cfg_topk]
+    mov     r8d, [rel g_cfg_moe_inter]
+    shr     r8d, 5
+    call    run_quant_q8_bm
+
+    ; Fast path: if all active experts fit in 1 wave, tasks & cache slots are already resident
+    cmp     r14d, 1
+    jne     .pf_dn_multiwave
+    call    .launch_pf_dn_wave
+    jmp     .pf_moe_sum
+
+.pf_dn_multiwave:
+    call    expert_cache_rewind_prefill
+.pf_dn_wave_lp:
+    call    expert_cache_next_prefill_wave
+    test    eax, eax
+    jz      .pf_moe_sum
+    mov     ebx, eax
+    call    .launch_pf_dn_wave
+    jmp     .pf_dn_wave_lp
+
+.launch_pf_dn_wave:
+    mov     rdi, r12
+    call    expert_cache_down_ptrs
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rcx
+    mov     rax, [rel g_d_pf_moe_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_pf_moe_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     rax, [rel g_d_pf_moe_tasks]
+    mov     [rel g_kargs + 32], rax
+    mov     rax, [rel g_d_pf_router]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_pf_moe_sorted_w]
+    mov     [rel g_kargs + 48], rax
+    mov     rax, [rel g_d_pf_qkv]
+    mov     [rel g_kargs + 56], rax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 64], eax
+    mov     ecx, [rel g_cfg_moe_inter]
+    shr     ecx, 5
+    mov     [rel g_kargs + 72], ecx
+    mov     ecx, [rel g_pf_B]
+    imul    ecx, [rel g_cfg_topk]
+    mov     [rel g_kargs + 80], ecx
+    mov     rdi, [rel fn_moe_dn_tc]
+    lea     esi, [eax + 63]
+    shr     esi, 6
+    mov     edx, ebx
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 11
+    jmp     dispatch_kernel
+
+.pf_moe_sum:
 
     mov     rax, [rel g_d_pf_qkv]
     mov     [rel g_kargs], rax
@@ -852,7 +971,11 @@ pf_run_moe_and_shared:
 
     mov     rax, [rel g_d_pf_sh_out]
     call    run_hc_inject_shared_b
+    add     rsp, 8
+    pop     r14
+    pop     r13
     pop     r12
+    pop     rbx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -959,6 +1082,7 @@ qwen4_prefill_chunk:
 .layer_lp:
     cmp     ebp, [rel g_cfg_nlayers]
     jge     .finish
+    SELECT_LAYER_DEVICE
 
     mov     eax, ebp
     imul    rax, LD_SIZE
@@ -1333,6 +1457,7 @@ qwen4_prefill_chunk:
 
     mark mix_weights
     mov     rdi, r12
+    mov     esi, ebp
     call    pf_run_moe_and_shared
     mark shared_and_merge
 
@@ -1340,6 +1465,7 @@ qwen4_prefill_chunk:
     jmp     .layer_lp
 
 .finish:
+    RESTORE_PRIMARY
     cmp     byte [rel pf_active], 0
     je      .pf_return
     mov     rdi, [rel g_stream]
