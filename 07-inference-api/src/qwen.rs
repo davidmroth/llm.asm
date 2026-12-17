@@ -14,6 +14,42 @@ pub enum Profile {
 }
 pub use Profile::Qwen;
 
+fn trimmed(content: Option<&Value>) -> Result<String, &'static str> {
+    match content {
+        None => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.trim().to_owned()),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                if part["type"] != "text" {
+                    return Err("unsupported content part or vision disabled");
+                }
+                text.push_str(part["text"].as_str().ok_or("invalid text part")?);
+            }
+            Ok(text.trim().to_owned())
+        }
+        _ => Err("expected message content"),
+    }
+}
+
+fn spaced_json(value: &Value) -> String {
+    match value {
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(spaced_json).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(fields) => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(k, v)| format!("{}: {}", json!(k), spaced_json(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => value.to_string(),
+    }
+}
+
 impl Profile {
     pub fn context(self) -> u32 {
         match self {
@@ -70,6 +106,17 @@ fn images_follow_content_order_across_messages() {
 struct Prompt(Vec<u8>, Vec<image::RgbImage>);
 
 impl Prompt {
+    fn thinking(&mut self, reasoning: Option<&str>) {
+        self.token(248068);
+        if let Some(text) = reasoning {
+            self.text(&format!("\n{}\n", text.trim()));
+            self.token(248069);
+            self.text("\n\n");
+        } else {
+            self.token(198);
+        }
+    }
+
     fn token(&mut self, id: u32) {
         self.0.extend((id | 0x80000000).to_le_bytes());
     }
@@ -127,6 +174,9 @@ impl Prompt {
 }
 
 impl Adapter for Profile {
+    fn flash_next(&self) -> bool {
+        !matches!(self, Self::Qwen)
+    }
     fn vision(&self) -> bool {
         matches!(self, Self::Qwen)
             && std::env::var_os("QWEN4_VISION_BIN").is_some()
@@ -166,8 +216,15 @@ impl Adapter for Profile {
     }
 
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
-        let effort = request.effort()?;
-        let limit = request.output_limit()?;
+        let flash = chat && self.flash_next();
+        let mut effort = request.effort()?;
+        if flash && request.reasoning_effort.is_none() && request.enable_thinking != Some(false) {
+            effort = Effort::Xhigh;
+        }
+        if flash && effort == Effort::High || !flash && effort == Effort::Medium {
+            return Err("unsupported reasoning effort for this model");
+        }
+        let limit = request.output_limit_for(effort)?;
         if !(1..self.context()).contains(&limit) {
             return Err("invalid max_tokens");
         }
@@ -182,15 +239,57 @@ impl Adapter for Profile {
                 return Err("tool_choice must be auto or none");
             }
             let tools = request.tools.as_deref().unwrap_or_default();
-            p.start("system");
-            p.text(match effort {
+            let mut last_query = None;
+            let mut system = String::new();
+            let has_tools = !tools.is_empty() && request.tool_choice.as_deref() != Some("none");
+            if flash {
+                for (i, msg) in messages.iter().enumerate() {
+                    match msg.role.as_str() {
+                        "system" | "developer" if i == 0 => system = trimmed(msg.content.as_ref())?,
+                        "system" | "developer" => return Err("system message must be first"),
+                        "user" => {
+                            let text = trimmed(msg.content.as_ref())?;
+                            if !(text.starts_with("<tool_response>")
+                                && text.ends_with("</tool_response>"))
+                            {
+                                last_query = Some(i);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if last_query.is_none() {
+                    return Err("missing user query");
+                }
+            }
+            let instruction = match effort {
+                Effort::Off if flash => "",
+                Effort::Medium => "",
+                Effort::Low if flash => {
+                    "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+                }
+                Effort::Xhigh if flash => {
+                    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+                }
                 Effort::Off => "Reasoning effort is set to off.",
                 Effort::Low => "Reasoning effort is set to low.",
                 Effort::High => "Reasoning effort is set to high.",
                 Effort::Xhigh => "Reasoning effort is set to xhigh.",
-            });
-            if !tools.is_empty() && request.tool_choice.as_deref() != Some("none") {
-                p.text("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            };
+            let has_system = has_tools || !instruction.is_empty() || !system.is_empty();
+            if has_system {
+                p.start("system");
+                p.text(instruction);
+            }
+            if has_tools {
+                if flash {
+                    if !instruction.is_empty() {
+                        p.text("\n\n");
+                    }
+                    p.text("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+                } else {
+                    p.text("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+                }
                 for tool in tools {
                     let name = tool.function["name"]
                         .as_str()
@@ -208,19 +307,52 @@ impl Adapter for Profile {
                         return Err("duplicate function name");
                     }
                     names.push(name.to_owned());
-                    p.text(&json!({"type":"function","function":tool.function}).to_string());
+                    if flash {
+                        p.text(&format!(
+                            "{{\"type\": \"function\", \"function\": {}}}",
+                            spaced_json(&tool.function)
+                        ));
+                    } else {
+                        let mut schema = json!({"type":"function","function":tool.function});
+                        schema.sort_all_objects();
+                        p.text(&schema.to_string());
+                    }
                     p.token(198);
                 }
-                p.text("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
-                p.token(248058);
-                p.text("\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
-                p.token(248059);
+                if flash {
+                    p.text("</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
+                    p.token(248058);
+                    p.text("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n");
+                    p.token(248059);
+                    p.text("\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ");
+                    p.token(248058);
+                    p.token(248059);
+                    p.text(" XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+                } else {
+                    p.text(
+                        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+                    );
+                    p.token(248058);
+                    p.text("\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+                    p.token(248059);
+                }
             }
-            p.end();
+            if !system.is_empty() {
+                if has_tools || !instruction.is_empty() {
+                    p.text("\n\n");
+                }
+                p.text(&system);
+            }
+            if has_system {
+                p.end();
+            }
             let mut calls = HashMap::new();
             let mut results = Vec::new();
-            for msg in messages {
+            for (i, msg) in messages.iter().enumerate() {
                 let role = msg.role.as_str();
+                if flash && matches!(role, "system" | "developer") {
+                    continue;
+                }
                 if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
                     return Err("unknown message role");
                 }
@@ -235,6 +367,19 @@ impl Adapter for Profile {
                     let index = calls.remove(id).ok_or("unknown tool_call_id")?;
                     results.push((index, msg.content.as_ref()));
                     if calls.is_empty() {
+                        if flash {
+                            p.start("user");
+                            for (j, (_, content)) in results.drain(..).enumerate() {
+                                if j != 0 {
+                                    p.token(198);
+                                }
+                                p.token(248066);
+                                p.text(&format!("\n{}\n", trimmed(content)?));
+                                p.token(248067);
+                            }
+                            p.end();
+                            continue;
+                        }
                         results.sort_unstable_by_key(|r| r.0);
                         for (_, content) in results.drain(..) {
                             p.start("tool");
@@ -246,23 +391,44 @@ impl Adapter for Profile {
                     continue;
                 } else {
                     p.start(if role == "developer" { "system" } else { role });
-                    if role == "assistant" {
+                    if role == "assistant" && flash {
+                        if request.preserve_thinking != Some(false) || Some(i) > last_query {
+                            p.thinking(Some(
+                                msg.reasoning_content
+                                    .as_ref()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            ));
+                        }
+                    } else if role == "assistant" {
                         p.token(248068);
                         p.token(248069);
                     }
                     let history = msg.tool_calls.as_deref().unwrap_or_default();
-                    if msg.content.is_some() || history.is_empty() {
+                    if flash {
+                        let content = trimmed(msg.content.as_ref())?;
+                        p.text(&content);
+                        if !content.is_empty() && !history.is_empty() {
+                            p.text("\n\n");
+                        }
+                    } else if msg.content.is_some() || history.is_empty() {
                         p.content(msg.content.as_ref(), role == "user" && self.vision())?;
                     }
                     for (index, call) in history.iter().enumerate() {
                         let f = &call.function;
-                        let args: Value = serde_json::from_str(&f.arguments)
+                        let mut args: Value = serde_json::from_str(&f.arguments)
                             .map_err(|_| "invalid tool arguments")?;
+                        if !flash {
+                            args.sort_all_objects();
+                        }
                         if call.kind != "function"
                             || !args.is_object()
                             || calls.insert(call.id.as_str(), index).is_some()
                         {
                             return Err("invalid tool call");
+                        }
+                        if flash && index > 0 {
+                            p.token(198);
                         }
                         p.token(248058);
                         if let Some(fields) = args.as_object().filter(|fields| {
@@ -276,6 +442,8 @@ impl Adapter for Profile {
                                 p.text(&format!("<parameter={key}>\n"));
                                 if let Some(text) = value.as_str() {
                                     p.text(text);
+                                } else if flash {
+                                    p.text(&spaced_json(value));
                                 } else {
                                     p.text(&value.to_string());
                                 }
@@ -294,9 +462,13 @@ impl Adapter for Profile {
                 return Err("missing tool results");
             }
             p.start("assistant");
-            p.token(248068);
-            if effort == Effort::Off {
-                p.token(248069);
+            if flash {
+                p.thinking((effort == Effort::Off).then_some(""));
+            } else {
+                p.token(248068);
+                if effort == Effort::Off {
+                    p.token(248069);
+                }
             }
         } else {
             if effort != Effort::Off || request.reasoning_effort.is_some() {
@@ -335,9 +507,13 @@ impl Adapter for Profile {
         ));
         suffix.end();
         suffix.start("assistant");
-        for token in [248068, 248069, 248058] {
-            suffix.token(token);
+        if self.flash_next() {
+            suffix.thinking(Some(""));
+        } else {
+            suffix.token(248068);
+            suffix.token(248069);
         }
+        suffix.token(248058);
         let prefix = if let [name] = names {
             format!("\n<function={name}>\n")
         } else {

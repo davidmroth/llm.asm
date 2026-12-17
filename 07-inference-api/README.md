@@ -1,14 +1,22 @@
 # Local inference API
 
-Qwen chat accepts `"reasoning_effort": "off"` (default), `"low"`, `"high"`
+Flash Next chat (both context sizes) defaults to `xhigh`. It supports
+`off`, `low`, `medium` and `xhigh`. `enable_thinking: true` selects
+`xhigh` unless another enabled effort is supplied. Send `enable_thinking: false`
+or `reasoning_effort: "off"` to disable thinking. Return assistant
+`reasoning_content` separately from `content` on subsequent turns.
+`preserve_thinking` defaults to true; false omits reasoning before the
+last user query but retains it during the current tool sequence.
+
+Qwen4 chat accepts `"reasoning_effort": "off"` (default), `"low"`, `"high"`
 or `"xhigh"`. The legacy `enable_thinking` boolean maps true to high and
 false to off. If both fields are sent they must agree on whether thinking
 is enabled. Use one field per request. Read `message.content` (SSE: `delta.content`)
-for answers and keep `reasoning_content` separate from display and history.
-If a client echoes `reasoning_content` on a prior message, the API accepts
+for answers and keep `reasoning_content` separate from display.
+If a client echoes `reasoning_content` on a prior message, Qwen4 accepts
 and discards it without adding it to the prompt or tool arguments.
 No `<final>` wrapper is required. Reasoning shares the generation budget and
-is capped by effort (`low`: 2048, `high`: 8192, `xhigh`: 24576 tokens,
+is capped by effort (`low`: 2048, `medium`/`high`: 8192, `xhigh`: 24576 tokens,
 reserving up to 2048 tokens or one quarter of smaller limits for the answer
 when `max_tokens >= 3`), forcing `</think>` when the cap is reached so the
 model can emit its answer or tool call. When function tools are enabled, a
@@ -107,7 +115,7 @@ and `input_modalities: ["text","image"]`. Both backends report
 `streaming: true`, and `conversation_id: true`. `tool_calling` is true for
 Qwen and false for the mock. `conversation_id` means this API accepts the
 optional request field; it is not a conversation identifier.
-Qwen advertises `reasoning: true`, `reasoning_efforts: ["off", "low", "high", "xhigh"]`
+Qwen4 advertises `reasoning: true`, `reasoning_efforts: ["off", "low", "high", "xhigh"]`
 and `default_reasoning_effort: "off"` under `capabilities`. Populate the
 reasoning menu from this list and send the selected `reasoning_effort`
 on chat requests. Default omits the field. The mock reports `reasoning: false`.
@@ -140,7 +148,16 @@ Append the assistant message and a tool message with the matching
 `tool_call_id` and result for each call. Tool formatting is experimental,
 not schema-constrained. Streaming buffers tool calls until complete.
 Native Qwen parameter tags produce string arguments; JSON calls preserve types.
-Qwen chat uses the [Qwen4 compatibility template](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/tokenizer-compat/chat_template.jinja)
+Flash Next combines the initial system message with native reasoning and
+tool instructions. Consecutive tool results form one user turn in message order.
+To compare framed token IDs against the native template, install Python
+`tokenizers` and `jinja2` and run from this directory:
+
+```sh
+FLASH_NEXT_TOKENIZER_DIR=/path/to/Qwen3.8-Flash-Next cargo test flash_next_tokenizer_parity -- --ignored
+```
+
+Qwen4 chat uses the [Qwen4 compatibility template](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/tokenizer-compat/chat_template.jinja)
 as its framing reference: explicit off/high effort, assistant thinking tags
 and dedicated tool turns in call order. Native parameter tags contain JSON
 for non-string history values. Unsafe tag delimiters retain the JSON fallback.

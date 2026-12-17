@@ -48,12 +48,19 @@ fn failure(status: u16, message: &str) -> Response {
 }
 
 fn model(app: &App, id: &str, default: model::Effort) -> Value {
-    let efforts: Vec<_> = app
+    let mut efforts: Vec<_> = app
         .adapter
         .reasoning_variants()
         .iter()
         .map(|(_, level)| level)
         .collect();
+    let default = if app.adapter.flash_next() {
+        use model::Effort::*;
+        efforts = vec![&Off, &Low, &Medium, &Xhigh];
+        Xhigh
+    } else {
+        default
+    };
     let mut metadata = json!({
         "object":"model","id":id,"created":0,"owned_by":"local",
         "input_modalities":if app.adapter.vision() {json!(["text","image"])} else {json!(["text"])},
@@ -425,9 +432,11 @@ async fn openapi() -> Json<Value> {
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
         if input == "messages" {
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["enable_thinking"] = json!({"type":"boolean","description":"Qwen chat only. true selects high, false selects off unless a compatible effort is supplied."});
+                ["preserve_thinking"] = json!({"type":"boolean","default":true,"description":"Flash Next: retain reasoning from before the last user query."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["reasoning_effort"] = json!({"type":"string","enum":["off","low","high","xhigh"],"description":"Qwen chat only. Defaults to off. Thinking defaults to 8192 output tokens instead of 1024."});
+                ["enable_thinking"] = json!({"type":"boolean","description":"Flash Next defaults to true (xhigh); Qwen4 defaults to false (true selects high)."});
+            paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+                ["reasoning_effort"] = json!({"type":"string","enum":["off","low","medium","high","xhigh"],"description":"Flash Next uses medium instead of high and defaults to xhigh. Qwen4 defaults to off."});
         }
     }
     Json(

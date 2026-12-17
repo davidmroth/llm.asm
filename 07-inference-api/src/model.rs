@@ -10,6 +10,9 @@ pub enum TokenKind {
 }
 
 pub trait Adapter: Sync {
+    fn flash_next(&self) -> bool {
+        false
+    }
     fn vision(&self) -> bool {
         false
     }
@@ -104,6 +107,7 @@ impl Adapter for PlainText {
 pub enum Effort {
     Off,
     Low,
+    Medium,
     High,
     Xhigh,
 }
@@ -113,7 +117,7 @@ impl Effort {
         let cap = match self {
             Self::Off => return 0,
             Self::Low => 2_048,
-            Self::High => 8_192,
+            Self::Medium | Self::High => 8_192,
             Self::Xhigh => 24_576,
         };
         if limit < 3 {
@@ -156,6 +160,9 @@ impl Request {
         }))
     }
     pub fn output_limit(&self) -> Result<u32, &'static str> {
+        self.output_limit_for(self.effort()?)
+    }
+    pub fn output_limit_for(&self, effort: Effort) -> Result<u32, &'static str> {
         if self.n.is_some_and(|n| n != 1) {
             return Err("only n=1 is supported");
         }
@@ -165,11 +172,7 @@ impl Request {
         match self.max_tokens {
             Some(0) => Err("invalid max_tokens"),
             Some(limit) => Ok(limit),
-            None => Ok(if self.effort()? == Effort::Off {
-                1024
-            } else {
-                8192
-            }),
+            None => Ok(if effort == Effort::Off { 1024 } else { 8192 }),
         }
     }
 }
@@ -179,6 +182,7 @@ impl Request {
 pub struct Request {
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    pub preserve_thinking: Option<bool>,
     pub reasoning_effort: Option<Effort>,
     pub model: String,
     pub conversation_id: Option<String>,
@@ -208,8 +212,7 @@ pub struct StreamOptions {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: String,
-    #[serde(rename = "reasoning_content")]
-    _reasoning_content: Option<serde::de::IgnoredAny>,
+    pub reasoning_content: Option<Value>,
     pub content: Option<Value>,
     pub tool_calls: Option<Vec<Call>>,
     pub tool_call_id: Option<String>,

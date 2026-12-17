@@ -310,6 +310,87 @@ fn qwen_post_tool_framing() {
     )));
 }
 
+#[test]
+fn flash_next_history_and_defaults() {
+    for profile in [qwen::Profile::FlashNext, qwen::Profile::FlashNext512K] {
+        let mut request = post_tool_request(false);
+        request.preserve_thinking = Some(false);
+        let prepared = profile.prepare(&request, true).unwrap();
+        assert_eq!(prepared.thinking, Some(model::Effort::Xhigh));
+        assert_eq!(prepared.limit, 8192);
+        let contains = |bytes: &[u8]| bytes.windows(15).any(|w| w == b"prior reasoning");
+        assert!(contains(&prepared.input));
+        request
+            .messages
+            .as_mut()
+            .unwrap()
+            .push(serde_json::from_value(json!({"role":"user","content":"Next"})).unwrap());
+        assert!(!contains(&profile.prepare(&request, true).unwrap().input));
+        request.preserve_thinking = None;
+        request.enable_thinking = Some(false);
+        let prepared = profile.prepare(&request, true).unwrap();
+        assert_eq!(prepared.limit, 1024);
+        assert!(contains(&prepared.input));
+    }
+}
+
+#[test]
+#[ignore = "requires FLASH_NEXT_TOKENIZER_DIR, Python tokenizers and jinja2"]
+fn flash_next_tokenizer_parity() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cases = Vec::new();
+    for settings in [
+        json!({}),
+        json!({"enable_thinking":false}),
+        json!({"reasoning_effort":"low"}),
+        json!({"reasoning_effort":"medium"}),
+        json!({"preserve_thinking":false}),
+    ] {
+        for tools in [true, false] {
+            let mut body = settings.clone();
+            body["model"] = json!("test");
+            body["messages"] = json!([
+                {"role":"system","content":" Be concise. "},
+                {"role":"user","content":" Hi "},
+                {"role":"assistant","content":" OK ","reasoning_content":" Check "},
+                {"role":"user","content":"Why?"}
+            ]);
+            if tools {
+                body["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+                body["messages"].as_array_mut().unwrap().extend([
+                    json!({"role":"assistant","content":"","reasoning_content":"Inspect","tool_calls":[
+                        {"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"key\":1}"}},
+                        {"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}
+                    ]}),
+                    json!({"role":"tool","tool_call_id":"a","content":"first"}),
+                    json!({"role":"tool","tool_call_id":"b","content":"second"}),
+                ]);
+            }
+            let mut no_system = body.clone();
+            no_system["messages"].as_array_mut().unwrap().remove(0);
+            let request = serde_json::from_value(no_system.clone()).unwrap();
+            let prepared = qwen::Profile::FlashNext512K.prepare(&request, true).unwrap();
+            cases.push(json!([no_system, prepared.input]));
+            let request = serde_json::from_value(body.clone()).unwrap();
+            let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
+            cases.push(json!([body, prepared.input]));
+        }
+    }
+    let mut child = Command::new("python3")
+        .arg("test_flash_template.py")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&cases).unwrap())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 struct EmptyBackend(bool);
 impl scheduler::Backend for EmptyBackend {
     async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
