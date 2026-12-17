@@ -542,7 +542,14 @@ record_qwen4_pass:
     mov     [rel g_kargs + 96], eax
     mov     dword [rel g_kargs + 104], SPLIT_K
     mov     rdi, [rel fn_gqa_splitk]
-    mov     esi, [rel g_cfg_nkvh]
+    ; gridX = nkvh * ((nh / nkvh + 7) >> 3)
+    mov     eax, [rel g_cfg_nheads]
+    xor     edx, edx
+    div     dword [rel g_cfg_nkvh]
+    add     eax, 7
+    shr     eax, 3
+    imul    eax, [rel g_cfg_nkvh]
+    mov     esi, eax
     mov     edx, SPLIT_K
     mov     ecx, 32
     mov     r8d, 8

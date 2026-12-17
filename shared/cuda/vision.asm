@@ -1,17 +1,25 @@
-; Persistent RGB8 -> merged FP16 vision embeddings, Linux x86-64.
+; ============================================================================
+; vision.asm — Persistent RGB8 -> merged FP16 vision embeddings, Linux x86-64.
+; Parameterized via model.inc (MODEL_VISION_HIDDEN, MODEL_VISION_NAME).
+; ============================================================================
 bits 64
 default rel
 %include "constants.inc"
 %include "cuda_driver.inc"
+%include "model.inc"
 extern cuda_init_device, cuda_load_ptx_mod_raw, cuda_get_fn_raw
 extern cuda_alloc, cuda_free, cuda_launch, cuda_htod, cuda_dtoh
 extern sys_write_all, sys_exit_group
 %include "vision_weights.inc"
 
+%ifndef MODEL_VISION_NAME
+    %define MODEL_VISION_NAME "qwen4-vision"
+%endif
+
 %define MAX_PIXELS 16777216
 %define PATCH 1536
 %define MERGED (4*VW_HIDDEN)
-%define OUTPUT 2048
+%define OUTPUT MODEL_VISION_HIDDEN
 %define HEAD_DIM (VW_HIDDEN/VW_HEADS)
 %if VW_INTERMEDIATE < 3*VW_HIDDEN || VW_INTERMEDIATE < PATCH || VW_HIDDEN < OUTPUT/4
     %error Workspace too small
@@ -22,7 +30,7 @@ model_ptx: incbin "kernels/vision.ptx"
     db 0
 input_ptx: incbin "kernels/vision_input.ptx"
     db 0
-failure: db "qwen4-vision: invalid weights, image frame or I/O failure", 10
+failure: db MODEL_VISION_NAME, ": invalid weights, image frame or I/O failure", 10
 failure_len equ $-failure
 
 section .bss

@@ -9,7 +9,7 @@
 
 // ----------------------------------------------------------------------------
 // 9. moe_router_topk -- Softmax over N experts + Top-K selection & normalize
-//    gridDim = (1, 1, 1), blockDim = (256, 1, 1) (supports n_experts <= 256)
+//    gridDim = (1, 1, 1), blockDim = (256, 1, 1) (supports n_experts <= 512)
 // ----------------------------------------------------------------------------
 .visible .entry moe_router_topk(
     .param .u64 p_logits,
@@ -19,7 +19,7 @@
     .param .u32 p_topk
 )
 {
-    .shared .f32 sprobs[256];
+    .shared .f32 sprobs[512];
     .shared .f32 smax[8];
     .reg .pred %p<5>;
     .reg .u32  %tx, %lane, %warp, %nexp, %topk, %k, %i, %best_i, %sptr;
@@ -36,15 +36,21 @@
     and.b32 %lane, %tx, 31;
     shr.b32 %warp, %tx, 5;
 
-    setp.lt.u32 %p0, %tx, %nexp;
-    mov.f32 %v, 0fFF7FFFFF; // -FLT_MAX
-    @%p0 cvt.u64.u32 %off, %tx;
-    @%p0 shl.b64 %off, %off, 2;
-    @%p0 add.u64 %addr, %plog, %off;
-    @%p0 ld.global.f32 %v, [%addr];
+    mov.f32 %mx, 0fFF7FFFFF; // -FLT_MAX
+    mov.u32 %i, %tx;
+RT_MAX_LP:
+    setp.ge.u32 %p0, %i, %nexp;
+    @%p0 bra RT_MAX_RED;
+    cvt.u64.u32 %off, %i;
+    shl.b64 %off, %off, 2;
+    add.u64 %addr, %plog, %off;
+    ld.global.f32 %v, [%addr];
+    max.f32 %mx, %mx, %v;
+    add.u32 %i, %i, 256;
+    bra RT_MAX_LP;
 
-    // Max reduction
-    mov.f32 %mx, %v;
+RT_MAX_RED:
+    // Max reduction across warps
     shfl.sync.bfly.b32 %tmp, %mx, 16, 31, 0xffffffff; max.f32 %mx, %mx, %tmp;
     shfl.sync.bfly.b32 %tmp, %mx, 8,  31, 0xffffffff; max.f32 %mx, %mx, %tmp;
     shfl.sync.bfly.b32 %tmp, %mx, 4,  31, 0xffffffff; max.f32 %mx, %mx, %tmp;
@@ -72,13 +78,27 @@
 
     ld.shared.f32 %mx, [smax];
     mov.f32 %sum, 0f00000000;
-    @%p0 sub.f32 %v, %v, %mx;
-    @%p0 mul.rn.f32 %v, %v, 0f3FB8AA3B;
-    @%p0 ex2.approx.f32 %sum, %v;
-    shl.b32 %i, %tx, 2;
+    mov.u32 %i, %tx;
+RT_EXP_LP:
+    setp.ge.u32 %p0, %i, %nexp;
+    @%p0 bra RT_EXP_DONE;
+    cvt.u64.u32 %off, %i;
+    shl.b64 %off, %off, 2;
+    add.u64 %addr, %plog, %off;
+    ld.global.f32 %v, [%addr];
+    sub.f32 %v, %v, %mx;
+    mul.rn.f32 %v, %v, 0f3FB8AA3B;
+    ex2.approx.f32 %v, %v;
+    shl.b32 %best_i, %i, 2;
     mov.u32 %sptr, sprobs;
-    add.u32 %sptr, %sptr, %i;
-    st.shared.f32 [%sptr], %sum;
+    add.u32 %sptr, %sptr, %best_i;
+    st.shared.f32 [%sptr], %v;
+    add.f32 %sum, %sum, %v;
+    add.u32 %i, %i, 256;
+    bra RT_EXP_LP;
+
+RT_EXP_DONE:
+    bar.sync 0;
 
     // Sum reduction
     shfl.sync.bfly.b32 %tmp, %sum, 16, 31, 0xffffffff; add.f32 %sum, %sum, %tmp;
@@ -949,7 +969,7 @@ AGVB_DONE:
     .param .u32 p_topk
 )
 {
-    .shared .f32 sprobs[256];
+    .shared .f32 sprobs[512];
     .shared .f32 smax[8];
     .reg .pred %p<5>;
     .reg .u32  %tx, %tok, %lane, %warp, %nexp, %topk, %k, %i, %best_i, %sptr, %boff;
@@ -972,12 +992,18 @@ AGVB_DONE:
     add.u64 %pids, %pids, %off;
     add.u64 %pw,   %pw,   %off;
 
-    setp.lt.u32 %p0, %tx, %nexp;
-    mov.f32 %v, 0fFF7FFFFF;
-    @%p0 cvt.u64.u32 %off, %tx; @%p0 shl.b64 %off, %off, 2; @%p0 add.u64 %addr, %plog, %off;
-    @%p0 ld.global.f32 %v, [%addr];
+    mov.f32 %mx, 0fFF7FFFFF;
+    mov.u32 %i, %tx;
+RTB_MAX_LP:
+    setp.ge.u32 %p0, %i, %nexp;
+    @%p0 bra RTB_MAX_RED;
+    cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2; add.u64 %addr, %plog, %off;
+    ld.global.f32 %v, [%addr];
+    max.f32 %mx, %mx, %v;
+    add.u32 %i, %i, 256;
+    bra RTB_MAX_LP;
 
-    mov.f32 %mx, %v;
+RTB_MAX_RED:
     shfl.sync.bfly.b32 %tmp, %mx, 16, 31, 0xffffffff; max.f32 %mx, %mx, %tmp;
     shfl.sync.bfly.b32 %tmp, %mx, 8,  31, 0xffffffff; max.f32 %mx, %mx, %tmp;
     shfl.sync.bfly.b32 %tmp, %mx, 4,  31, 0xffffffff; max.f32 %mx, %mx, %tmp;
@@ -1006,14 +1032,22 @@ AGVB_DONE:
     bar.sync 0;
 
     mov.f32 %sum, 0f00000000;
-    @!%p0 bra RTB_EXP_Z;
+    mov.u32 %i, %tx;
+RTB_EXP_LP:
+    setp.ge.u32 %p0, %i, %nexp;
+    @%p0 bra RTB_EXP_DONE;
+    cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2; add.u64 %addr, %plog, %off;
+    ld.global.f32 %v, [%addr];
     sub.f32 %v, %v, %mx;
     mul.rn.f32 %tmp, %v, 0f3FB8AA3B;
-    ex2.approx.f32 %sum, %tmp;
-RTB_EXP_Z:
-    shl.b32 %i, %tx, 2;
-    mov.u32 %sptr, sprobs; add.u32 %sptr, %sptr, %i; st.shared.f32 [%sptr], %sum;
+    ex2.approx.f32 %v, %tmp;
+    shl.b32 %boff, %i, 2; mov.u32 %sptr, sprobs; add.u32 %sptr, %sptr, %boff; st.shared.f32 [%sptr], %v;
+    add.f32 %sum, %sum, %v;
+    add.u32 %i, %i, 256;
+    bra RTB_EXP_LP;
 
+RTB_EXP_DONE:
+    bar.sync 0;
     mov.f32 %v, %sum;
     shfl.sync.bfly.b32 %tmp, %v, 16, 31, 0xffffffff; add.f32 %v, %v, %tmp;
     shfl.sync.bfly.b32 %tmp, %v, 8,  31, 0xffffffff; add.f32 %v, %v, %tmp;

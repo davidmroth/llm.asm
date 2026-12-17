@@ -18,6 +18,9 @@
 %define MODEL_MAX_Q8_BYTES          16384
 %define MODEL_MAX_Q8_META_BYTES     4096
 %define MODEL_EXPERT_CACHE_MODE     0       ; EXPERT_RESIDENT_SLAB (full VRAM residency)
+%define MODEL_BANNER_STR            "=== llm.asm Qwen4-35B-A3B Pure NASM + sm_86 PTX Engine ==="
+%define MODEL_BIN_NAME              "qwen4-gpu"
+%define MODEL_VISION_NAME           "qwen4-vision"
 
 ; --- Qwen4 ChatML & Multimodal Special Token IDs ---
 %define Q4_TOK_ENDOFTEXT            248044

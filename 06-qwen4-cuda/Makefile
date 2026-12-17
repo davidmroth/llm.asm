@@ -36,7 +36,7 @@ QWEN4_OBJS   := \
 	$(BUILD)/expert_cache.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
-	$(BUILD)/qwen4_main.o
+	$(BUILD)/cli_main.o
 
 WORKER_OBJS  := \
 	$(BUILD)/syscalls.o \
@@ -46,7 +46,7 @@ WORKER_OBJS  := \
 	$(BUILD)/expert_cache.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
-	$(BUILD)/qwen4_worker.o
+	$(BUILD)/worker_main.o
 
 .PHONY: all bench qwen4 vision worker run check clean
 
@@ -61,7 +61,7 @@ vision: $(BUILD)/qwen4-vision
 $(BUILD)/qwen4-vision: $(BUILD)/syscalls.o $(BUILD)/cuda_driver.o $(BUILD)/vision.o
 	$(LD) $(LDFLAGS) $^ -lcuda -o $@
 
-$(BUILD)/vision.o: vision.asm vision_weights.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc $(KERNELS)/vision.ptx $(KERNELS)/vision_input.ptx | $(BUILD)
+$(BUILD)/vision.o: $(SHARED_CUDA)/vision.asm $(SHARED_CUDA)/vision_weights.inc model.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc $(KERNELS)/vision.ptx $(KERNELS)/vision_input.ptx | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 worker: $(BUILD)/qwen4-worker
@@ -69,7 +69,7 @@ worker: $(BUILD)/qwen4-worker
 $(BUILD)/qwen4-worker: $(WORKER_OBJS)
 	$(LD) $(LDFLAGS) $^ -lcuda -o $@
 
-$(BUILD)/qwen4_worker.o: qwen4_worker.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/test_prompt_bpe.o: test_prompt_bpe.asm $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/model_format.inc $(SHARED)/constants.inc | $(BUILD)
@@ -109,7 +109,7 @@ $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)
 $(BUILD)/engine.o: $(SHARED_CUDA)/engine.asm $(SHARED_CUDA)/prefill_profile.inc $(SHARED_CUDA)/engine_dispatch.inc $(SHARED_CUDA)/engine_decode.inc $(SHARED_CUDA)/engine_prefill.inc $(ENGINE_HDRS) $(ENGINE_PTX) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/qwen4_main.o: qwen4_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/cli_main.o: $(SHARED_CUDA)/cli_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BENCH_TARGET): $(BENCH_OBJS)

@@ -1,15 +1,24 @@
-; Linux worker v4. Framed binary stdin/stdout, no HTTP or conversation policy.
+; ============================================================================
+; worker_main.asm — Linux worker v4 (Q4W4). Framed binary stdin/stdout, no HTTP.
+; Parameterized via model.inc (MODEL_VISION_HIDDEN, special token IDs).
+; ============================================================================
 bits 64
 default rel
 %include "constants.inc"
 %include "model.inc"
+
 %define PROMPT_BYTES (4 * 1024 * 1024)
+%ifndef MODEL_VISION_HIDDEN
+    %define MODEL_VISION_HIDDEN 2048
+%endif
+%define MODEL_VISION_ROW_BYTES (MODEL_VISION_HIDDEN * 2)
+
 extern g_cfg_hidden, g_vision_count, g_vision_grids, g_vision_rows
-extern qwen4_prepare_positions
+extern engine_prepare_positions
 extern g_d_logits
-extern qwen4_snapshot, cuda_htod, cuda_dtoh, g_prev_tok1
+extern engine_snapshot, cuda_htod, cuda_dtoh, g_prev_tok1
 extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq, g_pf_capacity
-extern qwen4_init, qwen4_reset, qwen4_prefix, qwen4_prefill_chunk, qwen4_forward_token
+extern engine_init, engine_reset, engine_prefix, engine_prefill_chunk, engine_forward_token
 extern tok_encode_bpe, sys_write_all, sys_exit_group
 %include "prompt_bpe.inc"
 
@@ -51,7 +60,7 @@ _start:
     mov     rdi, [rsp+16]
     mov     rsi, [rsp+24]
     mov     edx, 524288
-    call    qwen4_init
+    call    engine_init
     mov     eax, 'Q4W4'
     cmp     byte [discovery], 0
     je      .version
@@ -115,7 +124,7 @@ _start:
     cmp     rax, rcx
     ja      .stop
     mov     edi, eax
-    call    qwen4_prepare_positions
+    call    engine_prepare_positions
     test    eax, eax
     jnz     fail
     mov     eax, r12d
@@ -142,12 +151,12 @@ _start:
     repe cmpsd
     jne     .miss
     mov     edi, 1
-    call    qwen4_prefix
+    call    engine_prefix
     jmp     .ready
 .miss:
     xor     r14d, r14d
     mov     [saved_len], r14d
-    call    qwen4_reset
+    call    engine_reset
 .ready:
     mov     eax, r14d
     call    send_word
@@ -178,7 +187,7 @@ _start:
     call    snapshot
     mov     byte [loading], 0
     xor     edi, edi
-    call    qwen4_prefix
+    call    engine_prefix
     mov     rcx, r14
     lea     rsi, [tokens]
     lea     rdi, [saved_tokens]
@@ -220,7 +229,7 @@ _start:
     lea     rdi, [tokens + r14*4]
     mov     esi, r14d
     mov     edx, r13d
-    call    qwen4_prefill_chunk
+    call    engine_prefill_chunk
     add     r14, r13
     cmp     byte [disk], 0
     je      .check_save
@@ -238,7 +247,7 @@ _start:
     cmp     r14d, [boundary]
     jne     .progress
     xor     edi, edi
-    call    qwen4_prefix
+    call    engine_prefix
     mov     rcx, r14
     lea     rsi, [tokens]
     lea     rdi, [saved_tokens]
@@ -261,7 +270,7 @@ _start:
     mov     edi, ebx
     mov     esi, r14d
     xor     edx, edx
-    call    qwen4_forward_token
+    call    engine_forward_token
     inc     r14
     mov     eax, r13d
     jmp     .selected
@@ -272,7 +281,7 @@ _start:
     mov     edi, ebx
     mov     esi, r14d
     mov     edx, 1
-    call    qwen4_forward_token
+    call    engine_forward_token
     inc     r14
     cmp     dword [sample_k], 0
     je      .selected
@@ -422,10 +431,18 @@ read_images:
     inc     r14
     mov     rsi, r15
     add     r15, rax
-    shl     rsi, 12
+%if (MODEL_VISION_ROW_BYTES & (MODEL_VISION_ROW_BYTES - 1)) == 0
+    shl     rsi, __?ilog2e?__(MODEL_VISION_ROW_BYTES)
+%else
+    imul    rsi, MODEL_VISION_ROW_BYTES
+%endif
     lea     rsi, [g_vision_rows + rsi]
     mov     edx, eax
-    shl     edx, 12
+%if (MODEL_VISION_ROW_BYTES & (MODEL_VISION_ROW_BYTES - 1)) == 0
+    shl     edx, __?ilog2e?__(MODEL_VISION_ROW_BYTES)
+%else
+    imul    edx, MODEL_VISION_ROW_BYTES
+%endif
     mov     r8, rsi
     call    read_exact
     ; Reject NaNs and infinities before the rows reach model arithmetic.
@@ -447,7 +464,7 @@ read_images:
 snapshot:
     sub     rsp, 8
     mov     edi, r14d
-    call    qwen4_snapshot
+    call    engine_snapshot
     lea     rdi, [g_prev_tok1]
     mov     esi, 16
     call    snapshot_bytes

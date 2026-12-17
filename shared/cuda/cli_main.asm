@@ -1,8 +1,9 @@
 ; ============================================================================
-; qwen4_main.asm — Pure x86-64 NASM CLI for Qwen4-35B-A3B on RTX 3090
+; cli_main.asm — Pure x86-64 NASM CLI for Hybrid MoE CUDA/PTX Inference Engines
+; Parameterized via model.inc (MODEL_BANNER_STR, MODEL_BIN_NAME, token IDs).
 ; Usage:
-;   ./build/qwen4-gpu -m <model.asmbin> [--ple <model.ple.bin>]
-;                     [-p "<prompt>"] [--raw] [--think] [-n <tokens>]
+;   ./build/<bin> -m <model.asmbin> [--ple <model.ple.bin>]
+;                 [-p "<prompt>"] [--raw] [--think] [-n <tokens>]
 ; ============================================================================
 
 bits 64
@@ -11,6 +12,13 @@ default rel
 %include "constants.inc"
 %include "cuda_driver.inc"
 %include "model.inc"
+
+%ifndef MODEL_BANNER_STR
+    %define MODEL_BANNER_STR "=== llm.asm Hybrid MoE Pure NASM + sm_86 PTX Engine ==="
+%endif
+%ifndef MODEL_BIN_NAME
+    %define MODEL_BIN_NAME "qwen4-gpu"
+%endif
 
 extern sys_clock_ns
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close
@@ -27,11 +35,11 @@ extern tok_encode_bpe
 extern g_ctx
 extern tok_write_stdout
 
-extern qwen4_init
-extern qwen4_forward_token
-extern qwen4_prefill_chunk
+extern engine_init
+extern engine_forward_token
+extern engine_prefill_chunk
 extern g_pf_capacity
-extern g_q4_rt
+extern g_engine_rt
 extern g_cfg_hidden
 extern g_cfg_nlayers
 extern g_cfg_vocab
@@ -39,8 +47,8 @@ extern g_cfg_eos
 extern g_cfg_max_seq
 
 section .rodata
-msg_banner:     db "=== llm.asm Qwen4-35B-A3B Pure NASM + sm_86 PTX Engine ===", 10, 0
-msg_usage:      db "Usage: qwen4-gpu -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [-p <prompt> | --prompt-file <path> | --bench-prefill <N>] [--profile-prefill] [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
+msg_banner:     db MODEL_BANNER_STR, 10, 0
+msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bin>] [-c <ctx>] [-p <prompt> | --prompt-file <path> | --bench-prefill <N>] [--profile-prefill] [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
 flag_file: db "--prompt-file",0
 flag_profile: db "--profile-prefill",0
 flag_reference: db "--reference-prefill",0
@@ -100,10 +108,10 @@ section .text
 global _start
 
 ; ----------------------------------------------------------------------------
-; build_qwen4_prompt(prompt, out_toks, capacity, byte_length)
-; Encodes prompt using Qwen4 BPE + chat template (or raw if g_raw_mode != 0).
+; build_chat_prompt(prompt, out_toks, capacity, byte_length)
+; Encodes prompt using BPE + chat template (or raw if g_raw_mode != 0).
 ; ----------------------------------------------------------------------------
-build_qwen4_prompt:
+build_chat_prompt:
     push    rbx
     push    r12
     push    r13
@@ -350,13 +358,13 @@ _start:
     mov     rdi, [rel g_model_path]
     mov     rsi, [rel g_ple_path]
     mov     edx, [rel g_max_seq]
-    call    qwen4_init
+    call    engine_init
 
     mov     edi, 1
     lea     rsi, [rel msg_gpu]
     call    write_cstr
     mov     edi, 1
-    lea     rsi, [rel g_q4_rt + CU_RT_DEV_NAME]
+    lea     rsi, [rel g_engine_rt + CU_RT_DEV_NAME]
     call    write_cstr
     mov     edi, 1
     lea     rsi, [rel msg_nl]
@@ -450,7 +458,7 @@ _start:
     mov     rdi, [rel g_prompt_str]
     lea     rsi, [rel g_prompt_toks]
     mov     rdx, PROMPT_BYTES + 16
-    call    build_qwen4_prompt
+    call    build_chat_prompt
     mov     r12, rax            ; n_prompt
     call    sys_clock_ns
     sub     rax, [rel g_t0_ns]
@@ -488,7 +496,7 @@ _start:
     lea     rdi, [r13 + r14 * 4]
     mov     esi, r14d
     mov     edx, ebx
-    call    qwen4_prefill_chunk
+    call    engine_prefill_chunk
     add     r14, rbx
     jmp     .prefill_lp
 
@@ -498,7 +506,7 @@ _start:
     mov     edi, [r13 + r14 * 4]
     mov     esi, r14d
     mov     edx, 1
-    call    qwen4_forward_token
+    call    engine_forward_token
     mov     ebx, eax
     jmp     .prefill_done
 
@@ -533,7 +541,7 @@ _start:
     mov     rdi, r13
     mov     esi, r14d
     mov     edx, ebx
-    call    qwen4_prefill_chunk
+    call    engine_prefill_chunk
     add     r14, rbx
     jmp     .bp_lp
 
@@ -547,7 +555,7 @@ _start:
     lea     edi, [edx + 100]
     mov     esi, r14d
     mov     edx, 1
-    call    qwen4_forward_token
+    call    engine_forward_token
     mov     ebx, eax
 
 .prefill_done:
@@ -609,7 +617,7 @@ _start:
     mov     edi, ebx
     mov     esi, r14d
     mov     edx, 1              ; compute_logits = 1
-    call    qwen4_forward_token
+    call    engine_forward_token
     mov     ebx, eax
     inc     r14
     jmp     .dec_lp
@@ -619,7 +627,7 @@ _start:
     mov     edi, 1
     xor     esi, esi
     mov     edx, 1
-    call    qwen4_forward_token
+    call    engine_forward_token
     mov     ebx, eax
 
     mov     edi, 1
@@ -636,7 +644,7 @@ _start:
     mov     edi, ebx
     mov     esi, r14d
     mov     edx, 1
-    call    qwen4_forward_token
+    call    engine_forward_token
     mov     ebx, eax
     mov     edi, 1
     mov     esi, ebx

@@ -1257,7 +1257,7 @@ QTK_DONE:
     .shared .f32 svs[32];
     .reg .pred %p<7>;
     .reg .u32  %kvh, %lane, %warp, %h, %seq, %ngrp, %tail, %gbudget, %n_sp;
-    .reg .u32  %nh, %nkvh, %hd, %nb, %wpt, %grp_sz, %d0, %b, %m_ld, %niter, %it_base, %it, %m, %t, %gidx;
+    .reg .u32  %nh, %nkvh, %hd, %nb, %wpt, %grp_sz, %ctas_kv, %q_off, %d0, %b, %m_ld, %niter, %it_base, %it, %m, %t, %gidx;
     .reg .u32  %sidx, %sptr, %kw, %vw, %nib, %isv;
     .reg .s32  %qs;
     .reg .u64  %pq, %pg, %pkqc, %pksc, %pvqc, %pvsc, %ptopk, %pout, %ppos;
@@ -1285,18 +1285,24 @@ QTK_DONE:
     ld.global.u32 %seq,    [%ppos];
     add.u32 %seq, %seq, 1;
 
-    mov.u32 %kvh,  %ctaid.x;
+    mov.u32 %q_off, %ctaid.x;
     mov.u32 %lane, %tid.x;
     mov.u32 %warp, %tid.y;
 
     div.u32 %grp_sz, %nh, %nkvh;
-    mad.lo.u32 %h, %kvh, %grp_sz, %warp;
+    add.u32 %ctas_kv, %grp_sz, 7;
+    shr.b32 %ctas_kv, %ctas_kv, 3;
+    div.u32 %kvh,  %q_off, %ctas_kv;
+    rem.u32 %q_off,%q_off, %ctas_kv;
+    shl.b32 %q_off,%q_off, 3;
+    add.u32 %q_off,%q_off, %warp;
+    mad.lo.u32 %h, %kvh, %grp_sz, %q_off;
     shr.b32 %nb,   %hd, 5;
     shr.b32 %wpt,  %hd, 3;
     shl.b32 %d0,   %lane, 3;
     shr.b32 %b,    %lane, 2;
 
-    setp.lt.u32 %p0, %warp, %grp_sz; // active query warp
+    setp.lt.u32 %p0, %q_off, %grp_sz; // active query warp
     setp.lt.u32 %p1, %d0,   %hd;     // active 8-float lane
     and.pred %p2, %p0, %p1;
 
@@ -1517,7 +1523,7 @@ GQ4_DONE:
     .shared .f32 svs[32];
     .reg .pred %p<7>;
     .reg .u32  %kvh, %split, %nsplits, %lane, %warp, %h, %seq, %ngrp, %tail, %gbudget, %n_sp;
-    .reg .u32  %nh, %nkvh, %hd, %nb, %wpt, %grp_sz, %d0, %b, %m_ld, %niter, %ntiles, %tps;
+    .reg .u32  %nh, %nkvh, %hd, %nb, %wpt, %grp_sz, %ctas_kv, %q_off, %d0, %b, %m_ld, %niter, %ntiles, %tps;
     .reg .u32  %it_start, %it_end, %it_base, %it, %m, %t, %gidx, %sidx, %sptr, %kw, %vw, %nib, %isv;
     .reg .s32  %qs;
     .reg .u64  %pq, %pkqc, %pksc, %pvqc, %pvsc, %ptopk, %ppo, %ppml, %ppos;
@@ -1545,19 +1551,25 @@ GQ4_DONE:
     ld.global.u32 %seq,    [%ppos];
     add.u32 %seq, %seq, 1;
 
-    mov.u32 %kvh,   %ctaid.x;
+    mov.u32 %q_off, %ctaid.x;
     mov.u32 %split, %ctaid.y;
     mov.u32 %lane,  %tid.x;
     mov.u32 %warp,  %tid.y;
 
     div.u32 %grp_sz, %nh, %nkvh;
-    mad.lo.u32 %h, %kvh, %grp_sz, %warp;
+    add.u32 %ctas_kv, %grp_sz, 7;
+    shr.b32 %ctas_kv, %ctas_kv, 3;
+    div.u32 %kvh,  %q_off, %ctas_kv;
+    rem.u32 %q_off,%q_off, %ctas_kv;
+    shl.b32 %q_off,%q_off, 3;
+    add.u32 %q_off,%q_off, %warp;
+    mad.lo.u32 %h, %kvh, %grp_sz, %q_off;
     shr.b32 %nb,   %hd, 5;
     shr.b32 %wpt,  %hd, 3;
     shl.b32 %d0,   %lane, 3;
     shr.b32 %b,    %lane, 2;
 
-    setp.lt.u32 %p0, %warp, %grp_sz;
+    setp.lt.u32 %p0, %q_off, %grp_sz;
     setp.lt.u32 %p1, %d0,   %hd;
     and.pred %p2, %p0, %p1;
 
@@ -2714,7 +2726,7 @@ QTKS_DONE:
     .shared .f32 svs[64];
     .reg .pred %p<8>;
     .reg .u32  %kvh, %tok, %lane, %warp, %h, %spos, %B, %seq, %ngrp, %tail, %gbudget, %n_sp;
-    .reg .u32  %nh, %nkvh, %hd, %nb, %wpt, %grp_sz, %d0, %b, %m_ld, %niter, %it_base, %it, %m, %t, %gidx;
+    .reg .u32  %nh, %nkvh, %hd, %nb, %wpt, %grp_sz, %ctas_kv, %q_off, %d0, %b, %m_ld, %niter, %it_base, %it, %m, %t, %gidx;
     .reg .u32  %buf, %nbuf, %sidx, %sptr, %kw, %vw, %nib, %isv, %nxt_w, %tmp_u;
     .reg .b32  %qq_lo, %qq_hi, %klo, %khi;
     .reg .s32  %qs, %iq, %qsum, %qsum8, %idot;
@@ -2742,7 +2754,7 @@ QTKS_DONE:
     ld.param.u32 %hd,      [p_hd];
     ld.param.u32 %gbudget, [p_gbudget];
 
-    mov.u32 %kvh,  %ctaid.x;
+    mov.u32 %q_off, %ctaid.x;
     mov.u32 %tok,  %ctaid.y;
     mov.u32 %lane, %tid.x;
     mov.u32 %warp, %tid.y;
@@ -2750,13 +2762,19 @@ QTKS_DONE:
     add.u32 %seq,  %spos, %tok;
     add.u32 %seq,  %seq, 1;
     div.u32 %grp_sz, %nh, %nkvh;
-    mad.lo.u32 %h, %kvh, %grp_sz, %warp;
+    add.u32 %ctas_kv, %grp_sz, 7;
+    shr.b32 %ctas_kv, %ctas_kv, 3;
+    div.u32 %kvh,  %q_off, %ctas_kv;
+    rem.u32 %q_off,%q_off, %ctas_kv;
+    shl.b32 %q_off,%q_off, 3;
+    add.u32 %q_off,%q_off, %warp;
+    mad.lo.u32 %h, %kvh, %grp_sz, %q_off;
     shr.b32 %nb,   %hd, 5;
     shr.b32 %wpt,  %hd, 3;
     shl.b32 %d0,   %lane, 3;
     shr.b32 %b,    %lane, 2;
 
-    setp.lt.u32 %p0, %warp, %grp_sz; // active query warp
+    setp.lt.u32 %p0, %q_off, %grp_sz; // active query warp
     setp.lt.u32 %p1, %d0,   %hd;     // active 8-float lane
     and.pred %p2, %p0, %p1;
 

@@ -543,7 +543,7 @@ NARROW_K:
 
 // ----------------------------------------------------------------------------
 // 3. moe_bucket_tokens
-//    Groups B * topk expert assignments by expert_id (0..nexp-1, nexp <= 256).
+//    Groups B * topk expert assignments by expert_id (0..nexp-1, nexp <= 512).
 //    p_tasks: 16-byte count header then (expert, start, end, reserved)
 //    per 32 assignments. Capacity: nexp + floor(B * topk / 32) entries.
 //    gridDim = (1, 1, 1), blockDim = (256, 1, 1)
@@ -560,9 +560,9 @@ NARROW_K:
     .param .u64 p_orig
 )
 {
-    .shared .u32 scount[256];
-    .shared .u32 soff[256];
-    .shared .u32 first_tile[256];
+    .shared .u32 scount[512];
+    .shared .u32 soff[512];
+    .shared .u32 first_tile[512];
     .reg .u32 %tiles, %limit;
     .reg .pred %p<4>;
     .reg .u32  %tx, %B, %topk, %nexp, %ntot, %i, %eid, %tok, %slot, %sum, %c, %z, %sptr, %idx;
@@ -582,9 +582,16 @@ NARROW_K:
     mul.lo.u32 %ntot, %B, %topk;
     mov.u32 %z, 0;
 
-    shl.b32 %idx, %tx, 2;
+    mov.u32 %i, %tx;
+MB_ZERO:
+    setp.ge.u32 %p0, %i, %nexp;
+    @%p0 bra MB_ZERO_SYNC;
+    shl.b32 %idx, %i, 2;
     mov.u32 %sptr, scount; add.u32 %sptr, %sptr, %idx;
     st.shared.u32 [%sptr], %z;
+    add.u32 %i, %i, 256;
+    bra MB_ZERO;
+MB_ZERO_SYNC:
     bar.sync 0;
 
     mov.u32 %i, %tx;
@@ -630,9 +637,11 @@ MB_SCAN_SYNC:
     bar.sync 0;
 
     // Emit neighboring tiles for each expert before scatter mutates soff.
-    setp.ge.u32 %p1, %tx, %nexp;
+    mov.u32 %i, %tx;
+MB_TILE_EXP:
+    setp.ge.u32 %p1, %i, %nexp;
     @%p1 bra MB_TILES_DONE;
-    shl.b32 %idx, %tx, 2;
+    shl.b32 %idx, %i, 2;
     mov.u32 %sptr, first_tile; add.u32 %sptr, %sptr, %idx;
     ld.shared.u32 %tiles, [%sptr];
     mov.u32 %sptr, soff; add.u32 %sptr, %sptr, %idx;
@@ -642,12 +651,15 @@ MB_SCAN_SYNC:
     add.u32 %limit, %slot, %c;
 MB_TILES:
     setp.ge.u32 %p1, %slot, %limit;
-    @%p1 bra MB_TILES_DONE;
+    @%p1 bra MB_TILE_NEXT_EXP;
     mad.wide.u32 %addr, %tiles, 16, %poff;
-    st.global.v4.u32 [%addr+16], {%tx,%slot,%limit,%z};
+    st.global.v4.u32 [%addr+16], {%i,%slot,%limit,%z};
     add.u32 %slot, %slot, 32;
     add.u32 %tiles, %tiles, 1;
     bra MB_TILES;
+MB_TILE_NEXT_EXP:
+    add.u32 %i, %i, 256;
+    bra MB_TILE_EXP;
 MB_TILES_DONE:
     bar.sync 0;
     mov.u32 %i, %tx;

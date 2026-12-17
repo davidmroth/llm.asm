@@ -1293,7 +1293,14 @@ qwen4_prefill_chunk:
 
 .pf_gqa_dp4a:
     mov     rdi, [rel fn_gqa_q4_b]
-    mov     esi, [rel g_cfg_nkvh]
+    ; gridX = nkvh * ((nh / nkvh + 7) >> 3)
+    mov     eax, [rel g_cfg_nheads]
+    xor     edx, edx
+    div     dword [rel g_cfg_nkvh]
+    add     eax, 7
+    shr     eax, 3
+    imul    eax, [rel g_cfg_nkvh]
+    mov     esi, eax
     mov     edx, [rel g_pf_B]
     mov     ecx, 32
     mov     r8d, 8

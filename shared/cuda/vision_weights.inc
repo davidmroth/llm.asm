@@ -1,9 +1,16 @@
-; Qwen4-35B-A3B FP16 sidecar emitted by export_qwen4.py --vision-only.
+; ============================================================================
+; vision_weights.inc — FP16 Vision Sidecar Directory & Scatter Loader
+; Parameterized by MODEL_VISION_HIDDEN (2048 for Qwen4, 2560 for Flash-Next).
+; ============================================================================
 %define VW_DEPTH 27
 %define VW_HIDDEN 1152
 %define VW_HEADS 16
 %define VW_INTERMEDIATE 4304
 %define VW_POS_SIDE 48
+
+%ifndef MODEL_VISION_HIDDEN
+    %define MODEL_VISION_HIDDEN 2048
+%endif
 
 %define VW_PROJ_B  0
 %define VW_PROJ_W  8
@@ -90,7 +97,7 @@ vw_directory:
     ; Python sorted(names) orders decimal block indices lexicographically.
     vw_emit_blocks 0,1,10,11,12,13,14,15,16,17,18,19,2,20,21,22,23,24,25,26,3,4,5,6,7,8,9
     vw_module vw_merger_fc1_b, 'merger.linear_fc1', 4*VW_HIDDEN, 4*VW_HIDDEN
-    vw_module vw_merger_fc2_b, 'merger.linear_fc2', 2048, 4*VW_HIDDEN
+    vw_module vw_merger_fc2_b, 'merger.linear_fc2', MODEL_VISION_HIDDEN, 4*VW_HIDDEN
     vw_module vw_merger_norm_b, 'merger.norm', VW_HIDDEN
     vw_module vw_patch_b, 'patch_embed.proj', VW_HIDDEN, 3, 2, 16, 16
     vw_tensor vw_pos, 'pos_embed.weight', VW_POS_SIDE*VW_POS_SIDE, VW_HIDDEN
