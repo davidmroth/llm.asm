@@ -1,4 +1,4 @@
-"""Exercise the encoder and Q4W3 worker sequentially on a single GPU."""
+"""Exercise the encoder and Q4W4 worker sequentially on a single GPU."""
 
 import argparse
 import re
@@ -40,7 +40,7 @@ def main():
         def read_word():
             return struct.unpack("<I", worker.stdout.read(4))[0]
 
-        if worker.stdout.read(4) != b"Q4W3" or not read_word():
+        if worker.stdout.read(4) != b"Q4W4" or not read_word():
             raise ValueError("Worker startup failed")
         for i, (expected, _) in enumerate(cases):
             rows = result.stdout[i * size:(i + 1) * size]

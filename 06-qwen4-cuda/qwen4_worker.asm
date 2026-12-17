@@ -1,4 +1,4 @@
-; Linux worker v3. Framed binary stdin/stdout, no HTTP or conversation policy.
+; Linux worker v4. Framed binary stdin/stdout, no HTTP or conversation policy.
 bits 64
 default rel
 %include "constants.inc"
@@ -36,12 +36,12 @@ _start:
     cmp     qword [rsp], 4
     jne     .normal
     mov     rax, [rsp+32]
-    cmp     dword [rax], 'Q4S2'
+    cmp     dword [rax], 'Q4S3'
     jne     .check_discovery
     mov     byte [disk], 1
     jmp     .discover
 .check_discovery:
-    cmp     dword [rax], 'Q4D2'
+    cmp     dword [rax], 'Q4D3'
     jne     fail
 .discover:
     mov     byte [discovery], 1
@@ -54,13 +54,13 @@ _start:
     mov     rsi, [rsp+24]
     mov     edx, 524288
     call    qwen4_init
-    mov     eax, 'Q4W3'
+    mov     eax, 'Q4W4'
     cmp     byte [discovery], 0
     je      .version
-    mov     eax, 'Q4D2'
+    mov     eax, 'Q4D3'
     cmp     byte [disk], 0
     je      .version
-    mov     eax, 'Q4S2'
+    mov     eax, 'Q4S3'
 .version:
     call    send_word
     mov     eax, [g_cfg_max_seq]
@@ -191,9 +191,11 @@ _start:
     mov     ebx, [tokens + r12*4]
 .step:
     ; The client grants one chunk or token at a time. Zero cancels.
+    ; High bit (0x80000000 | id) forces token id during decode.
     call    read_word
     test    eax, eax
     jz      .request
+    js      .force
     dec     eax
     cmp     eax, 256
     ja      fail
@@ -248,6 +250,23 @@ _start:
     mov     eax, -1
     call    send_word
     jmp     .step
+.force:
+    cmp     r14, r12
+    jb      fail
+    and     eax, 0x7fffffff
+    cmp     eax, [g_cfg_vocab]
+    jae     fail
+    cmp     dword [limit], 0
+    je      fail
+    dec     dword [limit]
+    mov     r13d, eax
+    mov     edi, ebx
+    mov     esi, r14d
+    xor     edx, edx
+    call    qwen4_forward_token
+    inc     r14
+    mov     eax, r13d
+    jmp     .selected
 .decode:
     cmp     dword [limit], 0
     je      fail

@@ -14,6 +14,9 @@ pub trait Adapter: Sync {
     fn context_limit(&self) -> Option<u32> {
         None
     }
+    fn close_thinking_token(&self) -> Option<u32> {
+        None
+    }
     fn invalid_prefix(&self, _text: &str, _names: &[String]) -> bool {
         false
     }
@@ -92,6 +95,22 @@ pub enum Effort {
     Low,
     High,
     Xhigh,
+}
+
+impl Effort {
+    pub fn reasoning_budget(self, limit: u32) -> u32 {
+        let cap = match self {
+            Self::Off => return 0,
+            Self::Low => 2_048,
+            Self::High => 8_192,
+            Self::Xhigh => 24_576,
+        };
+        if limit < 3 {
+            return limit;
+        }
+        let reserve = (limit / 4).clamp(2, 2_048);
+        cap.min(limit - reserve)
+    }
 }
 
 impl Request {

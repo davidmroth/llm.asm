@@ -402,11 +402,132 @@ fn reasoning_effort_controls_prompt_and_budget() {
                 .any(|w| w == expected.as_bytes())
         );
         assert_eq!(prepared.limit, if level == "off" { 1024 } else { 8192 });
+        let effort = prepared.thinking.unwrap();
+        let expected_16k = match level {
+            "off" => 0,
+            "low" => 2_048,
+            "high" => 8_192,
+            "xhigh" => 14_336,
+            _ => unreachable!(),
+        };
+        assert_eq!(effort.reasoning_budget(16_384), expected_16k);
+        assert_eq!(
+            effort.reasoning_budget(32_768),
+            if level == "xhigh" { 24_576 } else { expected_16k }
+        );
+        assert_eq!(
+            effort.reasoning_budget(256),
+            if level == "off" { 0 } else { 192 }
+        );
+        assert_eq!(
+            effort.reasoning_budget(3),
+            if level == "off" { 0 } else { 1 }
+        );
+        assert_eq!(
+            effort.reasoning_budget(1),
+            if level == "off" { 0 } else { 1 }
+        );
         request.max_tokens = Some(256);
         request.enable_thinking = Some(level != "off");
         assert_eq!(qwen::Qwen.prepare(&request, true).unwrap().limit, 256);
         request.enable_thinking = Some(level == "off");
         assert!(qwen::Qwen.prepare(&request, true).is_err());
+    }
+}
+
+struct RunawayThinkingBackend {
+    split_utf8: bool,
+}
+
+impl scheduler::Backend for RunawayThinkingBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        let mut generated = 0u32;
+        let mut closed = false;
+        let mut utf8_complete = true;
+        while generated < job.limit {
+            if let Some(forced) = job.forced_token(generated, utf8_complete) {
+                assert_eq!(forced, 248069);
+                assert!(!closed);
+                closed = true;
+                generated += 1;
+                job.record_token(b"</think>", tokio::time::Instant::now());
+                job.emit(Event::Text("</think>".into())).await;
+                continue;
+            }
+            generated += 1;
+            if !closed {
+                if self.split_utf8 && generated == 12 {
+                    utf8_complete = false;
+                    job.record_token(&[0xc3], tokio::time::Instant::now());
+                    continue;
+                }
+                if !utf8_complete {
+                    utf8_complete = true;
+                    job.record_token(&[0xa9], tokio::time::Instant::now());
+                    job.emit(Event::Text("é".into())).await;
+                    continue;
+                }
+                job.record_token(b"loop ", tokio::time::Instant::now());
+                job.emit(Event::Text("loop ".into())).await;
+            } else {
+                let call = "<tool_call>\n<function=lookup>\n<parameter=key>\nfw\n</parameter>\n</function>\n</tool_call>";
+                job.record_token(call.as_bytes(), tokio::time::Instant::now());
+                job.emit(Event::Text(call.into())).await;
+                break;
+            }
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 12,
+            prompt: 24,
+            generated,
+            length: generated == job.limit,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn enforced_reasoning_budget_forces_close_and_completes_tool_call() {
+    for stream in [false, true] {
+        for split_utf8 in [false, true] {
+            let queue = Queue::new(1, 4096);
+            tokio::spawn(queue.clone().run(RunawayThinkingBackend { split_utf8 }));
+            let app = App {
+                queue: queue.clone(),
+                model: qwen::MODEL,
+                adapter: &qwen::Qwen,
+            };
+            // max_tokens=16 => reserve=4, reasoning budget=12
+            let request = serde_json::from_value(json!({
+                "model": "qwen4-35b-a3b-low",
+                "messages": [{"role": "user", "content": "Deploy the new firmware."}],
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                "stream": stream,
+                "max_tokens": 16
+            }))
+            .unwrap();
+            let response = generate::<true>(State(app), Ok(Json(request))).await;
+            assert_eq!(response.status().as_u16(), 200);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.contains(r#""finish_reason":"tool_calls""#));
+            assert!(body.contains(r#"\"key\":\"fw\""#) || body.contains(r#"{"key":"fw"}"#));
+            let history = queue.history();
+            let row = history.back().unwrap();
+            assert_eq!(row["status"], "ok");
+            assert_eq!(row["calls"], 1);
+            let stats = &row["reasoning"];
+            assert_eq!(stats["effort"], "low");
+            assert_eq!(stats["budget"], 12);
+            assert_eq!(stats["tokens"], if split_utf8 { 13 } else { 12 });
+            assert_eq!(stats["output_tokens"], 1);
+            assert_eq!(stats["exhausted"], true);
+        }
     }
 }
 

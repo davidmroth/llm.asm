@@ -169,9 +169,9 @@ impl Worker {
             None => None,
         };
         let mode = if disk.is_some() {
-            Some("Q4S2")
+            Some("Q4S3")
         } else {
-            discovery.as_ref().map(|_| "Q4D2")
+            discovery.as_ref().map(|_| "Q4D3")
         };
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
@@ -187,7 +187,7 @@ impl Worker {
             .spawn()?;
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
-        let expected = mode.unwrap_or("Q4W3").as_bytes();
+        let expected = mode.unwrap_or("Q4W4").as_bytes();
         if version != expected || socket.read_u32_le().await? != 524288 {
             return Err(io::Error::other("incompatible Qwen4 worker"));
         }
@@ -310,10 +310,19 @@ impl Backend for Worker {
                 socket.write_u32_le(0).await?;
                 break true;
             }
-            let k = job.sampling.as_ref().map_or(0, |s| s.top_k);
-            socket.write_u32_le(1 + k).await?;
+            let k = if let Some(forced) = job.forced_token(generated, bytes.is_empty()) {
+                socket.write_u32_le(forced | 0x8000_0000).await?;
+                0
+            } else {
+                let k = job.sampling.as_ref().map_or(0, |s| s.top_k);
+                socket.write_u32_le(1 + k).await?;
+                k
+            };
             let mut frame = socket.read_u32_le().await?;
             if frame == 0xffff_fffd {
+                if k == 0 {
+                    return Err(io::Error::other("unexpected sampling frame"));
+                }
                 let options = job
                     .sampling
                     .as_mut()

@@ -7,7 +7,11 @@ is enabled. Use one field per request. Read `message.content` (SSE: `delta.conte
 for answers and keep `reasoning_content` separate from display and history.
 If a client echoes `reasoning_content` on a prior message, the API accepts
 and discards it without adding it to the prompt or tool arguments.
-No `<final>` wrapper is required. Reasoning consumes the generation budget.
+No `<final>` wrapper is required. Reasoning shares the generation budget and
+is capped by effort (`low`: 2048, `high`: 8192, `xhigh`: 24576 tokens,
+reserving up to 2048 tokens or one quarter of smaller limits for the answer
+when `max_tokens >= 3`), forcing `</think>` when the cap is reached so the
+model can emit its answer or tool call.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
 502 or an SSE error, even with thinking disabled.
 

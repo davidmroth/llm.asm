@@ -27,6 +27,7 @@ pub struct Job {
     pub sampling: Option<crate::model::Sampling>,
     conversation_id: Option<String>,
     thinking: Option<bool>,
+    close_thinking_token: Option<u32>,
     had_reasoning: bool,
     answered: bool,
     pub anchor_reports: Vec<crate::anchors::Report>,
@@ -103,6 +104,20 @@ impl Job {
             t.output_tokens += 1;
         }
     }
+    pub fn forced_token(&mut self, generated: u32, utf8_complete: bool) -> Option<u32> {
+        if self.thinking != Some(true)
+            || self.telemetry.reasoning_tokens < self.telemetry.budget
+            || generated >= self.limit
+        {
+            return None;
+        }
+        if !utf8_complete && generated + 2 < self.limit {
+            return None;
+        }
+        let token = self.close_thinking_token.take()?;
+        self.telemetry.exhausted = true;
+        Some(token)
+    }
     pub fn timings(&mut self, prefill: Duration, decode: Duration, decode_tokens: u32) {
         self.telemetry.prefill_us += prefill.as_micros() as u64;
         self.telemetry.decode_us += decode.as_micros() as u64;
@@ -138,7 +153,7 @@ impl Job {
             ..
         } = &event
         {
-            self.telemetry.exhausted = *length && self.thinking == Some(true);
+            self.telemetry.exhausted |= *length && self.thinking == Some(true);
             if let Some(start) = self.telemetry.thinking_since.take() {
                 self.telemetry.thinking_time += start.elapsed();
             }
@@ -447,6 +462,10 @@ impl Queue {
             queued: Instant::now(),
             cancelled: Arc::default(),
         };
+        let budget = thinking.map_or(0, |effort| effort.reasoning_budget(limit));
+        let close_thinking_token = thinking
+            .filter(|&effort| effort != crate::model::Effort::Off && limit >= 3)
+            .and_then(|_| adapter.close_thinking_token());
         s.bytes += queued_bytes;
         s.pending.push_back(Job {
             sampling,
@@ -454,11 +473,12 @@ impl Queue {
             queued_bytes,
             conversation_id,
             thinking: thinking.map(|e| e != crate::model::Effort::Off),
+            close_thinking_token,
             had_reasoning: false,
             answered: false,
             telemetry: Telemetry {
                 effort: thinking,
-                budget: limit,
+                budget,
                 ..Telemetry::default()
             },
             anchor_reports: Vec::new(),

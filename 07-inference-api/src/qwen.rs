@@ -125,6 +125,10 @@ impl Adapter for Qwen {
         Some(CONTEXT_TOKENS)
     }
 
+    fn close_thinking_token(&self) -> Option<u32> {
+        Some(248069)
+    }
+
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str> {
         let effort = request.effort()?;
         let limit = request.output_limit()?;
