@@ -270,6 +270,21 @@ th.num, td.num { text-align: right; }
 th.num .th-label { justify-content: flex-end; }
 tbody tr.req-row { cursor: pointer; }
 tbody tr.req-row:hover { background: rgba(126, 182, 255, 0.05); }
+.pending-placeholder {
+  display: block;
+  width: 70px;
+  height: 9px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--track) 25%, #354a63 50%, var(--track) 75%);
+  background-size: 200% 100%;
+  animation: pending-shimmer 1.6s linear infinite;
+}
+@keyframes pending-shimmer {
+  to { background-position: -200% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pending-placeholder { animation: none; }
+}
 .chev { display: inline-block; width: 13px; color: var(--muted); font-size: 11px; }
 .conversation { color: var(--ink); }
 .copy-id { margin-left: 6px; padding: 2px 5px; font-size: 11px; }
@@ -305,6 +320,7 @@ tr.detail-row td {
   font-size: 13px;
   padding: 14px 0 4px;
 }
+#empty[hidden] { display: none; }
 footer { margin-top: 18px; }
 @media (max-width: 1060px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) {
@@ -920,6 +936,25 @@ footer { margin-top: 18px; }
     return open ? [tr, createDetailRow(req)] : [tr];
   }
 
+  function createPendingRow(id) {
+    const tr = make('tr', 'pending-row');
+    const idTd = make('td');
+    idTd.append(make('strong', '', `#${id}`));
+    const statusTd = make('td');
+    const pill = make('span', 'pill', 'Generating');
+    pill.dataset.tone = 'active';
+    statusTd.append(pill);
+    tr.append(idTd, statusTd);
+    for (let i = 2; i < COLUMNS.length; i++) {
+      const td = make('td');
+      const placeholder = make('span', 'pending-placeholder');
+      placeholder.setAttribute('aria-hidden', 'true');
+      td.append(placeholder);
+      tr.append(td);
+    }
+    return tr;
+  }
+
   function renderBanner(banner) {
     const pill = el('status');
     if (paused) {
@@ -937,12 +972,18 @@ footer { margin-top: 18px; }
     const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
     const start = (view.page - 1) * view.page_size;
     const reasoning = new Map(latestSnapshot.history.map(row => [row.id, row.reasoning]));
-    el('rows').replaceChildren(...visible.flatMap(req => createRequestRows({...req, reasoning: reasoning.get(req.id)})));
+    const activeId = latestSnapshot.queue.active;
+    const pending = activeFilter === 'all' && view.page === 1 && activeId != null
+      && !visible.some(req => req.id === activeId);
+    el('rows').replaceChildren(
+      ...(pending ? [createPendingRow(activeId)] : []),
+      ...visible.flatMap(req => createRequestRows({...req, reasoning: reasoning.get(req.id)}))
+    );
     el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
       : `${visible.length ? `${start + 1}-${start + visible.length}` : 0} of ${counts[activeFilter]} (${active.label.toLowerCase()}) · click row for raw values`;
     const empty = el('empty');
-    empty.hidden = visible.length > 0;
+    empty.hidden = pending || visible.length > 0;
     if (!empty.hidden) {
       empty.replaceChildren(
         icon('inbox'),

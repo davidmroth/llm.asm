@@ -208,7 +208,9 @@ Use an opaque ID, never a secret. Omit it or send `null` for numeric labels.
 Numeric request IDs still identify individual jobs for cancellation.
 
 It polls `/dashboard/data` every two seconds and shows the last 1,000 finished
-jobs, loading 12 rows per page on demand. `/dashboard/data?page=1&filter=all`
+jobs, loading 12 rows per page on demand. The latest All page also shows the
+active generation as a placeholder row until its completed metrics are available;
+it is not included in the finished-job counts. `/dashboard/data?page=1&filter=all`
 starts with the newest page. Filters (`all`, `hits`, `cold`, `tools`, `issues`)
 apply before pagination. `history` and `view.requests` contain only that page;
 charts and filter counts use the full retained window. Both routes use the same
