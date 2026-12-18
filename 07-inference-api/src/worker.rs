@@ -125,7 +125,7 @@ fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
 
 pub struct Worker {
     disk: Option<crate::disk::Store>,
-    encoder: Option<Child>,
+    encoder: Option<Command>,
     cache: bool,
     discovery: Option<Discovery>,
     command: Vec<OsString>,
@@ -197,10 +197,7 @@ impl Worker {
         }
         Ok(Self {
             disk,
-            encoder: match profile {
-                crate::qwen::Qwen => crate::vision::start()?,
-                _ => None,
-            },
+            encoder: crate::vision::command(profile)?,
             cache,
             discovery,
             command,
@@ -213,26 +210,13 @@ impl Worker {
 
 impl Backend for Worker {
     async fn exited(&mut self) -> io::Error {
-        let (name, result) = if let Some(child) = &mut self.encoder {
-            tokio::select! {
-                status = child.wait() => ("vision encoder", status),
-                status = self.process.wait() => ("worker", status),
-            }
-        } else {
-            ("worker", self.process.wait().await)
-        };
-        match result {
-            Ok(status) => io::Error::other(format!("{name} exited: {status}")),
+        match self.process.wait().await {
+            Ok(status) => io::Error::other(format!("worker exited: {status}")),
             Err(e) => e,
         }
     }
 
     async fn recover(&mut self) -> io::Result<()> {
-        if let Some(mut child) = self.encoder.take()
-            && child.try_wait()?.is_none()
-        {
-            child.kill().await?;
-        }
         if self.process.try_wait()?.is_none() {
             self.process.kill().await?;
         }
@@ -251,7 +235,14 @@ impl Backend for Worker {
                 .encoder
                 .as_mut()
                 .ok_or_else(|| io::Error::other("missing encoder"))?;
-            crate::vision::encode(encoder, &job.images).await?
+            match crate::vision::encode(encoder, &job.images, self.profile).await {
+                Ok(frame) => frame,
+                Err(error) => {
+                    eprintln!("vision encoder failed: {error}");
+                    job.emit(Event::Error(502, "vision encoder failed")).await;
+                    return Ok(());
+                }
+            }
         } else {
             Vec::new()
         };

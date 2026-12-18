@@ -36,6 +36,33 @@ Other configurations compute frequencies from the model parameters.
 Rebuild the worker to pick up these embedded PTX changes; no weight
 re-export or API configuration change is needed.
 
+### Flash Next vision (262K and 512K)
+
+From this directory, with `M` the absolute Flash Next `.asmbin` path and
+`CHECKPOINT` the original Qwen3.8-Flash-Next safetensors directory:
+
+```sh
+engine=../06a-qwen3.8-flash-next-cuda
+make -C "$engine" vision worker
+python3 "$engine/export_flash_next.py" --vision-only --model-dir "$CHECKPOINT" --out "$M"
+export FLASH_NEXT_VISION_BIN="$PWD/$engine/build/flash-next-vision"
+export FLASH_NEXT_VISION_WEIGHTS="$M.vision.bin"
+```
+
+Start the API normally with `--q2-gguf` or `--q2-gguf-512k`. Leave both
+variables unset for text-only mode. Flash Next needs its own encoder and
+weights, not Qwen4's. Check `/v1/models` for `input_modalities: ["text","image"]`.
+The deployment script packages the encoder; persist both exports in the launcher
+to opt in. Use an unquoted path ending in `/flash-next-vision` for automatic
+release path updates.
+
+On shared GPUs, `VISION_CUDA_VISIBLE_DEVICES` overrides GPU visibility only
+for the encoder. `VISION_MAX_PIXELS` limits each resized image (65536 to
+16777216, default 16777216). For example, use 2097152 to bound encoder scratch
+memory to about 207 MiB in addition to weights and driver overhead.
+
+### Qwen4 vision
+
 Build the optional NASM/PTX encoder and worker with
 `make -C ../06-qwen4-cuda vision worker` on Linux with the NVIDIA driver.
 No CUDA compiler or cuBLAS is required.
@@ -366,13 +393,15 @@ Backends emit text and a final token count or error via `Job::emit`, check
 The queue handles the retry and delivers validated calls to both HTTP modes.
 
 The Qwen worker uses an inherited Unix socket on stdin/stdout. All words
-are little-endian u32. Startup sends ASCII `Q4W3` and context capacity.
+are little-endian u32. Startup sends ASCII `Q4W4` and context capacity.
 Send output limit (bit 31 disables reuse), then segments (byte count followed by text, or token ID
 with bit 31 set), terminated by zero. For images set limit bits 30 and 31.
 Use control IDs 248053 (vision start), 248056 (image pad, once per merged
 row) and 248054 (vision end). After the terminator send the image count,
 then for each image the merged height and width followed by their product
-in rows of 2048 FP16 values. The persistent encoder receives the weights
+in rows of 2560 FP16 values for Flash Next or 2048 for Qwen4. The API starts
+one encoder per image-bearing generation pass and waits for it to exit before
+decoder prefill. Text-only requests do not load vision weights. The encoder receives the weights
 path as its only argument, then resized width, height and packed RGB8 on
 stdin for each image; stdout returns just those embedding rows.
 Receive input token count (zero rejects).

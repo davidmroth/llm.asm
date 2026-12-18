@@ -2,6 +2,50 @@ use super::*;
 use http_body_util::BodyExt;
 use model::Adapter;
 
+#[test]
+fn flash_next_image_request() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::process::Command;
+
+    // Isolate the model environment from concurrent text-only tests.
+    if std::env::var_os("FLASH_IMAGE_TEST_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::flash_next_image_request"])
+            .env("FLASH_IMAGE_TEST_CHILD", "1")
+            .env("FLASH_NEXT_VISION_BIN", "flash-next-vision")
+            .env("FLASH_NEXT_VISION_WEIGHTS", "flash.vision.bin")
+            .env_remove("QWEN4_VISION_BIN")
+            .env_remove("QWEN4_VISION_WEIGHTS")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(256, 256)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png.into_inner())
+    );
+    let request = serde_json::from_value(json!({
+        "model":"qwen3.8-flash-next",
+        "messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":url}},
+            {"type":"text","text":"Describe this."}
+        ]}]
+    }))
+    .unwrap();
+    assert!(!qwen::Qwen.vision());
+    for profile in [qwen::Profile::FlashNext, qwen::Profile::FlashNext512K] {
+        let prepared = profile.prepare(&request, true).unwrap();
+        assert_eq!(prepared.images.len(), 1);
+        let pad = (248056u32 | 0x80000000).to_le_bytes();
+        assert_eq!(prepared.input.windows(4).filter(|w| *w == pad).count(), 64);
+    }
+}
+
 #[tokio::test]
 async fn picker_variants_select_the_advertised_effort() {
     check_picker(qwen::MODEL, &qwen::Qwen, "high", "off").await;
@@ -37,7 +81,11 @@ async fn check_picker(
         if effort == "off" {
             tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
         } else {
-            tokio::spawn(queue.clone().run(ThinkingBackend(true, adapter.flash_next())));
+            tokio::spawn(
+                queue
+                    .clone()
+                    .run(ThinkingBackend(true, adapter.flash_next())),
+            );
         }
         let app = App {
             queue: queue.clone(),
@@ -386,7 +434,9 @@ fn flash_next_tokenizer_parity() {
             let mut no_system = body.clone();
             no_system["messages"].as_array_mut().unwrap().remove(0);
             let request = serde_json::from_value(no_system.clone()).unwrap();
-            let prepared = qwen::Profile::FlashNext512K.prepare(&request, true).unwrap();
+            let prepared = qwen::Profile::FlashNext512K
+                .prepare(&request, true)
+                .unwrap();
             cases.push(json!([no_system, prepared.input]));
             let request = serde_json::from_value(body.clone()).unwrap();
             let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
@@ -510,7 +560,11 @@ fn reasoning_effort_controls_prompt_and_budget() {
         assert_eq!(effort.reasoning_budget(16_384), expected_16k);
         assert_eq!(
             effort.reasoning_budget(32_768),
-            if level == "xhigh" { 24_576 } else { expected_16k }
+            if level == "xhigh" {
+                24_576
+            } else {
+                expected_16k
+            }
         );
         assert_eq!(
             effort.reasoning_budget(256),
@@ -635,7 +689,14 @@ impl scheduler::Backend for ThinkingBackend {
             suffix.push(0x80000000 | 198);
         }
         suffix.push(0);
-        assert!(job.input.ends_with(&suffix.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()));
+        assert!(
+            job.input.ends_with(
+                &suffix
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>()
+            )
+        );
         job.record_token(b"<tool_call>private", tokio::time::Instant::now());
         job.emit(Event::Text("<tool_call>private".into())).await;
         tokio::time::sleep(Duration::from_millis(12)).await;
@@ -745,11 +806,7 @@ async fn tool_call_token_implicitly_closes_thinking_when_tools_enabled() {
         for prior_reasoning in [false, true] {
             for tools_enabled in [true, false] {
                 let queue = Queue::new(1, 4096);
-                tokio::spawn(
-                    queue
-                        .clone()
-                        .run(ImplicitCloseBackend { prior_reasoning }),
-                );
+                tokio::spawn(queue.clone().run(ImplicitCloseBackend { prior_reasoning }));
                 let app = App {
                     queue: queue.clone(),
                     model: qwen::MODEL,

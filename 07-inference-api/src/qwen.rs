@@ -14,6 +14,10 @@ pub enum Profile {
 }
 pub use Profile::Qwen;
 
+fn has_image(content: Option<&Value>) -> bool {
+    matches!(content, Some(Value::Array(parts)) if parts.iter().any(|part| part["type"] == "image_url"))
+}
+
 fn trimmed(content: Option<&Value>) -> Result<String, &'static str> {
     match content {
         None => Ok(String::new()),
@@ -51,6 +55,15 @@ fn spaced_json(value: &Value) -> String {
 }
 
 impl Profile {
+    pub fn vision_config(self) -> (&'static str, &'static str, usize) {
+        match self {
+            Self::Qwen => ("QWEN4_VISION_BIN", "QWEN4_VISION_WEIGHTS", 2048),
+            Self::FlashNext | Self::FlashNext512K => {
+                ("FLASH_NEXT_VISION_BIN", "FLASH_NEXT_VISION_WEIGHTS", 2560)
+            }
+        }
+    }
+
     pub fn context(self) -> u32 {
         match self {
             Self::FlashNext => 262_144,
@@ -178,9 +191,10 @@ impl Adapter for Profile {
         !matches!(self, Self::Qwen)
     }
     fn vision(&self) -> bool {
-        matches!(self, Self::Qwen)
-            && std::env::var_os("QWEN4_VISION_BIN").is_some()
-            && std::env::var_os("QWEN4_VISION_WEIGHTS").is_some()
+        let (bin, weights, _) = self.vision_config();
+        [bin, weights]
+            .iter()
+            .all(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
     }
     fn reasoning_variants(&self) -> &'static [(&'static str, Effort)] {
         if !matches!(self, Self::Qwen) {
@@ -252,6 +266,7 @@ impl Adapter for Profile {
                     match msg.role.as_str() {
                         "system" | "developer" if i == 0 => system = trimmed(msg.content.as_ref())?,
                         "system" | "developer" => return Err("system message must be first"),
+                        "user" if has_image(msg.content.as_ref()) => last_query = Some(i),
                         "user" => {
                             let text = trimmed(msg.content.as_ref())?;
                             if !(text.starts_with("<tool_response>")
@@ -379,7 +394,13 @@ impl Adapter for Profile {
                                     p.token(198);
                                 }
                                 p.token(248066);
-                                p.text(&format!("\n{}\n", trimmed(content)?));
+                                if has_image(content) {
+                                    p.token(198);
+                                    p.content(content, self.vision())?;
+                                    p.token(198);
+                                } else {
+                                    p.text(&format!("\n{}\n", trimmed(content)?));
+                                }
                                 p.token(248067);
                             }
                             p.end();
@@ -410,7 +431,9 @@ impl Adapter for Profile {
                         p.token(248069);
                     }
                     let history = msg.tool_calls.as_deref().unwrap_or_default();
-                    if flash {
+                    if flash && role == "user" && has_image(msg.content.as_ref()) {
+                        p.content(msg.content.as_ref(), self.vision())?;
+                    } else if flash {
                         let content = trimmed(msg.content.as_ref())?;
                         p.text(&content);
                         if !content.is_empty() && !history.is_empty() {
