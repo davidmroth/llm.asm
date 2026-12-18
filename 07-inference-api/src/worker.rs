@@ -55,16 +55,29 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn observe(&mut self, tokens: Vec<u8>) -> (usize, usize, Vec<usize>) {
+    fn observe(&mut self, tokens: Vec<u8>, miss: bool) -> (usize, usize, Vec<usize>) {
         let mut common = 0;
         let mut forks = Vec::new();
-        for prior in &self.recent {
+        for (i, prior) in self.recent.iter().enumerate() {
             let matched = tokens
                 .chunks_exact(4)
                 .zip(prior.chunks_exact(4))
                 .take_while(|(a, b)| a == b)
                 .count();
             common = common.max(matched);
+            if miss && i + 1 == self.recent.len() {
+                let reason = if matched * 4 < tokens.len().min(prior.len()) {
+                    "token"
+                } else if tokens.len() == prior.len() {
+                    "identical"
+                } else {
+                    "length"
+                };
+                eprintln!(
+                    "prefix_miss previous_tokens={} common_tokens={matched} divergence={reason}",
+                    prior.len() / 4
+                );
+            }
             if matched * 4 < tokens.len().min(prior.len()) {
                 forks.push(matched);
             }
@@ -111,16 +124,19 @@ fn sampling_respects_nucleus_temperature_and_seed() {
 fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
     let mut history = Discovery::default();
     let original = vec![0; 520 * 4];
-    assert_eq!(history.observe(original.clone()), (0, 0, vec![]));
-    history.observe(vec![1; 520 * 4]);
+    assert_eq!(history.observe(original.clone(), true), (0, 0, vec![]));
+    history.observe(vec![1; 520 * 4], true);
     let mut branch = original.clone();
     branch[512 * 4 + 3] = 1;
-    assert_eq!(history.observe(branch), (512, 512, vec![512, 0]));
+    assert_eq!(history.observe(branch, false), (512, 512, vec![512, 0]));
     for _ in 0..16 {
-        history.observe(vec![1; 520 * 4]);
+        history.observe(vec![1; 520 * 4], false);
     }
-    assert_eq!(history.observe(original).0, 0);
-    assert_eq!(history.observe(vec![0; 519 * 4]), (519, 256, vec![0; 15]));
+    assert_eq!(history.observe(original, true).0, 0);
+    assert_eq!(
+        history.observe(vec![0; 519 * 4], true),
+        (519, 256, vec![0; 15])
+    );
 }
 
 pub struct Worker {
@@ -280,7 +296,8 @@ impl Backend for Worker {
                 if self.disk.is_some() {
                     disk_tokens.clone_from(&tokens);
                 }
-                let (common, boundary, branches) = history.observe(tokens);
+                let (common, boundary, branches) =
+                    history.observe(tokens, cached == 0 && self.cache);
                 let extra = boundary.saturating_sub(cached as usize);
                 eprintln!(
                     "prefix_discovery input={prompt} cached={cached} common={common} boundary={boundary} extra={extra} forks={branches:?}"

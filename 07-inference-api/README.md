@@ -175,9 +175,16 @@ arguments and authorize calls in the client; the server never executes them.
 Append the assistant message and a tool message with the matching
 `tool_call_id` and result for each call. Tool formatting is experimental,
 not schema-constrained. Streaming buffers tool calls until complete.
-Native Qwen parameter tags produce string arguments; JSON calls preserve types.
+Both profiles sort tool declarations by name for stable prompt prefixes and
+render parallel results in call order. Native XML parameters with explicit
+`integer`, `number`, `boolean`, `object`, `array` or `null` property types
+must contain matching JSON. Strings and unspecified types stay literal.
+JSON calls preserve types. Balanced parameter examples inside source text
+are preserved. Whitespace around names and `<parameter name="key">` are
+accepted in native function calls, but duplicate keys,
+incomplete values and undeclared calls are rejected.
 Flash Next combines the initial system message with native reasoning and
-tool instructions. Consecutive tool results form one user turn in message order.
+tool instructions. Consecutive tool results form one user turn in call order.
 To compare framed token IDs against the native template, install Python
 `tokenizers` and `jinja2` and run from this directory:
 
@@ -298,6 +305,12 @@ to stderr without changing GPU checkpoint selection. Use only with trusted
 clients: the API retains the last 16 accepted worker inputs across clients
 in RAM (up to 32 MiB, cleared on worker restart). No tokens are logged.
 This requires prefix caching and adds socket traffic and comparison time.
+
+On zero worker reuse, `prefix_miss` compares with the immediately preceding
+discovery input (not necessarily the same conversation), before any disk
+restore. `common_tokens` is the zero-based first differing offset for
+`divergence=token`, the shorter length for `length`, or the full length
+for `identical`. No token values or prompt text are included.
 
 `common` is the longest exact token prefix with any retained input.
 `boundary` rounds that overlap down to 256 tokens after reserving eight

@@ -84,7 +84,7 @@ impl Telemetry {
 }
 
 struct ToolOutput {
-    names: Vec<String>,
+    specs: Vec<crate::model::ToolSpec>,
     buffer: String,
     in_call: bool,
     previous: Option<(u32, u32)>,
@@ -143,7 +143,7 @@ impl Job {
     }
     pub fn invalid_prefix(&self) -> bool {
         self.tools.as_ref().is_some_and(|tools| {
-            tools.in_call && self.adapter.invalid_prefix(&tools.buffer, &tools.names)
+            tools.in_call && self.adapter.invalid_prefix(&tools.buffer, &tools.specs)
         })
     }
     pub fn cancelled(&self) -> bool {
@@ -221,7 +221,7 @@ impl Job {
                 let (prev_prompt, prev_generated) = tools.previous.unwrap_or_default();
                 let output = match self.adapter.parse_calls(
                     &tools.buffer,
-                    &tools.names,
+                    &tools.specs,
                     self.entry.id,
                     length,
                 ) {
@@ -239,7 +239,8 @@ impl Job {
                             && tools.previous.is_none()
                             && generated < self.limit
                             && let Some(prefix) =
-                                self.adapter.correction(&mut self.input, &tools.names, reason)
+                                self.adapter
+                                    .correction(&mut self.input, &tools.specs, reason)
                         {
                             tools.buffer = prefix;
                             tools.in_call = true;
@@ -453,7 +454,7 @@ impl Queue {
                 thinking: None,
                 input,
                 limit,
-                names: vec![],
+                tools: vec![],
             },
             &crate::model::PlainText,
             None,
@@ -472,7 +473,7 @@ impl Queue {
             thinking,
             input,
             limit,
-            names,
+            tools: specs,
         } = prepared;
         let mut s = self.state.lock().unwrap();
         let queued_bytes =
@@ -509,8 +510,8 @@ impl Queue {
                 ..Telemetry::default()
             },
             anchor_reports: Vec::new(),
-            tools: (!names.is_empty()).then_some(ToolOutput {
-                names,
+            tools: (!specs.is_empty()).then_some(ToolOutput {
+                specs,
                 buffer: String::new(),
                 in_call: false,
                 previous: None,

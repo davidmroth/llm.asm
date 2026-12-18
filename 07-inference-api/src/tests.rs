@@ -421,15 +421,25 @@ fn flash_next_tokenizer_parity() {
                 {"role":"user","content":"Why?"}
             ]);
             if tools {
-                body["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+                body["tools"] = json!([
+                    {"type":"function","function":{"name":"lookup","parameters":{"type":"object",
+                        "properties":{"key":{"type":"integer"},"flags":{"type":"array"}}}}},
+                    {"type":"function","function":{"name":"write","description":"Write UTF-8 text"}}
+                ]);
                 body["messages"].as_array_mut().unwrap().extend([
-                    json!({"role":"assistant","content":"","reasoning_content":"Inspect","tool_calls":[
-                        {"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"key\":1}"}},
-                        {"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}
+                    json!({"role":"assistant","content":"Checking.","reasoning_content":"Inspect","tool_calls":[
+                        {"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"key\":1,\"flags\":[true,false]}"}},
+                        {"id":"b","type":"function","function":{"name":"write","arguments":"{\"text\":\"type X = Map<string, number>;\\n// café\"}"}}
                     ]}),
                     json!({"role":"tool","tool_call_id":"a","content":"first"}),
                     json!({"role":"tool","tool_call_id":"b","content":"second"}),
                 ]);
+                let mut reordered = body.clone();
+                reordered["tools"].as_array_mut().unwrap().reverse();
+                reordered["messages"].as_array_mut().unwrap()[5..].reverse();
+                let request = serde_json::from_value(reordered).unwrap();
+                let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
+                cases.push(json!([body, prepared.input]));
             }
             let mut no_system = body.clone();
             no_system["messages"].as_array_mut().unwrap().remove(0);
@@ -1008,6 +1018,72 @@ async fn plain_chat_does_not_require_qwen_framing() {
         "Mock response"
     );
 }
+fn spec(name: &str) -> model::ToolSpec {
+    model::ToolSpec {
+        name: name.into(),
+        types: Default::default(),
+    }
+}
+
+#[test]
+fn native_arguments_preserve_code_and_follow_declared_types() {
+    let request = serde_json::from_value(json!({
+        "model":"test", "messages":[{"role":"user","content":"edit"}],
+        "tools":[{"type":"function","function":{"name":"write","parameters":{"properties":{
+            "code":{"type":"string"}, "count":{"type":"integer"}, "force":{"type":"boolean"},
+            "options":{"type":"object"}, "lines":{"type":"array"}, "literal":{"type":"string"}
+        }}}}]
+    }))
+    .unwrap();
+    let code =
+        "type X = Map<string, 'flee'>;\n// literal </parameter> here\n<parameter=x>25</parameter>";
+    let call = format!(
+        "<tool_call><function= write >\n<parameter= code >\n{code}\n</parameter>\
+        <parameter=count>2</parameter><parameter=force>false</parameter>\
+        <parameter=options>{{\"a\":1}}</parameter><parameter=lines>[1,2]</parameter>\
+        <parameter=literal>true</parameter></function></tool_call>"
+    );
+    for profile in [qwen::Qwen, qwen::Profile::FlashNext] {
+        let tools = profile.prepare(&request, true).unwrap().tools;
+        let parse = |s: &str| profile.parse_calls(s, &tools, 1, false);
+        let calls = parse(&call).unwrap().unwrap();
+        let alternate = call.replace("<parameter=count>", "<parameter name=\"count\">");
+        assert_eq!(parse(&alternate).unwrap().unwrap(), calls);
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            args,
+            json!({"code":code,"count":2,"force":false,"options":{"a":1},"lines":[1,2],"literal":"true"})
+        );
+        assert!(parse(&call.replace(">2</parameter>", ">2.5</parameter>")).is_err());
+        assert!(parse(&call.replace("literal>", "count>")).is_err());
+        assert!(parse(&call.replace("</function>", "")).is_err());
+    }
+}
+
+#[test]
+fn stable_parallel_tool_history() {
+    let mut request: model::Request = serde_json::from_value(json!({
+        "model":"test","tools":[{"type":"function","function":{"name":"z"}},{"type":"function","function":{"name":"a"}}],
+        "messages":[{"role":"user","content":"run"},{"role":"assistant","content":"","tool_calls":[
+            {"id":"z","type":"function","function":{"name":"z","arguments":"{}"}},
+            {"id":"a","type":"function","function":{"name":"a","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"z","content":"first"},
+            {"role":"tool","tool_call_id":"a","content":"second"}]
+    })).unwrap();
+    for profile in [qwen::Qwen, qwen::Profile::FlashNext] {
+        let before = profile.prepare(&request, true).unwrap().input;
+        request.tools.as_mut().unwrap().reverse();
+        request.messages.as_mut().unwrap().swap(2, 3);
+        let after = profile.prepare(&request, true).unwrap().input;
+        assert_eq!(before, after);
+        assert!(
+            before.windows(5).rposition(|w| w == b"first").unwrap()
+                < before.windows(6).rposition(|w| w == b"second").unwrap()
+        );
+    }
+}
+
 #[test]
 fn preserve_blank_lines() {
     for expected in ["\nhello\n", "hello", "  hi  ", "\n\n", ""] {
@@ -1016,7 +1092,7 @@ fn preserve_blank_lines() {
                 "<tool_call><function=write><parameter=text>{nl}{expected}{nl}</parameter></function></tool_call>"
             );
             let calls = qwen::Qwen
-                .parse_calls(&text, &["write".into()], 1, false)
+                .parse_calls(&text, &[spec("write")], 1, false)
                 .unwrap()
                 .unwrap();
             let args: Value =
@@ -1033,7 +1109,7 @@ fn native_calls_after_prose() {
     let calls = qwen::Qwen
         .parse_calls(
             &format!("Reading.{tag}{tag}"),
-            &["read_file".into()],
+            &[spec("read_file")],
             1,
             false,
         )
@@ -1048,7 +1124,7 @@ fn native_calls_after_prose() {
 
 #[test]
 fn tool_output_must_be_complete_and_declared() {
-    let names = ["lookup".to_string()];
+    let names = [spec("lookup")];
     let call = r#"<tool_call>{"name":"lookup","arguments":{"lake":"Alder"}}"#;
     let parse = |s: &str| qwen::Qwen.parse_calls(s, &names, 4, false);
     let calls = parse(&format!("<tool_call>{call}")).unwrap().unwrap();

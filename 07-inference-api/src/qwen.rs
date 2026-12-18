@@ -1,4 +1,4 @@
-use crate::model::{Adapter, Effort, Prepared, Request, TokenKind};
+use crate::model::{Adapter, Effort, Prepared, Request, TokenKind, ToolSpec};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -248,7 +248,7 @@ impl Adapter for Profile {
             return Err("invalid max_tokens");
         }
         let mut p = Prompt::default();
-        let mut names = vec![];
+        let mut specs = vec![];
         if chat {
             let messages = request.messages.as_deref().ok_or("messages required")?;
             if messages.is_empty() || request.prompt.is_some() {
@@ -310,7 +310,9 @@ impl Adapter for Profile {
                 } else {
                     p.text("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
                 }
-                for tool in tools {
+                let mut ordered: Vec<_> = tools.iter().collect();
+                ordered.sort_by_key(|tool| tool.function["name"].as_str());
+                for tool in ordered {
                     let name = tool.function["name"]
                         .as_str()
                         .ok_or("missing function name")?;
@@ -323,10 +325,26 @@ impl Adapter for Profile {
                     {
                         return Err("invalid function tool");
                     }
-                    if names.iter().any(|n| n == name) {
+                    if specs.last().is_some_and(|s: &ToolSpec| s.name == name) {
                         return Err("duplicate function name");
                     }
-                    names.push(name.to_owned());
+                    let types = tool.function["parameters"]["properties"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(key, schema)| {
+                            let kind = schema["type"].as_str()?;
+                            matches!(
+                                kind,
+                                "integer" | "number" | "boolean" | "array" | "object" | "null"
+                            )
+                            .then(|| (key.clone(), kind.to_owned()))
+                        })
+                        .collect();
+                    specs.push(ToolSpec {
+                        name: name.to_owned(),
+                        types,
+                    });
                     if flash {
                         p.text(&format!(
                             "{{\"type\": \"function\", \"function\": {}}}",
@@ -387,6 +405,7 @@ impl Adapter for Profile {
                     let index = calls.remove(id).ok_or("unknown tool_call_id")?;
                     results.push((index, msg.content.as_ref()));
                     if calls.is_empty() {
+                        results.sort_unstable_by_key(|r| r.0);
                         if flash {
                             p.start("user");
                             for (j, (_, content)) in results.drain(..).enumerate() {
@@ -406,7 +425,6 @@ impl Adapter for Profile {
                             p.end();
                             continue;
                         }
-                        results.sort_unstable_by_key(|r| r.0);
                         for (_, content) in results.drain(..) {
                             p.start("tool");
                             p.content(content, self.vision())?;
@@ -520,12 +538,13 @@ impl Adapter for Profile {
             images: p.1,
             thinking: chat.then_some(effort),
             input: p.0,
-            names,
+            tools: specs,
             limit,
         })
     }
 
-    fn correction(&self, input: &mut Vec<u8>, names: &[String], reason: &str) -> Option<String> {
+    fn correction(&self, input: &mut Vec<u8>, tools: &[ToolSpec], reason: &str) -> Option<String> {
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
         let mut suffix = Prompt::default();
         suffix.end();
         suffix.start("user");
@@ -542,7 +561,7 @@ impl Adapter for Profile {
             suffix.token(248069);
         }
         suffix.token(248058);
-        let prefix = if let [name] = names {
+        let prefix = if let [name] = names.as_slice() {
             format!("\n<function={name}>\n")
         } else {
             "\n<function=".to_owned()
@@ -568,7 +587,7 @@ impl Adapter for Profile {
         })
     }
 
-    fn invalid_prefix(&self, text: &str, names: &[String]) -> bool {
+    fn invalid_prefix(&self, text: &str, tools: &[ToolSpec]) -> bool {
         let Some(body) = text.strip_prefix("<tool_call>") else {
             return false;
         };
@@ -576,19 +595,19 @@ impl Adapter for Profile {
             return false;
         };
         match name.split_once('>') {
-            Some((name, _)) => !names.iter().any(|n| n == name),
-            None => !names.iter().any(|n| n.starts_with(name)),
+            Some((name, _)) => !tools.iter().any(|t| t.name == name.trim()),
+            None => !tools.iter().any(|t| t.name.starts_with(name.trim())),
         }
     }
 
     fn parse_calls(
         &self,
         text: &str,
-        names: &[String],
+        tools: &[ToolSpec],
         id: u64,
         length: bool,
     ) -> Result<Option<Vec<Value>>, &'static str> {
-        if !names.is_empty() && text.starts_with('{') {
+        if !tools.is_empty() && text.starts_with('{') {
             if let Ok(value) = serde_json::from_str::<Value>(text)
                 && value.get("name").is_some()
                 && value.get("arguments").is_some()
@@ -597,10 +616,10 @@ impl Adapter for Profile {
             }
             return Ok(None);
         }
-        if self.invalid_prefix(text, names) {
+        if self.invalid_prefix(text, tools) {
             return Err("undeclared function name");
         }
-        let Some(start) = text.find("<tool_call>").filter(|_| !names.is_empty()) else {
+        let Some(start) = text.find("<tool_call>").filter(|_| !tools.is_empty()) else {
             return Ok(None);
         };
         let mut rest = text[start..].trim_end();
@@ -617,7 +636,7 @@ impl Adapter for Profile {
                 .trim_start();
             let body = body.strip_prefix("<tool_call>").unwrap_or(body);
             let (call, tail) = if let Some(native) = body.trim_start().strip_prefix("<function=") {
-                native_call(native)?
+                native_call(native, tools)?
             } else {
                 let mut parser = serde_json::Deserializer::from_str(body).into_iter::<Value>();
                 let call = parser
@@ -634,7 +653,7 @@ impl Adapter for Profile {
                     .ok_or("malformed tool call")?
             };
             let name = call["name"].as_str().ok_or("missing tool name")?;
-            if !names.iter().any(|n| n == name) || !call["arguments"].is_object() {
+            if !tools.iter().any(|t| t.name == name) || !call["arguments"].is_object() {
                 return Err("undeclared tool or invalid arguments");
             }
             calls.push(
@@ -647,14 +666,64 @@ impl Adapter for Profile {
     }
 }
 
-fn native_call(body: &str) -> Result<(Value, &str), &'static str> {
+fn parameter_start(text: &str) -> Option<(&str, &str)> {
+    if let Some(param) = text.strip_prefix("<parameter=") {
+        return param.split_once('>');
+    }
+    text.strip_prefix("<parameter name=\"")?.split_once("\">")
+}
+
+fn parameter_body(text: &str) -> Result<(&str, &str), &'static str> {
+    // Code and documentation can themselves contain complete parameter examples.
+    let mut depth = 0;
+    for (i, _) in text.match_indices('<') {
+        let tag = &text[i..];
+        if tag.starts_with("<parameter=") || tag.starts_with("<parameter name=\"") {
+            depth += 1;
+        } else if let Some(after) = tag.strip_prefix("</parameter>") {
+            if depth > 0 {
+                depth -= 1;
+                continue;
+            }
+            let next = after.trim_start();
+            if parameter_start(next).is_some() || next.starts_with("</function>") {
+                return Ok((&text[..i], after));
+            }
+        }
+    }
+    Err("missing parameter end")
+}
+
+fn argument(value: &str, kind: Option<&String>) -> Result<Value, &'static str> {
+    let Some(kind) = kind else {
+        return Ok(Value::String(value.to_owned()));
+    };
+    let parsed: Value = serde_json::from_str(value).map_err(|_| "invalid typed tool argument")?;
+    let valid = match kind.as_str() {
+        "integer" => parsed.is_i64() || parsed.is_u64(),
+        "number" => parsed.is_number(),
+        "boolean" => parsed.is_boolean(),
+        "object" => parsed.is_object(),
+        "array" => parsed.is_array(),
+        "null" => parsed.is_null(),
+        _ => false,
+    };
+    valid
+        .then_some(parsed)
+        .ok_or("incorrect tool argument type")
+}
+
+fn native_call<'a>(body: &'a str, tools: &[ToolSpec]) -> Result<(Value, &'a str), &'static str> {
     let (name, mut rest) = body.split_once('>').ok_or("invalid function tag")?;
+    let name = name.trim();
+    let spec = tools
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or("undeclared function name")?;
     let mut args = serde_json::Map::new();
-    while let Some(param) = rest.trim_start().strip_prefix("<parameter=") {
-        let (key, value) = param.split_once('>').ok_or("invalid parameter tag")?;
-        let (value, next) = value
-            .split_once("</parameter>")
-            .ok_or("missing parameter end")?;
+    while let Some((key, value)) = parameter_start(rest.trim_start()) {
+        let key = key.trim();
+        let (value, next) = parameter_body(value)?;
         let value = value
             .strip_prefix("\r\n")
             .or_else(|| value.strip_prefix('\n'))
@@ -664,9 +733,10 @@ fn native_call(body: &str) -> Result<(Value, &str), &'static str> {
             .or_else(|| value.strip_suffix('\n'))
             .unwrap_or(value);
         if key.is_empty()
-            || key.contains('<')
-            || value.contains("<parameter=")
-            || args.insert(key.to_owned(), json!(value)).is_some()
+            || key.contains(['<', '>', '\n', '\r'])
+            || args
+                .insert(key.to_owned(), argument(value, spec.types.get(key))?)
+                .is_some()
         {
             return Err("invalid or duplicate parameter");
         }

@@ -31,20 +31,25 @@ pub trait Adapter: Sync {
     fn classify_token(&self, _bytes: &[u8]) -> TokenKind {
         TokenKind::Text
     }
-    fn invalid_prefix(&self, _text: &str, _names: &[String]) -> bool {
+    fn invalid_prefix(&self, _text: &str, _tools: &[ToolSpec]) -> bool {
         false
     }
     fn prepare(&self, request: &Request, chat: bool) -> Result<Prepared, &'static str>;
     fn pending_call(&self, _text: &str) -> Option<(usize, bool)> {
         None
     }
-    fn correction(&self, _input: &mut Vec<u8>, _names: &[String], _reason: &str) -> Option<String> {
+    fn correction(
+        &self,
+        _input: &mut Vec<u8>,
+        _tools: &[ToolSpec],
+        _reason: &str,
+    ) -> Option<String> {
         None
     }
     fn parse_calls(
         &self,
         _text: &str,
-        _names: &[String],
+        _tools: &[ToolSpec],
         _id: u64,
         _length: bool,
     ) -> Result<Option<Vec<Value>>, &'static str> {
@@ -97,7 +102,7 @@ impl Adapter for PlainText {
             thinking: None,
             input,
             limit,
-            names: vec![],
+            tools: vec![],
         })
     }
 }
@@ -239,6 +244,11 @@ pub struct Tool {
     pub function: Value,
 }
 
+pub struct ToolSpec {
+    pub name: String,
+    pub types: std::collections::HashMap<String, String>,
+}
+
 pub struct Sampling {
     pub temperature: f64,
     pub top_p: f64,
@@ -251,6 +261,6 @@ pub struct Prepared {
     pub images: Vec<image::RgbImage>,
     pub thinking: Option<Effort>,
     pub input: Vec<u8>,
-    pub names: Vec<String>,
+    pub tools: Vec<ToolSpec>,
     pub limit: u32,
 }
