@@ -214,6 +214,11 @@ fn_dn_wy_recur:     resq 1
 fn_expand_q2:       resq 1
 %endif
 handles_end:
+%ifdef MODEL_Q2_GGUF
+q2_graph_peer:      resq 1
+q2_graph_head:      resq 1
+q2_capturing:       resq 1
+%endif
 %ifdef MODEL_DUAL_GPU
 global g_dual_gpu
 g_dual_gpu:         resq 1
@@ -470,8 +475,7 @@ engine_load_kernels:
 %ifdef MODEL_Q2_GGUF
 extern g_q2_device
 ; edi = layer, rsi = selected IDs for decode or NULL for batched prefill.
-expand_q2_layer:
-    sub     rsp, 8
+q2_layer_base:
     mov     eax, edi
     mov     rcx, [rel g_q2_device]
     cmp     eax, Q2_LAYERS / 2
@@ -481,6 +485,11 @@ expand_q2_layer:
 .local:
     imul    rax, Q2_LAYER_BYTES
     add     rax, rcx
+    ret
+
+expand_q2_layer:
+    sub     rsp, 8
+    call    q2_layer_base
     mov     [rel g_kargs], rax
     mov     [rel g_kargs + 8], rsi
     call    expert_cache_gate_up_ptrs
@@ -515,6 +524,24 @@ expand_q2_layer:
 ; CUDA Graphs onto g_stream.
 ; ----------------------------------------------------------------------------
 engine_capture_graphs:
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .standard
+    ; End each capture before switch_device synchronizes the current stream.
+    sub     rsp, 8
+    mov     byte [rel q2_capturing], 1
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_begin
+    mov     edi, 1
+    call    record_forward_pass
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_end_instantiate
+    mov     [rel q2_graph_head], rax
+    mov     byte [rel q2_capturing], 0
+    add     rsp, 8
+    ret
+.standard:
+%endif
     cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
     je      .capture
     ret

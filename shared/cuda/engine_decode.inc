@@ -8,6 +8,21 @@
 ; Records all hybrid MoE layers (and optional final_hc + lm_head + argmax)
 ; onto g_stream for CUDA Graph capture. Zero host/device syncs.
 ; ----------------------------------------------------------------------------
+%ifdef MODEL_Q2_GGUF
+extern peer_decode, cuMemcpyDtoDAsync_v2
+%macro COPY_RESIDUAL 2
+    mov     rdi, [rel %1]
+    mov     rsi, [rel %2]
+    mov     edx, [rel g_cfg_hc_d]
+    shl     rdx, 2
+    mov     rcx, [rel g_stream]
+    call    cuMemcpyDtoDAsync_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_copy_label]
+    call    cuda_check_or_die
+%endmacro
+peer_copy_label: db "decode residual transfer", 0
+%endif
 record_forward_pass:
 record_qwen4_pass:
     push    rbx
@@ -26,7 +41,24 @@ record_qwen4_pass:
 .layer_lp:
     cmp     ebp, [rel g_cfg_nlayers]
     jge     .final_head
+%ifdef MODEL_Q2_GGUF
+    cmp     byte [rel q2_capturing], 0
+    je      .normal_device
+    cmp     ebp, [rel split_layer]
+    jne     .device_ready
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_end_instantiate
+    mov     [rel g_graph_decode], rax
+    lea     rdi, [rel peer_rt]
+    call    switch_device
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_begin
+    COPY_RESIDUAL g_d_h, peer_decode
+    jmp     .device_ready
+.normal_device:
+%endif
     SELECT_LAYER_DEVICE
+.device_ready:
 
     ; r12 = &layer_descs[L]
     mov     eax, ebp
@@ -437,7 +469,11 @@ record_qwen4_pass:
     mov     rdi, [rel fn_qsa_topk]
     mov     esi, 1
     mov     edx, 1
+%ifdef MODEL_Q2_GGUF
+    mov     ecx, 1024
+%else
     mov     ecx, 256
+%endif
     mov     r8d, 1
     mov     r9d, 4
     call    dispatch_kernel
@@ -645,14 +681,16 @@ record_qwen4_pass:
     cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
     jne     .gu_ready
     mov     edi, ebp
-    mov     rsi, r13
-    call    expand_q2_layer
+    call    q2_layer_base
+    xor     ecx, ecx            ; null scale plane selects inline Q2 blocks
+    jmp     .gu_ptrs
 .gu_ready:
 %endif
 
     ; Batched Top-K gate_up + SiLU -> g_d_moe_act
     mov     rdi, r12
     call    expert_cache_gate_up_ptrs
+.gu_ptrs:
     mov     [rel g_kargs + 0], rax
     mov     [rel g_kargs + 8], rcx
     mov     rax, [rel g_d_xq]
@@ -687,8 +725,19 @@ record_qwen4_pass:
     call    run_quant_q8
 
     ; Batched Top-K down_proj weighted sum -> g_d_y
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .standard_down
+    mov     edi, ebp
+    call    q2_layer_base
+    add     rax, 2 * Q2_PLANE_BYTES
+    xor     ecx, ecx
+    jmp     .down_ptrs
+.standard_down:
+%endif
     mov     rdi, r12
     call    expert_cache_down_ptrs
+.down_ptrs:
     mov     [rel g_kargs + 0], rax
     mov     [rel g_kargs + 8], rcx
     mov     rax, [rel g_d_moe_xq]
@@ -779,7 +828,21 @@ record_qwen4_pass:
     jmp     .layer_lp
 
 .final_head:
+%ifdef MODEL_Q2_GGUF
+    cmp     byte [rel q2_capturing], 0
+    je      .normal_head
+    COPY_RESIDUAL peer_decode, g_d_h
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_end_instantiate
+    mov     [rel q2_graph_peer], rax
     RESTORE_PRIMARY
+    mov     rdi, [rel g_stream]
+    call    cuda_graph_begin
+    jmp     .head_ready
+.normal_head:
+%endif
+    RESTORE_PRIMARY
+.head_ready:
     cmp     dword [rsp + 0], 0
     je      .rec_done
 
@@ -876,6 +939,24 @@ qwen4_forward_token:
     call    cuda_htod_async
 
     ; 4. Execute all layers (CUDA Graph when resident, direct launch when host-cached)
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .standard_pass
+    mov     rdi, [rel g_graph_decode]
+    mov     rsi, [rel g_stream]
+    call    cuda_graph_launch
+    lea     rdi, [rel peer_rt]
+    call    switch_device
+    mov     rdi, [rel q2_graph_peer]
+    mov     rsi, [rel g_stream]
+    call    cuda_graph_launch
+    RESTORE_PRIMARY
+    cmp     dword [rsp + 8], 0
+    je      .post_pass
+    mov     rdi, [rel q2_graph_head]
+    jmp     .do_launch
+.standard_pass:
+%endif
     cmp     dword [rel g_expert_cache_mode], EXPERT_RESIDENT_SLAB
     jne     .direct_pass
     mov     rdi, [rel g_graph_prefill]

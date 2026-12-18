@@ -131,15 +131,14 @@ def test_q2_expert_expansion():
                                    [511, 33, 34, 0]], dtype=np.uint32))
     kernel = get_fn(mod_moe, "expand_q2_experts")
     try:
+        null = ctypes.c_uint64(0)
+        random = np.random.default_rng(42)
         for expert in ids.tolist():
             for proj in range(3):
-                raw = np.arange(18, dtype=np.uint8) * 13 + (expert % 13 + proj)
-                raw[:2] = np.array([(-1)**proj * (expert + 1)], dtype="<f2").view(np.uint8)
-                for block in (0, blocks - 1):
-                    offset = ((proj * 512 + expert) * blocks + block) * 18
-                    ptr = ctypes.c_uint64(src.value + offset)
-                    assert lib.cuMemcpyHtoD_v2(ptr, raw.ctypes.data_as(ctypes.c_void_p), 18) == 0
-        null = ctypes.c_uint64(0)
+                raw = random.integers(0, 256, (blocks, 18), dtype=np.uint8)
+                raw[:, :2] = random.uniform(-0.1, 0.1, blocks).astype("<f2").view(np.uint8).reshape(-1, 2)
+                ptr = ctypes.c_uint64(src.value + (proj * 512 + expert) * blocks * 18)
+                assert lib.cuMemcpyHtoD_v2(ptr, raw.ctypes.data_as(ctypes.c_void_p), raw.nbytes) == 0
         for index, table, count in ((selected, null, len(ids)), (null, tasks, 4), (null, null, 512)):
             assert lib.cuMemsetD8_v2(dst, 0, 3 * plane * 32) == 0
             assert lib.cuMemsetD8_v2(scales, 0, 3 * plane * 4) == 0
@@ -157,9 +156,53 @@ def test_q2_expert_expansion():
                         scale = download(ctypes.c_uint64(scales.value + j * 4), 4, np.uint8)
                         np.testing.assert_array_equal(got, expected)
                         np.testing.assert_array_equal(scale, np.tile(raw[:2], 2))
+        # Compare direct GGUF reads against the expanded Q4 reference, bit for bit.
+        xq = alloc_upload(random.integers(-127, 128, 2560, dtype=np.int8))
+        meta = alloc_upload(random.uniform(-0.1, 0.1, 160).astype(np.float32))
+        weights = alloc_upload(np.array([0.25, 0.75], np.float32))
+        out = alloc_empty(2560 * 4)
+        try:
+            for down in (False, True):
+                values = []
+                offset = 2 * plane if down else 0
+                for data, scale in [(ctypes.c_uint64(dst.value + offset * 32),
+                                     ctypes.c_uint64(scales.value + offset * 4)),
+                                    (ctypes.c_uint64(src.value + offset * 18), null)]:
+                    args = [data, scale, xq, meta, selected]
+                    if down:
+                        args.extend([weights, out, ctypes.c_uint32(2), ctypes.c_uint32(2560), ctypes.c_uint32(20)])
+                        name, grid, size = "gemv_q4_0_moe_down_dp4a", (640, 1, 1), 2560
+                    else:
+                        args.extend([out, ctypes.c_uint32(640), ctypes.c_uint32(80)])
+                        name, grid, size = "gemv_q4_0_moe_gate_up_dp4a", (160, 2, 1), 1280
+                    launch(get_fn(mod_moe, name), grid, (32, 4, 1), args)
+                    values.append(download(out, size, np.uint32))
+                np.testing.assert_array_equal(*values)
+        finally:
+            free_dptr(xq, meta, weights, out)
     finally:
         free_dptr(src, dst, scales, selected, tasks)
     print("  [PASS] Q2_0 gate/up/down codes and signed scales (selected, bucketed and full)")
+
+
+def test_decode_sparse_selection():
+    random = np.random.default_rng(23)
+    kernel = get_fn(mod_attn, "qsa_topk_groups")
+    for groups, budget in [(513, 512), (24576, 512), (131072, 1024)]:
+        for scores in (random.permutation(groups).astype(np.float32),
+                       random.integers(0, 8, groups).astype(np.float32)):
+            src = alloc_upload(scores)
+            pos = alloc_upload(np.array([4 * groups - 1], np.uint32))
+            dst = alloc_empty(4 * budget)
+            try:
+                for threads in (256, 1024):
+                    launch(kernel, (1, 1, 1), (threads, 1, 1),
+                           [src, dst, pos, ctypes.c_uint32(budget)])
+                    ids = download(dst, budget, np.uint32)
+                    assert len(np.unique(ids)) == budget
+                    np.testing.assert_array_equal(np.sort(scores[ids]), np.sort(scores)[-budget:])
+            finally:
+                free_dptr(src, pos, dst)
 
 
 def test_moe_router_512_top10():
@@ -575,6 +618,7 @@ def test_end_to_end_synthetic_and_tokenizer():
 if __name__ == "__main__":
     print("=== Running Qwen3.8-Flash-Next Kernel & End-to-End Parity Tests ===")
     test_q2_expert_expansion()
+    test_decode_sparse_selection()
     test_moe_router_512_top10()
     test_moe_512_top10_decode_and_prefill()
     test_hc_and_deltanet_flash_next_dims()

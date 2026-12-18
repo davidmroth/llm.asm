@@ -1068,6 +1068,8 @@ QSG_DONE:
 {
     .shared .u32 hist[256];
     .shared .u32 sstate[4]; // [0]=prefix, [1]=mask, [2]=rem, [3]=out_cnt
+    .shared .u32 totals[8];
+    .reg .u32 %threads, %warp, %lane, %step, %partial;
     .reg .pred %p<6>;
     .reg .u32  %tx, %pos, %ngrp, %gbudget, %pass, %shift, %z;
     .reg .u32  %prefix, %mask, %rem, %g, %u, %bucket, %b, %cnt, %hval, %sptr;
@@ -1087,6 +1089,7 @@ QSG_DONE:
 
     mov.u32 %z, 0;
     mov.u32 %tx, %tid.x;
+    mov.u32 %threads, %ntid.x;
     setp.eq.u32 %p1, %tx, 0;
     @%p1 st.shared.u32 [sstate + 0], %z;
     @%p1 st.shared.u32 [sstate + 4], %z;
@@ -1103,7 +1106,8 @@ QTK_PASS:
 
     shl.b32 %bucket, %tx, 2;
     mov.u32 %sptr, hist; add.u32 %sptr, %sptr, %bucket;
-    st.shared.u32 [%sptr], %z;
+    setp.lt.u32 %p4, %tx, 256;
+    @%p4 st.shared.u32 [%sptr], %z;
     bar.sync 0;
 
     ld.shared.u32 %prefix, [sstate + 0];
@@ -1131,27 +1135,53 @@ QTK_HIST_LP:
     atom.shared.add.u32 %dummy, [%sptr], 1;
 
 QTK_HIST_NEXT:
-    add.u32 %g, %g, 256;
+    add.u32 %g, %g, %threads;
     bra QTK_HIST_LP;
 
 QTK_HIST_END:
     bar.sync 0;
 
-    @!%p1 bra QTK_PASS_SYNC;
-    mov.u32 %cnt, 0;
-    mov.u32 %b, 255;
-QTK_FIND_B:
+    // Descending inclusive scan of the 256 bins. Exactly one bin crosses rem.
+    setp.ge.u32 %p4, %tx, 256;
+    @%p4 bra QTK_TOTAL_SYNC;
+    sub.u32 %b, 255, %tx;
     shl.b32 %bucket, %b, 2;
     mov.u32 %sptr, hist; add.u32 %sptr, %sptr, %bucket;
     ld.shared.u32 %hval, [%sptr];
-    add.u32 %cnt, %cnt, %hval;
-    setp.ge.u32 %p4, %cnt, %rem;
-    @%p4 bra QTK_FOUND_B;
-    sub.u32 %b, %b, 1;
-    bra QTK_FIND_B;
-
-QTK_FOUND_B:
+    and.b32 %lane, %tx, 31;
+    shr.u32 %warp, %tx, 5;
+    mov.u32 %cnt, %hval;
+    mov.u32 %step, 1;
+QTK_SCAN:
+    shfl.sync.up.b32 %partial|%p4, %cnt, %step, 0, 0xffffffff;
+    @%p4 add.u32 %cnt, %cnt, %partial;
+    shl.b32 %step, %step, 1;
+    setp.lt.u32 %p4, %step, 32;
+    @%p4 bra QTK_SCAN;
+    mov.u32 %sptr, totals;
+    mad.lo.u32 %sptr, %warp, 4, %sptr;
+    setp.eq.u32 %p4, %lane, 31;
+    @%p4 st.shared.u32 [%sptr], %cnt;
+QTK_TOTAL_SYNC:
+    bar.sync 0;
+    setp.ge.u32 %p4, %tx, 256;
+    @%p4 bra QTK_PASS_SYNC;
+    mov.u32 %step, 0;
+    mov.u32 %sptr, totals;
+QTK_ADD_WARPS:
+    setp.ge.u32 %p4, %step, %warp;
+    @%p4 bra QTK_CHECK;
+    ld.shared.u32 %partial, [%sptr];
+    add.u32 %cnt, %cnt, %partial;
+    add.u32 %sptr, %sptr, 4;
+    add.u32 %step, %step, 1;
+    bra QTK_ADD_WARPS;
+QTK_CHECK:
+    setp.lt.u32 %p4, %cnt, %rem;
+    @%p4 bra QTK_PASS_SYNC;
     sub.u32 %cnt, %cnt, %hval;
+    setp.ge.u32 %p4, %cnt, %rem;
+    @%p4 bra QTK_PASS_SYNC;
     sub.u32 %rem, %rem, %cnt;
     shl.b32 %bucket, %b, %shift;
     or.b32  %prefix, %prefix, %bucket;
@@ -1191,7 +1221,7 @@ QTK_GT_LP:
     st.global.u32 [%addr], %g;
 
 QTK_GT_NEXT:
-    add.u32 %g, %g, 256;
+    add.u32 %g, %g, %threads;
     bra QTK_GT_LP;
 
 QTK_GT_DONE:
@@ -1221,7 +1251,7 @@ QTK_EQ_LP:
     st.global.u32 [%addr], %g;
 
 QTK_EQ_NEXT:
-    add.u32 %g, %g, 256;
+    add.u32 %g, %g, %threads;
     bra QTK_EQ_LP;
 
 QTK_DONE:

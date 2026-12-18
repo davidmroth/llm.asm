@@ -204,8 +204,9 @@ RT_EXP_DONE:
     @%p1 st.shared.f32 [%sptr], %sum;
     bar.sync 0;
 
-    // Thread 0 selects Top-K and normalizes (nexp <= 256, topk <= 8: < 2 us)
-    setp.ne.u32 %p3, %tx, 0;
+    // Warp 0 selects from unnormalized scores, preserving decode FMA order.
+    .reg .u32 %bits, %winner, %candidate;
+    setp.ne.u32 %p3, %warp, 0;
     @%p3 bra RT_DONE;
 
     mov.f32 %wsum, 0f00000000;
@@ -214,8 +215,8 @@ RT_KLP:
     setp.ge.u32 %p4, %k, %topk;
     @%p4 bra RT_NORM;
     mov.f32 %best_v, 0fBF800000; // -1.0
-    mov.u32 %best_i, 0;
-    mov.u32 %i, 0;
+    mov.u32 %best_i, 0xffffffff;
+    mov.u32 %i, %tx;
 RT_SCAN:
     setp.ge.u32 %p4, %i, %nexp;
     @%p4 bra RT_PICK;
@@ -226,10 +227,19 @@ RT_SCAN:
     setp.gt.f32 %p4, %v, %best_v;
     @%p4 mov.f32 %best_v, %v;
     @%p4 mov.u32 %best_i, %i;
-    add.u32 %i, %i, 1;
+    add.u32 %i, %i, 32;
     bra RT_SCAN;
 
 RT_PICK:
+    max.f32 %best_v, %best_v, 0f00000000;
+    mov.b32 %bits, %best_v;
+    redux.sync.max.u32 %winner, %bits, 0xffffffff;
+    setp.eq.u32 %p4, %bits, %winner;
+    selp.u32 %candidate, %best_i, 0xffffffff, %p4;
+    redux.sync.min.u32 %best_i, %candidate, 0xffffffff;
+    mov.b32 %best_v, %winner;
+    setp.ne.u32 %p3, %tx, 0;
+    @%p3 bra RT_MASKED;
     shl.b32 %lane, %best_i, 2;
     mov.u32 %sptr, sprobs;
     add.u32 %sptr, %sptr, %lane;
@@ -240,11 +250,14 @@ RT_PICK:
     st.global.u32 [%addr], %best_i;
     add.u64 %addr, %pw, %off;
     st.global.f32 [%addr], %best_v;
+RT_MASKED:
+    bar.warp.sync 0xffffffff;
     add.f32 %wsum, %wsum, %best_v;
     add.u32 %k, %k, 1;
     bra RT_KLP;
 
 RT_NORM:
+    @%p3 bra RT_DONE;
     mov.u32 %k, 0;
 RT_NLP:
     setp.ge.u32 %p4, %k, %topk;
@@ -267,6 +280,59 @@ RT_DONE:
 //     Batched Top-K active expert gate_up_proj + fused SiLU(gate)*up in 1 launch
 //     gridDim = ((inter + 3) / 4, top_k, 1), blockDim = (32, 4, 1)
 // ----------------------------------------------------------------------------
+// Decode one 32-weight half of a GGUF block directly into DP4A operands.
+// Match expand_q2_experts exactly so the dot product and reduction stay unchanged.
+.func (.reg .b32 a, .reg .b32 b, .reg .b32 c, .reg .b32 d, .reg .f32 scale)
+load_q2_half(.reg .u64 base, .reg .u64 idx)
+{
+    .reg .u64 ptr, half;
+    .reg .b16 sh;
+    .reg .b32 tmp;
+    shr.u64 ptr, idx, 1;
+    mad.lo.u64 ptr, ptr, 18, base;
+    and.b64 half, idx, 1;
+    ld.global.nc.b16 sh, [ptr];
+    mad.lo.u64 ptr, half, 8, ptr;
+    ld.global.nc.u16 a, [ptr+2];
+    ld.global.nc.u16 b, [ptr+4];
+    ld.global.nc.u16 c, [ptr+6];
+    ld.global.nc.u16 d, [ptr+8];
+    cvt.f32.f16 scale, sh;
+    prmt.b32 a, a, 0, 0x4140;
+    prmt.b32 b, b, 0, 0x4140;
+    prmt.b32 c, c, 0, 0x4140;
+    prmt.b32 d, d, 0, 0x4140;
+    shl.b32 tmp, a, 4;
+    or.b32 a, a, tmp;
+    shl.b32 tmp, b, 4;
+    or.b32 b, b, tmp;
+    shl.b32 tmp, c, 4;
+    or.b32 c, c, tmp;
+    shl.b32 tmp, d, 4;
+    or.b32 d, d, tmp;
+    and.b32 a, a, 0x0f0f0f0f;
+    and.b32 b, b, 0x0f0f0f0f;
+    and.b32 c, c, 0x0f0f0f0f;
+    and.b32 d, d, 0x0f0f0f0f;
+    shl.b32 tmp, a, 2;
+    or.b32 a, a, tmp;
+    shl.b32 tmp, b, 2;
+    or.b32 b, b, tmp;
+    shl.b32 tmp, c, 2;
+    or.b32 c, c, tmp;
+    shl.b32 tmp, d, 2;
+    or.b32 d, d, tmp;
+    and.b32 a, a, 0x33333333;
+    and.b32 b, b, 0x33333333;
+    and.b32 c, c, 0x33333333;
+    and.b32 d, d, 0x33333333;
+    add.u32 a, a, 0x77777777;
+    add.u32 b, b, 0x77777777;
+    add.u32 c, c, 0x77777777;
+    add.u32 d, d, 0x77777777;
+    ret;
+}
+
 .visible .entry gemv_q4_0_moe_gate_up_dp4a(
     .param .u64 p_wq,
     .param .u64 p_ws,
@@ -322,6 +388,11 @@ RT_DONE:
     cvt.u64.u32 %off64, %nb;
     mul.lo.u64 %row_g, %row_g, %off64;
     mul.lo.u64 %row_u, %row_u, %off64;
+    setp.eq.u64 %p3, %ws_base, 0;
+    // Q2 stores gate and up as separate planes of 512 experts.
+    @%p3 mad.lo.u32 %idx, %eid, %inter, %row;
+    @%p3 mul.wide.u32 %row_g, %idx, %nb;
+    @%p3 add.u64 %row_u, %row_g, 26214400;
 
     mov.f32 %gacc, 0f00000000;
     mov.f32 %uacc, 0f00000000;
@@ -346,6 +417,7 @@ MGU_LP:
     // --- Gate row ---
     cvt.u64.u32 %off64, %blk;
     add.u64 %blk_idx, %row_g, %off64;
+    @%p3 bra MGU_Q2_GATE;
     shl.b64 %off64, %blk_idx, 4;
     add.u64 %addr, %wq_base, %off64;
     ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
@@ -353,6 +425,10 @@ MGU_LP:
     add.u64 %addr, %ws_base, %off64;
     ld.global.nc.b16 %sh, [%addr];
     cvt.f32.f16 %sw, %sh;
+    bra MGU_GATE_DOT;
+MGU_Q2_GATE:
+    call.uni (%w0,%w1,%w2,%w3,%sw), load_q2_half, (%wq_base,%blk_idx);
+MGU_GATE_DOT:
 
     mov.s32 %idot, 0;
     and.b32 %lo, %w0, 0x0f0f0f0f; dp4a.s32.s32 %idot, %lo, %xq0, %idot;
@@ -370,6 +446,7 @@ MGU_LP:
     // --- Up row ---
     cvt.u64.u32 %off64, %blk;
     add.u64 %blk_idx, %row_u, %off64;
+    @%p3 bra MGU_Q2_UP;
     shl.b64 %off64, %blk_idx, 4;
     add.u64 %addr, %wq_base, %off64;
     ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
@@ -377,6 +454,10 @@ MGU_LP:
     add.u64 %addr, %ws_base, %off64;
     ld.global.nc.b16 %sh, [%addr];
     cvt.f32.f16 %sw, %sh;
+    bra MGU_UP_DOT;
+MGU_Q2_UP:
+    call.uni (%w0,%w1,%w2,%w3,%sw), load_q2_half, (%wq_base,%blk_idx);
+MGU_UP_DOT:
 
     mov.s32 %idot, 0;
     and.b32 %lo, %w0, 0x0f0f0f0f; dp4a.s32.s32 %idot, %lo, %xq0, %idot;
@@ -538,6 +619,7 @@ MD_FAST_LP:
     bra MD_FAST_LP;
 
 MD_GEN_INIT:
+    setp.eq.u64 %p3, %ws_base, 0;
     mov.u32 %kslot, 0;
 
 MD_KLP:
@@ -568,6 +650,7 @@ MD_BLP:
 
     cvt.u64.u32 %off64, %blk;
     add.u64 %blk_idx, %row_blk, %off64;
+    @%p3 bra MD_Q2;
     shl.b64 %off64, %blk_idx, 4;
     add.u64 %addr, %wq_base, %off64;
     ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%addr];
@@ -575,6 +658,10 @@ MD_BLP:
     add.u64 %addr, %ws_base, %off64;
     ld.global.nc.b16 %sh, [%addr];
     cvt.f32.f16 %sw, %sh;
+    bra MD_DOT;
+MD_Q2:
+    call.uni (%w0,%w1,%w2,%w3,%sw), load_q2_half, (%wq_base,%blk_idx);
+MD_DOT:
 
     cvt.u64.u32 %off64, %blk;
     shl.b64 %off64, %off64, 5;

@@ -162,6 +162,12 @@ g_d_sh_gu:          resq 1
 g_d_sh_act:         resq 1
 g_d_sh_out:         resq 1
 g_d_sh_glogit:      resq 1
+g_d_gqa_part_o:     resq 1
+g_d_gqa_part_ml:    resq 1
+g_d_idx_qk:         resq 1
+g_d_idx_q:          resq 1
+g_d_idx_scores:     resq 1
+g_d_idx_topk_groups: resq 1
 g_d_ple_emb:        resq 1
 g_d_ple_k:          resq 1
 g_d_ple_kn:         resq 1
@@ -176,8 +182,6 @@ g_d_out_tok:        resq 1
 g_d_pos:            resq 1
 g_d_mrope:          resq 1
 g_host_mrope:       resq 1
-g_d_gqa_part_o:     resq 1
-g_d_gqa_part_ml:    resq 1
 
 ; CUDA stream & captured graphs (decode + prefill)
 global g_stream, g_graph_decode, g_graph_prefill
@@ -204,12 +208,8 @@ g_kvs_layer_stride: resq 1
 global g_d_idx_qk, g_d_idx_q, g_d_idx_tails, g_d_idx_k_caches
 global g_d_idx_scores, g_d_idx_topk_groups
 global g_idx_k_layer_stride, g_idx_tail_stride, g_idx_max_groups
-g_d_idx_qk:         resq 1
-g_d_idx_q:          resq 1
 g_d_idx_tails:      resq 1
 g_d_idx_k_caches:   resq 1
-g_d_idx_scores:     resq 1
-g_d_idx_topk_groups: resq 1
 g_idx_k_layer_stride: resq 1
 g_idx_tail_stride:  resq 1
 g_idx_max_groups:   resq 1
@@ -291,6 +291,10 @@ peer_slab:          resq 1
 peer_begin:         resq 1
 peer_bytes:         resq 1
 peer_kv:            resq 5
+global peer_decode
+peer_decode:        resb g_d_ple_emb - g_d_h
+peer_ssm:           resq 1
+peer_ssm_bytes:     resq 1
 global tail_delta
 tail_delta:         resq 1
 extern g_q2_path
@@ -660,6 +664,17 @@ qwen4_init:
 
 %macro ALLOC_ZERO 2
     mov     rdi, %1
+%ifdef MODEL_Q2_GGUF
+    ; Record transient buffer sizes until the peer context can allocate them.
+    lea     rax, [rel %2]
+    lea     rcx, [rel g_d_h]
+    sub     rax, rcx
+    cmp     rax, g_d_ple_emb - g_d_h
+    jae     %%primary
+    lea     rcx, [rel peer_decode]
+    mov     [rcx + rax], rdi
+%%primary:
+%endif
     mov     [rsp + 8], rdi
     call    cuda_alloc
     mov     [rel %2], rax
@@ -1297,6 +1312,30 @@ init_peer_prefill:
     PEER_KV 2, g_kvq_layer_stride
     PEER_KV 3, g_kvs_layer_stride
     PEER_KV 4, g_idx_k_layer_stride
+    ; Keep the peer's 18 DeltaNet layers local, with global layer indexing.
+    imul    rdi, [rel g_lin_ssm_stride], 18
+    mov     [rel peer_ssm_bytes], rdi
+    call    cuda_alloc
+    mov     rdi, rax
+    mov     rsi, [rel peer_ssm_bytes]
+    sub     rax, rsi
+    mov     [rel peer_ssm], rax
+    call    cuda_memset_zero
+    lea     rbx, [rel peer_decode]
+.decode_buffer:
+    mov     rdi, [rbx]
+    test    rdi, rdi
+    jz      .next_buffer
+    call    cuda_alloc
+    mov     rsi, [rbx]
+    mov     [rbx], rax
+    mov     rdi, rax
+    call    cuda_memset_zero
+.next_buffer:
+    add     rbx, 8
+    lea     rax, [rel peer_decode + g_d_ple_emb - g_d_h]
+    cmp     rbx, rax
+    jb      .decode_buffer
 .scratch:
 %endif
     mov     rdi, [rel pf_alloc_bytes]
@@ -1340,6 +1379,8 @@ swap_peer_prefill:
     mov     [rel g_d_slab], rax
     mov     [rel peer_slab], rdx
     SWAP_DEVICE_BLOCK g_d_kq_caches, g_lin_cstate_stride, peer_kv
+    SWAP_DEVICE_BLOCK g_d_h, g_d_ple_emb, peer_decode
+    SWAP_DEVICE_BLOCK g_d_lin_ssm, g_d_lin_ssm + 8, peer_ssm
     mov     rax, [rel g_d_idx_k_caches]
     mov     rdx, [rel peer_kv + 32]
     mov     [rel g_d_idx_k_caches], rdx
@@ -1380,6 +1421,36 @@ prefix_copy_op: db "cuMemcpyDtoDAsync_v2", 0
 section .text
 extern snapshot_region
 
+%ifdef MODEL_Q2_GGUF
+; Preserve the contiguous GPU 0 checkpoint format. Copy only at boundaries,
+; not on each recurrent update. edi=1 refreshes GPU 1 after a restore/reset.
+sync_peer_ssm:
+    cmp     qword [rel peer_ssm_bytes], 0
+    je      .done
+    push    rdi
+    lea     rdi, [rel peer_rt]
+    call    switch_device
+    mov     rdx, [rel peer_ssm_bytes]
+    mov     rsi, [rel g_d_lin_ssm]
+    mov     rdi, [rel peer_ssm]
+    add     rsi, rdx
+    add     rdi, rdx
+    cmp     dword [rsp], 0
+    je      .copy
+    xchg    rsi, rdi
+.copy:
+    mov     rcx, [rel g_stream]
+    call    cuMemcpyDtoDAsync_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel prefix_copy_op]
+    call    cuda_check_or_die
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+    pop     rdi
+.done:
+    ret
+%endif
+
 global engine_prefix
 global qwen4_prefix
 ; edi=0 saves, edi=1 restores. KV and completed index groups are
@@ -1391,6 +1462,12 @@ qwen4_prefix:
     push    r13
     mov     r12d, edi
     xor     r13d, r13d
+%ifdef MODEL_Q2_GGUF
+    test    edi, edi
+    jnz     .restore
+    call    sync_peer_ssm
+.restore:
+%endif
     lea     rsi, [rel g_prev_tok1]
     lea     rdi, [rel prefix_history]
     test    r12d, r12d
@@ -1420,6 +1497,13 @@ qwen4_prefix:
     inc     r13d
     cmp     r13d, prefix_count
     jb      .copy
+%ifdef MODEL_Q2_GGUF
+    test    r12d, r12d
+    jz      .saved
+    mov     edi, 1
+    call    sync_peer_ssm
+.saved:
+%endif
     pop     r13
     pop     r12
     pop     rbx
@@ -1438,6 +1522,10 @@ qwen4_snapshot:
     push    r15
     mov     r15d, edi
     call    cuda_sync
+%ifdef MODEL_Q2_GGUF
+    xor     edi, edi
+    call    sync_peer_ssm
+%endif
     lea     rbx, [rel prefix_table]
 .state:
     mov     rdi, [rbx]
@@ -1447,6 +1535,10 @@ qwen4_snapshot:
     lea     rax, [rel prefix_table + prefix_count * 24]
     cmp     rbx, rax
     jb      .state
+%ifdef MODEL_Q2_GGUF
+    mov     edi, 1
+    call    sync_peer_ssm
+%endif
 %macro SNAP_LAYERS 2
     mov     rbx, [rel %1]
     mov     r12, [rel %2]
@@ -1523,6 +1615,10 @@ qwen4_reset:
     lea     rax, [rel reset_table + reset_count * 16]
     cmp     rbx, rax
     jb      .clear
+%ifdef MODEL_Q2_GGUF
+    mov     edi, 1
+    call    sync_peer_ssm
+%endif
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     pop     rbx

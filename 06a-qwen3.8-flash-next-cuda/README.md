@@ -49,9 +49,12 @@ retrieval accuracy beyond native context.
 be combined with `--expert-cache-mb`. Use two peer-connected GPUs with
 24 GiB each available. Each holds 24 layers of compressed experts, a local
 partition of dense weights, six attention layers of KV and temporary space
-for one expanded layer. PTX widens Q2 codes
-into the existing Q4 dot-product layout without changing their values.
-Decode expands only the routed experts. Q2 weights differ from the original
+for one expanded prefill layer. Decode reads Q2 blocks directly and widens
+codes in registers for the existing DP4A dot product. Three CUDA graphs
+cover the primary layers, peer layers and optional output head. The peer
+keeps decode scratch and its DeltaNet matrices local; checkpoint operations
+synchronize those matrices with the contiguous GPU 0 snapshot layout.
+Q2 weights differ from the original
 Q4 weights, so generated answers and quality can change. Omit `--q2-gguf`
 to return to the original model. Benchmarks exclude startup weight uploads.
 
