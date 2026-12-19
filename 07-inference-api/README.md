@@ -1,8 +1,8 @@
 # Local inference API
 
-Flash Next chat (both context sizes) defaults to `xhigh`. It supports
+Flash Next chat (both context sizes) defaults to `medium`. It supports
 `off`, `low`, `medium` and `xhigh`. `enable_thinking: true` selects
-`xhigh` unless another enabled effort is supplied. Send `enable_thinking: false`
+`medium` unless another enabled effort is supplied. Send `enable_thinking: false`
 or `reasoning_effort: "off"` to disable thinking. Return assistant
 `reasoning_content` separately from `content` on subsequent turns.
 `preserve_thinking` defaults to true; false omits reasoning before the
@@ -179,10 +179,27 @@ Both profiles sort tool declarations by name for stable prompt prefixes and
 render parallel results in call order. Native XML parameters with explicit
 `integer`, `number`, `boolean`, `object`, `array` or `null` property types
 must contain matching JSON. Strings and unspecified types stay literal.
-JSON calls preserve types. Balanced parameter examples inside source text
+For both XML and JSON calls, a string containing a complete JSON array or
+object is decoded once when the declared type requires that container.
+Both paths check explicit primitive and container types, required fields,
+closed objects (`additionalProperties: false`), array items, `minItems` and
+`minLength`. This is not full JSON Schema validation. File `write` tools
+declaring a path also reject blank paths and some visibly cut-off TypeScript
+`implements` clauses. A well-formed string can still be incomplete source;
+clients should validate proposed edits before replacing files.
+Balanced parameter examples inside source text
 are preserved. Whitespace around names and `<parameter name="key">` are
 accepted in native function calls, but duplicate keys,
 incomplete values and undeclared calls are rejected.
+
+For a controlled reproduction only, set `ASM_TRACE_CONVERSATION` to the exact
+request `conversation_id` and `ASM_TOOL_TRACE_DIR` to an existing private
+directory. Both settings are required. Each completed tool pass writes a
+private file with the request ID, retry and length flags, generated token count,
+base64 worker bytes starting at the tool marker, parser input (including any
+forced retry prefix), and parsed calls before HTTP formatting or rejection reason.
+The trace contains sensitive arguments; limit access and delete it after use.
+Nothing is captured retroactively or on the client side.
 Flash Next combines the initial system message with native reasoning and
 tool instructions. Consecutive tool results form one user turn in call order.
 To compare framed token IDs against the native template, install Python

@@ -246,7 +246,7 @@ pub struct Tool {
 
 pub struct ToolSpec {
     pub name: String,
-    pub types: std::collections::HashMap<String, String>,
+    pub parameters: Value,
 }
 
 pub struct Sampling {

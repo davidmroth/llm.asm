@@ -43,6 +43,7 @@ boundary: resd 1
 discovery: resb 1
 disk: resb 1
 loading: resb 1
+preserve: resb 1
 anchor: resd 1
 sample_k: resd 1
 candidates: resq 256
@@ -165,10 +166,15 @@ _start:
 .encoded:
     ; Limit bit 30 extends the terminated segment stream with image data.
     btr     dword [limit], 30
-    jnc     .check_length
+    jnc     .check_preserve
     call    read_images
     ; Token IDs alone cannot identify an image for prefix reuse.
     bts     dword [limit], 31
+.check_preserve:
+    ; Limit bit 29 reuses the saved prefix checkpoint without overwriting it
+    ; (used for ephemeral tool-call correction passes).
+    btr     dword [limit], 29
+    setc    byte [preserve]
 .check_length:
     test    r12, r12
     jz      .stop
@@ -249,6 +255,10 @@ _start:
     rep movsd
     mov     [saved_len], r14d
 .begin:
+    cmp     byte [preserve], 0
+    je      .begin_prefill
+    mov     dword [boundary], 0
+.begin_prefill:
     dec     r12
     mov     ebx, [tokens + r12*4]
 .step:

@@ -55,7 +55,7 @@ fn model(app: &App, id: &str, default: model::Effort) -> Value {
         .map(|(_, level)| level)
         .collect();
     let default = if id == app.model && app.adapter.flash_next() {
-        model::Effort::Xhigh
+        model::Effort::Medium
     } else {
         default
     };
@@ -432,9 +432,9 @@ async fn openapi() -> Json<Value> {
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
                 ["preserve_thinking"] = json!({"type":"boolean","default":true,"description":"Flash Next: retain reasoning from before the last user query."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["enable_thinking"] = json!({"type":"boolean","description":"Flash Next defaults to true (xhigh); Qwen4 defaults to false (true selects high)."});
+                ["enable_thinking"] = json!({"type":"boolean","description":"Flash Next defaults to true (medium); Qwen4 defaults to false (true selects high)."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["reasoning_effort"] = json!({"type":"string","enum":["off","low","medium","high","xhigh"],"description":"Flash Next uses medium instead of high and defaults to xhigh. Qwen4 defaults to off."});
+                ["reasoning_effort"] = json!({"type":"string","enum":["off","low","medium","high","xhigh"],"description":"Flash Next defaults to medium and supports xhigh but not high. Qwen4 defaults to off."});
         }
     }
     Json(

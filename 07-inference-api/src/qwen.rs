@@ -18,10 +18,10 @@ fn has_image(content: Option<&Value>) -> bool {
     matches!(content, Some(Value::Array(parts)) if parts.iter().any(|part| part["type"] == "image_url"))
 }
 
-fn trimmed(content: Option<&Value>) -> Result<String, &'static str> {
+fn raw_text(content: Option<&Value>) -> Result<String, &'static str> {
     match content {
         None => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s.trim().to_owned()),
+        Some(Value::String(s)) => Ok(s.to_owned()),
         Some(Value::Array(parts)) => {
             let mut text = String::new();
             for part in parts {
@@ -30,10 +30,18 @@ fn trimmed(content: Option<&Value>) -> Result<String, &'static str> {
                 }
                 text.push_str(part["text"].as_str().ok_or("invalid text part")?);
             }
-            Ok(text.trim().to_owned())
+            Ok(text)
         }
         _ => Err("expected message content"),
     }
+}
+
+fn trimmed(content: Option<&Value>) -> Result<String, &'static str> {
+    Ok(raw_text(content)?.trim().to_owned())
+}
+
+fn tool_response_text(content: Option<&Value>) -> Result<String, &'static str> {
+    Ok(raw_text(content)?.trim_matches(['\r', '\n']).to_owned())
 }
 
 fn spaced_json(value: &Value) -> String {
@@ -238,7 +246,7 @@ impl Adapter for Profile {
         let flash = chat && self.flash_next();
         let mut effort = request.effort()?;
         if flash && request.reasoning_effort.is_none() && request.enable_thinking != Some(false) {
-            effort = Effort::Xhigh;
+            effort = Effort::Medium;
         }
         if flash && effort == Effort::High || !flash && effort == Effort::Medium {
             return Err("unsupported reasoning effort for this model");
@@ -328,22 +336,9 @@ impl Adapter for Profile {
                     if specs.last().is_some_and(|s: &ToolSpec| s.name == name) {
                         return Err("duplicate function name");
                     }
-                    let types = tool.function["parameters"]["properties"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|(key, schema)| {
-                            let kind = schema["type"].as_str()?;
-                            matches!(
-                                kind,
-                                "integer" | "number" | "boolean" | "array" | "object" | "null"
-                            )
-                            .then(|| (key.clone(), kind.to_owned()))
-                        })
-                        .collect();
                     specs.push(ToolSpec {
                         name: name.to_owned(),
-                        types,
+                        parameters: tool.function["parameters"].clone(),
                     });
                     if flash {
                         p.text(&format!(
@@ -418,7 +413,7 @@ impl Adapter for Profile {
                                     p.content(content, self.vision())?;
                                     p.token(198);
                                 } else {
-                                    p.text(&format!("\n{}\n", trimmed(content)?));
+                                    p.text(&format!("\n{}\n", tool_response_text(content)?));
                                 }
                                 p.token(248067);
                             }
@@ -635,16 +630,17 @@ impl Adapter for Profile {
                 .ok_or("malformed tool call")?
                 .trim_start();
             let body = body.strip_prefix("<tool_call>").unwrap_or(body);
-            let (call, tail) = if let Some(native) = body.trim_start().strip_prefix("<function=") {
-                native_call(native, tools)?
-            } else {
-                let mut parser = serde_json::Deserializer::from_str(body).into_iter::<Value>();
-                let call = parser
-                    .next()
-                    .ok_or("missing tool call")?
-                    .map_err(|_| "invalid tool call JSON")?;
-                (call, &body[parser.byte_offset()..])
-            };
+            let (mut call, tail) =
+                if let Some(native) = body.trim_start().strip_prefix("<function=") {
+                    native_call(native, tools)?
+                } else {
+                    let mut parser = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+                    let call = parser
+                        .next()
+                        .ok_or("missing tool call")?
+                        .map_err(|_| "invalid tool call JSON")?;
+                    (call, &body[parser.byte_offset()..])
+                };
             let tail = tail.trim_start();
             let next = if tail.is_empty() {
                 tail
@@ -653,17 +649,76 @@ impl Adapter for Profile {
                     .ok_or("malformed tool call")?
             };
             let name = call["name"].as_str().ok_or("missing tool name")?;
-            if !tools.iter().any(|t| t.name == name) || !call["arguments"].is_object() {
-                return Err("undeclared tool or invalid arguments");
+            let spec = tools
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or("undeclared function name")?;
+            let args = call["arguments"]
+                .as_object_mut()
+                .ok_or("invalid tool arguments")?;
+            for (key, value) in args {
+                let schema = &spec.parameters["properties"][key.as_str()];
+                if matches!(schema["type"].as_str(), Some("array" | "object"))
+                    && let Some(encoded) = value.as_str()
+                {
+                    *value = serde_json::from_str(encoded)
+                        .map_err(|_| "invalid structured tool argument")?;
+                }
+            }
+            validate_argument(&call["arguments"], &spec.parameters)?;
+            if spec.name == "write"
+                && (spec.parameters["properties"].get("path").is_some()
+                    || spec.parameters["properties"].get("file_path").is_some())
+            {
+                validate_write(&call["arguments"])?;
             }
             calls.push(
                 json!({"id":format!("call_{id}_{}",calls.len()),"type":"function",
-            "function":{"name":name,"arguments":call["arguments"].to_string()}}),
+            "function":{"name":spec.name,"arguments":call["arguments"].to_string()}}),
             );
             rest = next.trim_start();
         }
         Ok(Some(calls))
     }
+}
+
+fn validate_write(args: &Value) -> Result<(), &'static str> {
+    let Some(content) = args["content"]
+        .as_str()
+        .or_else(|| args["contents"].as_str())
+    else {
+        return Ok(());
+    };
+    let Some(path) = args["path"].as_str().or_else(|| args["file_path"].as_str()) else {
+        return Err("missing write path");
+    };
+    if path.trim().is_empty() {
+        return Err("empty write path");
+    }
+    // Reject a cut-off class declaration, not arbitrary '<' in source or JSX.
+    if path.ends_with(".ts") || path.ends_with(".tsx") {
+        let mut lines = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .peekable();
+        while let Some(line) = lines.next() {
+            if line
+                .trim_start_matches("export ")
+                .trim_start_matches("default ")
+                .trim_start_matches("abstract ")
+                .starts_with("class ")
+                && line.contains(" implements ")
+                && (line.ends_with('<') || line.ends_with("<\"") || line.ends_with("<'"))
+                && lines
+                    .peek()
+                    .is_none_or(|next| next.ends_with(';') && !next.contains('>'))
+            {
+                return Err("incomplete TypeScript implements clause in write");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parameter_start(text: &str) -> Option<(&str, &str)> {
@@ -694,23 +749,49 @@ fn parameter_body(text: &str) -> Result<(&str, &str), &'static str> {
     Err("missing parameter end")
 }
 
-fn argument(value: &str, kind: Option<&String>) -> Result<Value, &'static str> {
-    let Some(kind) = kind else {
-        return Ok(Value::String(value.to_owned()));
+fn validate_argument(value: &Value, schema: &Value) -> Result<(), &'static str> {
+    let valid = match schema["type"].as_str() {
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => value.is_string(),
+        Some("null") => value.is_null(),
+        _ => true,
     };
-    let parsed: Value = serde_json::from_str(value).map_err(|_| "invalid typed tool argument")?;
-    let valid = match kind.as_str() {
-        "integer" => parsed.is_i64() || parsed.is_u64(),
-        "number" => parsed.is_number(),
-        "boolean" => parsed.is_boolean(),
-        "object" => parsed.is_object(),
-        "array" => parsed.is_array(),
-        "null" => parsed.is_null(),
-        _ => false,
-    };
-    valid
-        .then_some(parsed)
-        .ok_or("incorrect tool argument type")
+    if !valid {
+        return Err("incorrect tool argument type");
+    }
+    if let Some(fields) = value.as_object() {
+        for key in schema["required"].as_array().into_iter().flatten() {
+            if !fields.contains_key(key.as_str().ok_or("invalid required property")?) {
+                return Err("missing required tool argument");
+            }
+        }
+        for (key, field) in fields {
+            if let Some(property) = schema["properties"].get(key) {
+                validate_argument(field, property)?;
+            } else if schema["additionalProperties"] == false {
+                return Err("unexpected tool argument");
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        if (items.len() as u64) < schema["minItems"].as_u64().unwrap_or(0) {
+            return Err("too few tool argument items");
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for item in items {
+                validate_argument(item, item_schema)?;
+            }
+        }
+    } else if let Some(text) = value.as_str()
+        && let Some(min) = schema["minLength"].as_u64()
+        && (text.chars().count() as u64) < min
+    {
+        return Err("tool argument too short");
+    }
+    Ok(())
 }
 
 fn native_call<'a>(body: &'a str, tools: &[ToolSpec]) -> Result<(Value, &'a str), &'static str> {
@@ -732,11 +813,15 @@ fn native_call<'a>(body: &'a str, tools: &[ToolSpec]) -> Result<(Value, &'a str)
             .strip_suffix("\r\n")
             .or_else(|| value.strip_suffix('\n'))
             .unwrap_or(value);
+        let argument = match spec.parameters["properties"][key]["type"].as_str() {
+            Some("integer" | "number" | "boolean" | "array" | "object" | "null") => {
+                serde_json::from_str(value).map_err(|_| "invalid typed tool argument")?
+            }
+            _ => Value::String(value.to_owned()),
+        };
         if key.is_empty()
             || key.contains(['<', '>', '\n', '\r'])
-            || args
-                .insert(key.to_owned(), argument(value, spec.types.get(key))?)
-                .is_some()
+            || args.insert(key.to_owned(), argument).is_some()
         {
             return Err("invalid or duplicate parameter");
         }

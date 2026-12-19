@@ -50,7 +50,7 @@ fn flash_next_image_request() {
 async fn picker_variants_select_the_advertised_effort() {
     check_picker(qwen::MODEL, &qwen::Qwen, "high", "off").await;
     for profile in [&qwen::Profile::FlashNext, &qwen::Profile::FlashNext512K] {
-        check_picker("qwen3.8-flash-next", profile, "medium", "xhigh").await;
+        check_picker("qwen3.8-flash-next", profile, "medium", "medium").await;
     }
 }
 
@@ -380,7 +380,7 @@ fn flash_next_history_and_defaults() {
         let mut request = post_tool_request(false);
         request.preserve_thinking = Some(false);
         let prepared = profile.prepare(&request, true).unwrap();
-        assert_eq!(prepared.thinking, Some(model::Effort::Xhigh));
+        assert_eq!(prepared.thinking, Some(model::Effort::Medium));
         assert_eq!(prepared.limit, 8192);
         let contains = |bytes: &[u8]| bytes.windows(15).any(|w| w == b"prior reasoning");
         assert!(contains(&prepared.input));
@@ -880,12 +880,14 @@ impl scheduler::Backend for Scripted {
         self.attempts += 1;
         assert!(self.attempts <= 2);
         if self.attempts == 1 {
+            assert!(!job.is_correction());
             job.emit(Event::Text("Checking.<tool_".into())).await;
             job.emit(Event::Text("call><function=loo".into())).await;
             assert!(!job.invalid_prefix());
             job.emit(Event::Text("z".into())).await;
             assert!(job.invalid_prefix());
         } else {
+            assert!(job.is_correction());
             assert_eq!(job.limit, 17);
             assert!(job.input.windows(17).any(|s| s == b"<function=lookup>"));
             if self.fail_again {
@@ -957,17 +959,21 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
         };
         let timings = &serde_json::from_str::<Value>(finish).unwrap()["timings"];
         assert_eq!(timings["prompt_per_second"], 1000.0);
+        assert_eq!(timings["prompt_n"], 20);
+        assert_eq!(timings["cache_n"], 10);
         assert_eq!(timings["predicted_per_second"], 100.0);
         assert_eq!(timings["predicted_n"], 4);
         assert!(timings["ttft_ms"].is_number());
         if !stream {
-            assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap()["usage"]["total_tokens"],
-                46
-            );
+            let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
+            assert_eq!(parsed["usage"]["prompt_tokens"], 20);
+            assert_eq!(parsed["usage"]["prompt_tokens_details"]["cached_tokens"], 10);
+            assert_eq!(parsed["usage"]["completion_tokens"], 6);
+            assert_eq!(parsed["usage"]["total_tokens"], 26);
         }
         assert_eq!(queue.stats()["finished"], 1);
-        assert_eq!(queue.stats()["cached_tokens_total"], 20);
+        assert_eq!(queue.stats()["prompt_tokens_total"], 20);
+        assert_eq!(queue.stats()["cached_tokens_total"], 10);
         assert_eq!(queue.stats()["prefill_tokens_total"], 20);
         assert_eq!(queue.stats()["prefix_hits_total"], 1);
     }
@@ -1021,7 +1027,58 @@ async fn plain_chat_does_not_require_qwen_framing() {
 fn spec(name: &str) -> model::ToolSpec {
     model::ToolSpec {
         name: name.into(),
-        types: Default::default(),
+        parameters: Value::Null,
+    }
+}
+
+#[test]
+fn reject_incomplete_writes_and_validate_structured_edits() {
+    let mut write = spec("write");
+    write.parameters = json!({"required":["path","content"],"additionalProperties":false,
+            "properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"}}});
+    let mut edit = spec("edit");
+    edit.parameters = json!({"required":["edits"],"properties":{"edits":{"type":"array","minItems":1,
+            "items":{"type":"object","required":["oldText","newText"],"additionalProperties":false,
+            "properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}}});
+    let tools = [write, edit];
+    let parse = |raw: &str| qwen::Profile::FlashNext.parse_calls(raw, &tools, 1301, false);
+    let call = |name: &str, args: Value| {
+        format!(
+            "<tool_call>{}</tool_call>",
+            json!({"name":name,"arguments":args})
+        )
+    };
+    assert!(
+        parse("<tool_call><function=write><parameter=content>x</parameter></function></tool_call>")
+            .is_err()
+    );
+    assert!(parse(&call("write", json!({"content":"x"}))).is_err());
+    let write_ts = |text: &str| call("write", json!({"path":"test.ts","content":text}));
+    for bad in ["<", "<\"", "<\n  readonly kind = \"flee\";"] {
+        assert!(
+            parse(&write_ts(&format!(
+                "export class FleeProgram implements MotorProgram{bad}"
+            )))
+            .is_err()
+        );
+    }
+    let valid = write_ts("export class FleeProgram implements MotorProgram<\"flee\"> {}");
+    assert!(parse(&valid).is_ok());
+    assert!(parse(&valid[..valid.len() - 15]).is_err());
+    let edits = json!([{"oldText":"a","newText":"b"}]);
+    let result = parse(&call("edit", json!({"edits":edits.to_string()})))
+        .unwrap()
+        .unwrap();
+    let args: Value =
+        serde_json::from_str(result[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["edits"], edits);
+    for invalid in [
+        json!([]),
+        json!([{"oldText":"a"}]),
+        json!([{"oldText":"a","newText":"b","reason":"x"}]),
+        json!("[{"),
+    ] {
+        assert!(parse(&call("edit", json!({"edits":invalid}))).is_err());
     }
 }
 
@@ -1178,4 +1235,38 @@ async fn crash_only_fails_active_job() {
     assert_eq!(q.status(last.id).unwrap()["position"], 1);
     assert!(matches!(last.rx.recv().await, Some(Event::Done { .. })));
     assert_eq!(q.stats()["worker_restarts"], 1);
+}
+
+#[test]
+fn flash_next_tool_response_preserves_leading_indentation() {
+    let request: model::Request = serde_json::from_value(json!({
+        "model": "test",
+        "messages": [
+            {"role": "user", "content": "read file"},
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{\"path\":\"src/lib.ts\"}"}
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "\n    this.hash.query();\n    return true;\n"
+            }
+        ],
+        "tools": [{"type": "function", "function": {"name": "read"}}]
+    }))
+    .unwrap();
+    let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
+    let expected = b"\n    this.hash.query();\n    return true;\n";
+    assert!(
+        prepared
+            .input
+            .windows(expected.len())
+            .any(|window| window == expected),
+        "leading indentation on line 1 of FlashNext tool output must be preserved"
+    );
 }

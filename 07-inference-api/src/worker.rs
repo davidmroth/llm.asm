@@ -262,10 +262,9 @@ impl Backend for Worker {
         } else {
             Vec::new()
         };
+        let ephemeral = job.is_correction();
         socket
-            .write_u32_le(
-                job.limit | (u32::from(!self.cache || vision) << 31) | (u32::from(vision) << 30),
-            )
+            .write_u32_le(encode_limit_word(job.limit, self.cache, vision, ephemeral))
             .await?;
         socket.write_all(&job.input).await?;
         socket.write_all(&frame).await?;
@@ -287,7 +286,7 @@ impl Backend for Worker {
         if let Some(history) = &mut self.discovery {
             let mut tokens = vec![0; prompt as usize * 4];
             socket.read_exact(&mut tokens).await?;
-            if !vision {
+            if !vision && !ephemeral {
                 if let Some(anchors) = &mut history.anchors {
                     let report =
                         anchors.observe(&tokens, cached as usize, std::time::SystemTime::now());
@@ -307,7 +306,7 @@ impl Backend for Worker {
         if let Some(store) = &self.disk {
             let armed = pending.as_ref().map_or(0, |r| r.armed);
             socket.write_u32_le(armed as u32).await?;
-            let restore = if cached == 0 && !vision {
+            let restore = if cached == 0 && !vision && !ephemeral {
                 store.find(&disk_tokens)?
             } else {
                 None
@@ -433,6 +432,13 @@ impl Backend for Worker {
     }
 }
 
+fn encode_limit_word(limit: u32, cache: bool, vision: bool, preserve_prefix: bool) -> u32 {
+    limit
+        | (u32::from(!cache || vision) << 31)
+        | (u32::from(vision) << 30)
+        | (u32::from(preserve_prefix) << 29)
+}
+
 pub struct Mock(pub Duration);
 
 impl Backend for Mock {
@@ -468,4 +474,15 @@ impl Backend for Mock {
         .await;
         Ok(())
     }
+}
+
+#[test]
+fn limit_word_flags_encode_cache_vision_and_preserve_prefix() {
+    assert_eq!(encode_limit_word(128, true, false, false), 128);
+    assert_eq!(encode_limit_word(128, false, false, false), 128 | (1 << 31));
+    assert_eq!(
+        encode_limit_word(128, true, true, false),
+        128 | (1 << 31) | (1 << 30)
+    );
+    assert_eq!(encode_limit_word(128, true, false, true), 128 | (1 << 29));
 }

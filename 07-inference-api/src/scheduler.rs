@@ -60,6 +60,7 @@ struct Telemetry {
     tool_error: bool,
     prompt: u32,
     cached: u32,
+    prefill: u32,
     generated: u32,
     first_ms: Option<u64>,
     failed: bool,
@@ -68,7 +69,7 @@ struct Telemetry {
 
 impl Telemetry {
     fn timings(&self) -> serde_json::Value {
-        let prompt = self.prompt - self.cached;
+        let prompt = self.prefill;
         let rate = |n: u32, us: u64| (us > 0).then(|| n as f64 * 1e6 / us as f64);
         serde_json::json!({
             "cache_n": self.cached,
@@ -85,14 +86,109 @@ impl Telemetry {
 
 struct ToolOutput {
     specs: Vec<crate::model::ToolSpec>,
+    trace: Option<ToolTrace>,
     buffer: String,
     in_call: bool,
     previous: Option<(u32, u32)>,
 }
 
+struct ToolTrace {
+    dir: std::path::PathBuf,
+    raw: Vec<u8>,
+}
+
+impl ToolTrace {
+    fn configured(conversation: Option<&str>) -> Option<Self> {
+        if conversation? != std::env::var("ASM_TRACE_CONVERSATION").ok()? {
+            return None;
+        }
+        Some(Self {
+            dir: std::env::var_os("ASM_TOOL_TRACE_DIR")?.into(),
+            raw: Vec::new(),
+        })
+    }
+
+    fn save(
+        &mut self,
+        id: u64,
+        retry: bool,
+        buffer: &str,
+        generated: u32,
+        length: bool,
+        result: &Result<Option<Vec<serde_json::Value>>, &'static str>,
+    ) -> std::io::Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let raw = std::mem::take(&mut self.raw);
+        let mut file = tempfile::Builder::new()
+            .prefix(&format!("tool-{id}-"))
+            .tempfile_in(&self.dir)?;
+        serde_json::to_writer(
+            &mut file,
+            &serde_json::json!({
+                "request_id": id, "retry": retry, "generated": generated, "length": length,
+                "worker_bytes_base64": STANDARD.encode(raw), "parser_input": buffer,
+                "tool_calls": result.as_ref().ok().and_then(|v| v.as_ref()),
+                "error": result.as_ref().err()
+            }),
+        )?;
+        file.keep()?;
+        Ok(())
+    }
+}
+
+#[test]
+fn trace_separates_worker_bytes_from_retry_prefix() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let raw = b"<parameter=content>MotorProgram<\"flee\"></parameter></function>";
+    let mut trace = ToolTrace {
+        dir: dir.path().to_owned(),
+        raw: raw.to_vec(),
+    };
+    let input = format!(
+        "<tool_call><function=write>{}",
+        std::str::from_utf8(raw).unwrap()
+    );
+    trace
+        .save(
+            1301,
+            true,
+            &input,
+            171,
+            false,
+            &Err("missing required tool argument"),
+        )
+        .unwrap();
+    let file = dir.path().read_dir().unwrap().next().unwrap().unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+    assert_eq!(
+        STANDARD
+            .decode(record["worker_bytes_base64"].as_str().unwrap())
+            .unwrap(),
+        raw
+    );
+    assert_eq!(record["parser_input"], input);
+    assert_eq!(record["error"], "missing required tool argument");
+    assert!(record["tool_calls"].is_null());
+    assert!(trace.raw.is_empty());
+}
+
 impl Job {
     pub fn record_token(&mut self, bytes: &[u8], now: Instant) -> TokenKind {
         let kind = self.adapter.classify_token(bytes);
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+            && (tools.in_call || kind == TokenKind::ToolCallStart || !trace.raw.is_empty())
+        {
+            trace.raw.extend_from_slice(bytes);
+        }
+        if self.tools.as_ref().is_some_and(|tools| tools.in_call) {
+            self.telemetry.output_tokens += 1;
+            return TokenKind::Text;
+        }
         let Some(active) = self.thinking else {
             return kind;
         };
@@ -146,6 +242,11 @@ impl Job {
             tools.in_call && self.adapter.invalid_prefix(&tools.buffer, &tools.specs)
         })
     }
+    pub fn is_correction(&self) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(|tools| tools.previous.is_some())
+    }
     pub fn cancelled(&self) -> bool {
         self.tx.is_closed() || self.entry.cancelled.load(Ordering::Relaxed)
     }
@@ -153,7 +254,9 @@ impl Job {
     pub async fn emit(&mut self, event: Event) -> bool {
         // The worker emits one vocabulary entry per frame, not arbitrary text chunks.
         let tools_enabled = self.tools.is_some();
-        if let (Some(active), Event::Text(text)) = (&mut self.thinking, &event) {
+        if !self.tools.as_ref().is_some_and(|tools| tools.in_call)
+            && let (Some(active), Event::Text(text)) = (&mut self.thinking, &event)
+        {
             match self.adapter.classify_token(text.as_bytes()) {
                 TokenKind::ThinkStart => {
                     *active = true;
@@ -185,9 +288,12 @@ impl Job {
             if let Some(start) = self.telemetry.thinking_since.take() {
                 self.telemetry.thinking_time += start.elapsed();
             }
-            self.telemetry.prompt += prompt;
-            self.telemetry.cached += cached;
-            self.telemetry.generated += generated;
+            if !self.is_correction() {
+                self.telemetry.prompt = *prompt;
+                self.telemetry.cached = *cached;
+            }
+            self.telemetry.prefill += prompt.saturating_sub(*cached);
+            self.telemetry.generated += *generated;
         }
         let Some(tools) = &mut self.tools else {
             return self.send(event).await;
@@ -218,13 +324,24 @@ impl Job {
                 length,
                 ..
             } => {
-                let (prev_prompt, prev_generated) = tools.previous.unwrap_or_default();
-                let output = match self.adapter.parse_calls(
-                    &tools.buffer,
-                    &tools.specs,
-                    self.entry.id,
-                    length,
-                ) {
+                let _ = tools.previous;
+                let parsed =
+                    self.adapter
+                        .parse_calls(&tools.buffer, &tools.specs, self.entry.id, length);
+                if (tools.in_call || parsed.is_err())
+                    && let Some(trace) = &mut tools.trace
+                    && let Err(error) = trace.save(
+                        self.entry.id,
+                        tools.previous.is_some(),
+                        &tools.buffer,
+                        generated,
+                        length,
+                        &parsed,
+                    )
+                {
+                    eprintln!("request={} tool trace failed: {error}", self.entry.id);
+                }
+                let output = match parsed {
                     Ok(Some(calls)) => Some(Event::Calls(calls)),
                     Ok(None) if tools.previous.is_some() => {
                         self.telemetry.tool_error = true;
@@ -260,8 +377,8 @@ impl Job {
                 self.send(Event::Done {
                     timings,
                     cached: self.telemetry.cached,
-                    prompt: prompt + prev_prompt,
-                    generated: generated + prev_generated,
+                    prompt: self.telemetry.prompt,
+                    generated: self.telemetry.generated,
                     length,
                 })
                 .await
@@ -364,6 +481,8 @@ struct State {
     interrupted: u64,
     cancelled: u64,
     restarts: u64,
+    #[serde(default)]
+    extra_prefill: u64,
 }
 
 impl State {
@@ -499,6 +618,13 @@ impl Queue {
             adapter,
             images,
             queued_bytes,
+            tools: (!specs.is_empty()).then(|| ToolOutput {
+                specs,
+                trace: ToolTrace::configured(conversation_id.as_deref()),
+                buffer: String::new(),
+                in_call: false,
+                previous: None,
+            }),
             conversation_id,
             thinking: thinking.map(|e| e != crate::model::Effort::Off),
             close_thinking_token,
@@ -510,12 +636,6 @@ impl Queue {
                 ..Telemetry::default()
             },
             anchor_reports: Vec::new(),
-            tools: (!specs.is_empty()).then_some(ToolOutput {
-                specs,
-                buffer: String::new(),
-                in_call: false,
-                previous: None,
-            }),
             input,
             limit,
             tx,
@@ -582,7 +702,7 @@ impl Queue {
             "finished":s.finished, "succeeded_total":s.succeeded,
             "interrupted_total":s.interrupted, "cancelled":s.cancelled, "worker_restarts":s.restarts,
             "prompt_tokens_total":s.prompt,"cached_tokens_total":s.cached,
-            "prefill_tokens_total":s.prompt-s.cached,"generated_tokens_total":s.generated,
+            "prefill_tokens_total":s.prompt.saturating_sub(s.cached)+s.extra_prefill,"generated_tokens_total":s.generated,
             "prefix_hits_total":s.hits,"failed_total":s.errors,"http_4xx_total":s.client_errors,
             "queue_ms_total":s.queue_ms,"worker_ms_total":s.worker_ms,
             "prefill_us_total":s.prefill_us,"decode_us_total":s.decode_us,
@@ -637,10 +757,7 @@ impl Queue {
             };
             let start = Instant::now();
             let mut result = backend.generate(&mut job).await;
-            if result.is_ok()
-                && !job.cancelled()
-                && job.tools.as_ref().is_some_and(|t| t.previous.is_some())
-            {
+            if result.is_ok() && !job.cancelled() && job.is_correction() {
                 result = backend.generate(&mut job).await;
             }
             let queue_ms = start.duration_since(job.entry.queued).as_millis() as u64;
@@ -660,6 +777,7 @@ impl Queue {
                 s.prompt += u64::from(t.prompt);
                 s.generated += u64::from(t.generated);
                 s.cached += u64::from(t.cached);
+                s.extra_prefill += u64::from(t.prefill.saturating_sub(t.prompt.saturating_sub(t.cached)));
                 s.hits += u64::from(t.cached > 0);
                 s.errors += u64::from(result.is_err() || t.failed);
                 s.calls += t.calls;
@@ -690,11 +808,7 @@ impl Queue {
                     "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
                     "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
                 }));
-                s.corrections += u64::from(
-                    job.tools
-                        .as_ref()
-                        .is_some_and(|tools| tools.previous.is_some()),
-                );
+                s.corrections += u64::from(job.is_correction());
                 if let Some(ms) = t.first_ms {
                     s.first_ms += ms;
                     s.first_count += 1;
