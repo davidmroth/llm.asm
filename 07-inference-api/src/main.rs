@@ -529,9 +529,15 @@ async fn main() -> io::Result<()> {
             tokio::spawn(queue.clone().run(backend));
             ("qwen3.8-flash-next", profile)
         }
+        [worker, model, ple, flag] if flag == "--dual-gpu" => {
+            let files = vec![worker.clone(), model.clone(), ple.clone()];
+            let backend = worker::Worker::start(files, qwen::Profile::FlashNextQ4).await?;
+            tokio::spawn(queue.clone().run(backend));
+            ("qwen3.8-flash-next", &qwen::Profile::FlashNextQ4)
+        }
         _ => {
             return Err(io::Error::other(
-                "usage: inference-api --mock | WORKER MODEL PLE [--q2-gguf|--q2-gguf-512k GGUF]",
+                "usage: inference-api --mock | WORKER MODEL PLE (--dual-gpu | [--q2-gguf|--q2-gguf-512k GGUF])",
             ));
         }
     };

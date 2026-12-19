@@ -304,8 +304,11 @@ batches versus terminal parsing errors, not client-side execution results.
 
 For text-only `qwen3.8-flash-next`, run `inference-api WORKER MODEL PLE --q2-gguf GGUF`
 with the Flash-Next worker and first Q2 shard (262144 tokens). Substitute
-`--q2-gguf-512k` for experimental 524288-token NTK scaling. Anchor histories
-and disk snapshots distinguish both the shard and scaling mode.
+`--q2-gguf-512k` for experimental 524288-token NTK scaling. Use
+`inference-api WORKER MODEL PLE --dual-gpu` for host-cached Q4_0 experts at
+524288 tokens; that mode passes `--dual-gpu` to the worker and does not take a
+GGUF shard. Anchor histories and disk snapshots distinguish the shard, the
+scaling mode, and the Q4 flag.
 
 The Qwen worker retains one in-memory checkpoint, shared by all clients.
 Send the full history each time. It compares token IDs exactly through the

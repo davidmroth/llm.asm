@@ -3,6 +3,25 @@ use http_body_util::BodyExt;
 use model::Adapter;
 
 #[test]
+fn flash_next_q4_selects_host_experts_at_full_context() {
+    assert_eq!(
+        qwen::Profile::FlashNextQ4.expert_flag(),
+        Some("--dual-gpu")
+    );
+    assert_eq!(qwen::Profile::FlashNextQ4.context(), qwen::CONTEXT_TOKENS);
+    assert!(qwen::Profile::FlashNextQ4.flash_next());
+    assert_eq!(qwen::Profile::FlashNext.expert_flag(), Some("--q2-gguf"));
+    assert_eq!(
+        qwen::Profile::FlashNext512K.expert_flag(),
+        Some("--q2-gguf-512k")
+    );
+    assert_ne!(
+        qwen::Profile::FlashNextQ4.context(),
+        qwen::Profile::FlashNext.context()
+    );
+}
+
+#[test]
 fn flash_next_image_request() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::process::Command;
@@ -38,7 +57,11 @@ fn flash_next_image_request() {
     }))
     .unwrap();
     assert!(!qwen::Qwen.vision());
-    for profile in [qwen::Profile::FlashNext, qwen::Profile::FlashNext512K] {
+    for profile in [
+        qwen::Profile::FlashNext,
+        qwen::Profile::FlashNext512K,
+        qwen::Profile::FlashNextQ4,
+    ] {
         let prepared = profile.prepare(&request, true).unwrap();
         assert_eq!(prepared.images.len(), 1);
         let pad = (248056u32 | 0x80000000).to_le_bytes();
@@ -49,7 +72,11 @@ fn flash_next_image_request() {
 #[tokio::test]
 async fn picker_variants_select_the_advertised_effort() {
     check_picker(qwen::MODEL, &qwen::Qwen, "high", "off").await;
-    for profile in [&qwen::Profile::FlashNext, &qwen::Profile::FlashNext512K] {
+    for profile in [
+        &qwen::Profile::FlashNext,
+        &qwen::Profile::FlashNext512K,
+        &qwen::Profile::FlashNextQ4,
+    ] {
         check_picker("qwen3.8-flash-next", profile, "medium", "medium").await;
     }
 }
@@ -376,7 +403,11 @@ fn qwen_post_tool_framing() {
 
 #[test]
 fn flash_next_history_and_defaults() {
-    for profile in [qwen::Profile::FlashNext, qwen::Profile::FlashNext512K] {
+    for profile in [
+        qwen::Profile::FlashNext,
+        qwen::Profile::FlashNext512K,
+        qwen::Profile::FlashNextQ4,
+    ] {
         let mut request = post_tool_request(false);
         request.preserve_thinking = Some(false);
         let prepared = profile.prepare(&request, true).unwrap();

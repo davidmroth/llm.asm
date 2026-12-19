@@ -12,6 +12,9 @@ pub enum Profile {
     Qwen,
     FlashNext,
     FlashNext512K,
+    /// Host-cached Q4_0 experts on both GPUs. The worker still reports the
+    /// full 524288-token context; only the expert residency changes.
+    FlashNextQ4,
 }
 pub use Profile::Qwen;
 
@@ -67,7 +70,7 @@ impl Profile {
     pub fn vision_config(self) -> (&'static str, &'static str, usize) {
         match self {
             Self::Qwen => ("QWEN4_VISION_BIN", "QWEN4_VISION_WEIGHTS", 2048),
-            Self::FlashNext | Self::FlashNext512K => {
+            Self::FlashNext | Self::FlashNext512K | Self::FlashNextQ4 => {
                 ("FLASH_NEXT_VISION_BIN", "FLASH_NEXT_VISION_WEIGHTS", 2560)
             }
         }
@@ -76,7 +79,7 @@ impl Profile {
     pub fn context(self) -> u32 {
         match self {
             Self::FlashNext => 262_144,
-            Self::FlashNext512K | Self::Qwen => CONTEXT_TOKENS,
+            Self::FlashNext512K | Self::FlashNextQ4 | Self::Qwen => CONTEXT_TOKENS,
         }
     }
 
@@ -85,6 +88,7 @@ impl Profile {
             Self::Qwen => None,
             Self::FlashNext => Some("--q2-gguf"),
             Self::FlashNext512K => Some("--q2-gguf-512k"),
+            Self::FlashNextQ4 => Some("--dual-gpu"),
         }
     }
 }

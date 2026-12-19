@@ -188,6 +188,7 @@ mod tests {
             (Profile::Qwen, 4096),
             (Profile::FlashNext, 5120),
             (Profile::FlashNext512K, 5120),
+            (Profile::FlashNextQ4, 5120),
         ] {
             let mut command = Command::new("python3");
             command
