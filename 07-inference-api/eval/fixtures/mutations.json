@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "description": "Fault mutations used to prove every deterministic check and scorer path detects injected corruption.",
+  "mutations": [
+    {
+      "id": "plus_one_space",
+      "layer": "edit_old_text",
+      "expected_failure_class": "whitespace_indent_mismatch",
+      "description": "Add 1 leading space to every non-empty line in oldText (models req-1410/1412/1414/1417)."
+    },
+    {
+      "id": "minus_one_space",
+      "layer": "edit_old_text",
+      "expected_failure_class": "whitespace_indent_mismatch",
+      "description": "Remove 1 leading space from indented lines in oldText."
+    },
+    {
+      "id": "tab_to_spaces",
+      "layer": "edit_old_text",
+      "expected_failure_class": "whitespace_indent_mismatch",
+      "description": "Replace hard tabs with two spaces in oldText."
+    },
+    {
+      "id": "crlf_to_lf",
+      "layer": "file_output",
+      "expected_failure_class": "line_ending_mismatch",
+      "description": "Normalize CRLF line endings to LF in written output (Pi edit normalizes CRLF during match)."
+    },
+    {
+      "id": "drop_trailing_newline",
+      "layer": "file_output",
+      "expected_failure_class": "exact_copy_mismatch",
+      "description": "Drop the final newline byte from written content."
+    },
+    {
+      "id": "truncated_generic_write",
+      "layer": "asm_parse_calls",
+      "expected_failure_class": "asm_parse_rejected",
+      "description": "Cut TypeScript write content at `implements MotorProgram<\"`."
+    },
+    {
+      "id": "stringified_edits_array",
+      "layer": "pi_oracle",
+      "expected_failure_class": "schema_type_error",
+      "description": "Pass `edits` as a JSON-encoded string instead of an array to isolated Pi edit tool."
+    },
+    {
+      "id": "wrong_path",
+      "layer": "edit_path",
+      "expected_failure_class": "wrong_path",
+      "description": "Target a nonexistent or wrong file path."
+    },
+    {
+      "id": "missing_required_arg",
+      "layer": "asm_parse_calls",
+      "expected_failure_class": "asm_parse_rejected",
+      "description": "Omit required `path` argument from a write tool call."
+    },
+    {
+      "id": "duplicate_parameter",
+      "layer": "asm_parse_calls",
+      "expected_failure_class": "asm_parse_rejected",
+      "description": "Repeat a `<parameter=path>` tag inside a native XML tool call."
+    }
+  ]
+}

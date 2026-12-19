@@ -382,7 +382,7 @@ fn flash_next_history_and_defaults() {
         let prepared = profile.prepare(&request, true).unwrap();
         assert_eq!(prepared.thinking, Some(model::Effort::Medium));
         assert_eq!(prepared.limit, 8192);
-        let contains = |bytes: &[u8]| bytes.windows(15).any(|w| w == b"prior reasoning");
+        let contains = |bytes: &[u8]| decode_prompt_text(bytes).contains("prior reasoning");
         assert!(contains(&prepared.input));
         request
             .messages
@@ -552,12 +552,7 @@ fn reasoning_effort_controls_prompt_and_budget() {
         .unwrap();
         let prepared = qwen::Qwen.prepare(&request, true).unwrap();
         let expected = format!("Reasoning effort is set to {level}.");
-        assert!(
-            prepared
-                .input
-                .windows(expected.len())
-                .any(|w| w == expected.as_bytes())
-        );
+        assert!(decode_prompt_text(&prepared.input).contains(&expected));
         assert_eq!(prepared.limit, if level == "off" { 1024 } else { 8192 });
         let effort = prepared.thinking.unwrap();
         let expected_16k = match level {
@@ -889,7 +884,7 @@ impl scheduler::Backend for Scripted {
         } else {
             assert!(job.is_correction());
             assert_eq!(job.limit, 17);
-            assert!(job.input.windows(17).any(|s| s == b"<function=lookup>"));
+            assert!(decode_prompt_text(&job.input).contains("<function=lookup>"));
             if self.fail_again {
                 job.emit(Event::Text("<parameter=unfinished>".to_owned()))
                     .await;
@@ -1261,12 +1256,167 @@ fn flash_next_tool_response_preserves_leading_indentation() {
     }))
     .unwrap();
     let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
-    let expected = b"\n    this.hash.query();\n    return true;\n";
+    let expected = "\n    this.hash.query();\n    return true;\n";
     assert!(
-        prepared
-            .input
-            .windows(expected.len())
-            .any(|window| window == expected),
+        decode_prompt_text(&prepared.input).contains(expected),
         "leading indentation on line 1 of FlashNext tool output must be preserved"
+    );
+}
+
+#[test]
+fn asm_handoff_preserves_whitespace_unicode_and_rejects_all_injected_mutations() {
+    let edit_spec = model::ToolSpec {
+        name: "edit".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "oldText": {"type": "string"},
+                            "newText": {"type": "string"}
+                        },
+                        "required": ["oldText", "newText"]
+                    }
+                }
+            },
+            "required": ["path", "edits"]
+        }),
+    };
+    let write_spec = model::ToolSpec {
+        name: "write".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            },
+            "required": ["path", "content"]
+        }),
+    };
+    let specs = [edit_spec, write_spec];
+
+    // Valid native XML edit preserving tabs, CRLF, leading spaces, generics, and Unicode.
+    let old_text = "\t  const note = \"flee → rear\"; // λ\r\n      if (a < b) {\r\n";
+    let new_text = "\t  const note = \"flee — flank\"; // λ\r\n      if (a < b) {\r\n";
+    let edits_json = json!([{"oldText": old_text, "newText": new_text}]).to_string();
+    let xml = format!(
+        "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/sim/BattleSim.ts\n</parameter>\n<parameter=edits>\n{edits_json}\n</parameter>\n</function>\n</tool_call>"
+    );
+    let parsed = qwen::Profile::FlashNext
+        .parse_calls(&xml, &specs, 77, false)
+        .unwrap()
+        .unwrap();
+    let args: Value =
+        serde_json::from_str(parsed[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["path"], "src/sim/BattleSim.ts");
+    assert_eq!(args["edits"][0]["oldText"], old_text);
+    assert_eq!(args["edits"][0]["newText"], new_text);
+
+    // Valid JSON-wrapped call with stringified edits array is normalized into an array.
+    let json_call = format!(
+        "<tool_call>{}</tool_call>",
+        json!({"name": "edit", "arguments": {"path": "src/sim/BattleSim.ts", "edits": edits_json}})
+    );
+    let parsed_json = qwen::Profile::FlashNext
+        .parse_calls(&json_call, &specs, 78, false)
+        .unwrap()
+        .unwrap();
+    let json_args: Value =
+        serde_json::from_str(parsed_json[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert!(json_args["edits"].is_array());
+    assert_eq!(json_args["edits"][0]["oldText"], old_text);
+
+    // Mutation 1: truncated_generic_write
+    let trunc_write = "<tool_call>\n<function=write>\n<parameter=path>\nsrc/Flee.ts\n</parameter>\n<parameter=content>\nexport class Flee implements MotorProgram<\"\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        qwen::Profile::FlashNext.parse_calls(trunc_write, &specs, 79, false),
+        Err("incomplete TypeScript implements clause in write")
+    );
+
+    // Mutation 2: missing_required_arg
+    let missing_path = "<tool_call>\n<function=write>\n<parameter=content>\nexport const x = 1;\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        qwen::Profile::FlashNext.parse_calls(missing_path, &specs, 80, false),
+        Err("missing required tool argument")
+    );
+
+    // Mutation 3: duplicate_parameter
+    let dup_param = "<tool_call>\n<function=write>\n<parameter=path>\na.ts\n</parameter>\n<parameter=path>\nb.ts\n</parameter>\n<parameter=content>\nx\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        qwen::Profile::FlashNext.parse_calls(dup_param, &specs, 81, false),
+        Err("invalid or duplicate parameter")
+    );
+
+    // Fragmented streaming check: pending_call holds partial opening tag until complete.
+    assert_eq!(
+        qwen::Profile::FlashNext.pending_call("hi <tool_c"),
+        Some((3, false))
+    );
+    assert_eq!(
+        qwen::Profile::FlashNext.pending_call("hi <tool_call>"),
+        Some((3, true))
+    );
+}
+
+fn decode_prompt_text_frames(bytes: &[u8]) -> Vec<String> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= bytes.len() {
+        let word = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if word == 0 {
+            assert_eq!(pos, bytes.len());
+            break;
+        }
+        if word & 0x8000_0000 != 0 {
+            continue;
+        }
+        let len = word as usize;
+        let end = pos + len;
+        frames.push(std::str::from_utf8(&bytes[pos..end]).unwrap().to_owned());
+        pos = end;
+    }
+    frames
+}
+
+fn decode_prompt_text(bytes: &[u8]) -> String {
+    decode_prompt_text_frames(bytes).concat()
+}
+
+#[test]
+fn flash_next_pretokenizes_incident_indent_and_generic_frames() {
+    let sample = "{\n  applyMoraleShock(\n      if (x) {\n    return 1;\n}\nMotorProgram<\"flee\">\t  return\r\n";
+    let request = serde_json::from_value(json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": sample}]
+    }))
+    .unwrap();
+    let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
+    let frames = decode_prompt_text_frames(&prepared.input);
+    let contains_window = |expected: &[&str]| -> bool {
+        frames
+            .windows(expected.len())
+            .any(|w| w.iter().map(String::as_str).eq(expected.iter().copied()))
+    };
+    assert!(
+        contains_window(&["{\n", " ", " applyMoraleShock", "(\n"]),
+        "2-space indent must split into ' ' + ' applyMoraleShock', got: {frames:?}"
+    );
+    assert!(
+        contains_window(&["     ", " if", " ("]),
+        "6-space indent must split into '     ' + ' if', got: {frames:?}"
+    );
+    assert!(
+        contains_window(&[" {\n", "   ", " return", " ", "1", ";\n"]),
+        "4-space indent must split into '   ' + ' return', got: {frames:?}"
+    );
+    assert!(
+        contains_window(&["MotorProgram", "<\"", "flee", "\">", "\t ", " return"]),
+        "generic quotes and tab-space indent must match Qwen split, got: {frames:?}"
     );
 }

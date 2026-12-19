@@ -92,9 +92,19 @@ struct ToolOutput {
     previous: Option<(u32, u32)>,
 }
 
+struct TracePass {
+    retry: bool,
+    framed_input: Vec<u8>,
+    token_ids: Vec<u32>,
+    raw_bytes: Vec<u8>,
+}
+
 struct ToolTrace {
     dir: std::path::PathBuf,
     raw: Vec<u8>,
+    current_framed_input: Vec<u8>,
+    current_token_ids: Vec<u32>,
+    passes: Vec<TracePass>,
 }
 
 impl ToolTrace {
@@ -105,7 +115,25 @@ impl ToolTrace {
         Some(Self {
             dir: std::env::var_os("ASM_TOOL_TRACE_DIR")?.into(),
             raw: Vec::new(),
+            current_framed_input: Vec::new(),
+            current_token_ids: Vec::new(),
+            passes: Vec::new(),
         })
+    }
+
+    fn finish_pass(&mut self, retry: bool) {
+        if self.current_framed_input.is_empty()
+            && self.current_token_ids.is_empty()
+            && self.raw.is_empty()
+        {
+            return;
+        }
+        self.passes.push(TracePass {
+            retry,
+            framed_input: std::mem::take(&mut self.current_framed_input),
+            token_ids: std::mem::take(&mut self.current_token_ids),
+            raw_bytes: std::mem::take(&mut self.raw),
+        });
     }
 
     fn save(
@@ -119,6 +147,29 @@ impl ToolTrace {
     ) -> std::io::Result<()> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let raw = std::mem::take(&mut self.raw);
+        let framed_input = std::mem::take(&mut self.current_framed_input);
+        let token_ids = std::mem::take(&mut self.current_token_ids);
+        let mut passes_json: Vec<serde_json::Value> = self
+            .passes
+            .drain(..)
+            .enumerate()
+            .map(|(index, pass)| {
+                serde_json::json!({
+                    "pass_index": index,
+                    "retry": pass.retry,
+                    "framed_input_base64": STANDARD.encode(pass.framed_input),
+                    "token_ids": pass.token_ids,
+                    "worker_bytes_base64": STANDARD.encode(pass.raw_bytes),
+                })
+            })
+            .collect();
+        passes_json.push(serde_json::json!({
+            "pass_index": passes_json.len(),
+            "retry": retry,
+            "framed_input_base64": STANDARD.encode(&framed_input),
+            "token_ids": &token_ids,
+            "worker_bytes_base64": STANDARD.encode(&raw),
+        }));
         let mut file = tempfile::Builder::new()
             .prefix(&format!("tool-{id}-"))
             .tempfile_in(&self.dir)?;
@@ -126,7 +177,11 @@ impl ToolTrace {
             &mut file,
             &serde_json::json!({
                 "request_id": id, "retry": retry, "generated": generated, "length": length,
-                "worker_bytes_base64": STANDARD.encode(raw), "parser_input": buffer,
+                "framed_input_base64": STANDARD.encode(framed_input),
+                "token_ids": token_ids,
+                "worker_bytes_base64": STANDARD.encode(raw),
+                "passes": passes_json,
+                "parser_input": buffer,
                 "tool_calls": result.as_ref().ok().and_then(|v| v.as_ref()),
                 "error": result.as_ref().err()
             }),
@@ -142,9 +197,18 @@ fn trace_separates_worker_bytes_from_retry_prefix() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let raw = b"<parameter=content>MotorProgram<\"flee\"></parameter></function>";
+    let framed = b"\x01\x00\x00\x80\x00\x00\x00\x00";
     let mut trace = ToolTrace {
         dir: dir.path().to_owned(),
         raw: raw.to_vec(),
+        current_framed_input: framed.to_vec(),
+        current_token_ids: vec![101, 202, 303],
+        passes: vec![TracePass {
+            retry: false,
+            framed_input: b"pass0".to_vec(),
+            token_ids: vec![11, 22],
+            raw_bytes: b"bad".to_vec(),
+        }],
     };
     let input = format!(
         "<tool_call><function=write>{}",
@@ -170,10 +234,29 @@ fn trace_separates_worker_bytes_from_retry_prefix() {
             .unwrap(),
         raw
     );
+    assert_eq!(
+        STANDARD
+            .decode(record["framed_input_base64"].as_str().unwrap())
+            .unwrap(),
+        framed
+    );
+    assert_eq!(record["token_ids"], serde_json::json!([101, 202, 303]));
+    assert_eq!(record["passes"].as_array().unwrap().len(), 2);
+    assert_eq!(record["passes"][0]["token_ids"], serde_json::json!([11, 22]));
+    assert_eq!(record["passes"][1]["retry"], true);
     assert_eq!(record["parser_input"], input);
     assert_eq!(record["error"], "missing required tool argument");
     assert!(record["tool_calls"].is_null());
     assert!(trace.raw.is_empty());
+    assert!(trace.current_token_ids.is_empty());
+    assert!(trace.current_framed_input.is_empty());
+    assert!(trace.passes.is_empty());
+}
+
+#[test]
+fn trace_is_strictly_opt_in() {
+    assert!(ToolTrace::configured(None).is_none());
+    assert!(ToolTrace::configured(Some("unmatched-conversation")).is_none());
 }
 
 impl Job {
@@ -241,6 +324,26 @@ impl Job {
         self.tools.as_ref().is_some_and(|tools| {
             tools.in_call && self.adapter.invalid_prefix(&tools.buffer, &tools.specs)
         })
+    }
+    pub fn has_tool_trace(&self) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(|tools| tools.trace.is_some())
+    }
+    pub fn record_current_trace_input(&mut self) {
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+        {
+            trace.current_framed_input = self.input.clone();
+            trace.current_token_ids.clear();
+        }
+    }
+    pub fn record_trace_token_id(&mut self, token_id: u32) {
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+        {
+            trace.current_token_ids.push(token_id);
+        }
     }
     pub fn is_correction(&self) -> bool {
         self.tools
@@ -359,6 +462,9 @@ impl Job {
                                 self.adapter
                                     .correction(&mut self.input, &tools.specs, reason)
                         {
+                            if let Some(trace) = &mut tools.trace {
+                                trace.finish_pass(false);
+                            }
                             tools.buffer = prefix;
                             tools.in_call = true;
                             tools.previous = Some((prompt, generated));

@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "cohort": "incidents",
+  "description": "Sanitized reproductions of the five production BattleSim.ts indentation failures (requests 1410, 1412, 1414, 1417, 1418).",
+  "tasks": [
+    {
+      "id": "inc-01-indent-6to7",
+      "incident_ref": "req-1410",
+      "observed_failure": "actual 6 spaces, emitted 7 spaces",
+      "cohort": "incidents",
+      "path": "src/sim/BattleSim.ts",
+      "language": "typescript",
+      "prompt": "Update the charge bonus check inside stepUnits in src/sim/BattleSim.ts so charging units multiply momentum by 1.25 instead of 1.15. Use the edit tool with exact file text.",
+      "read_window": { "offset": 4, "limit": 10 },
+      "input_content": "export class BattleSim {\n  stepUnits(units: Unit[], dt: number): void {\n    for (const unit of units) {\n      if (unit.state === \"charging\") {\n        const bonus = unit.momentum * 1.15;\n        unit.velocity += bonus * dt;\n      }\n    }\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  stepUnits(units: Unit[], dt: number): void {\n    for (const unit of units) {\n      if (unit.state === \"charging\") {\n        const bonus = unit.momentum * 1.25;\n        unit.velocity += bonus * dt;\n      }\n    }\n  }\n}\n",
+      "reference_edit": {
+        "path": "src/sim/BattleSim.ts",
+        "edits": [
+          {
+            "oldText": "      if (unit.state === \"charging\") {\n        const bonus = unit.momentum * 1.15;\n        unit.velocity += bonus * dt;\n      }",
+            "newText": "      if (unit.state === \"charging\") {\n        const bonus = unit.momentum * 1.25;\n        unit.velocity += bonus * dt;\n      }"
+          }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "unit.momentum * 1.25" },
+        { "type": "not_contains", "value": "unit.momentum * 1.15" },
+        { "type": "line_indent", "substring": "if (unit.state === \"charging\")", "spaces": 6 }
+      ],
+      "tags": ["indent-6", "nested-if", "incident"]
+    },
+    {
+      "id": "inc-02-indent-2to3",
+      "incident_ref": "req-1412",
+      "observed_failure": "actual 2 spaces, emitted 3 spaces across 18-line method",
+      "cohort": "incidents",
+      "path": "src/sim/BattleSim.ts",
+      "language": "typescript",
+      "prompt": "In src/sim/BattleSim.ts, change the morale threshold in applyMoraleShock from 0.35 to 0.25 and keep all other lines and indentation identical.",
+      "read_window": { "offset": 2, "limit": 20 },
+      "input_content": "export class BattleSim {\n  applyMoraleShock(unit: Unit, damage: number, flank: boolean): number {\n    const baseLoss = damage * 0.04;\n    const flankFactor = flank ? 1.4 : 1.0;\n    const leaderBonus = unit.hasLeader ? 0.8 : 1.0;\n    const fatigueScale = 1 + unit.fatigue * 0.3;\n    const shock = baseLoss * flankFactor * leaderBonus * fatigueScale;\n    const nextMorale = Math.max(0, unit.morale - shock);\n    if (nextMorale < 0.35 && unit.state !== \"routing\") {\n      unit.state = \"routing\";\n      unit.routeTimer = 5.0;\n    }\n    unit.morale = nextMorale;\n    return nextMorale;\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  applyMoraleShock(unit: Unit, damage: number, flank: boolean): number {\n    const baseLoss = damage * 0.04;\n    const flankFactor = flank ? 1.4 : 1.0;\n    const leaderBonus = unit.hasLeader ? 0.8 : 1.0;\n    const fatigueScale = 1 + unit.fatigue * 0.3;\n    const shock = baseLoss * flankFactor * leaderBonus * fatigueScale;\n    const nextMorale = Math.max(0, unit.morale - shock);\n    if (nextMorale < 0.25 && unit.state !== \"routing\") {\n      unit.state = \"routing\";\n      unit.routeTimer = 5.0;\n    }\n    unit.morale = nextMorale;\n    return nextMorale;\n  }\n}\n",
+      "reference_edit": {
+        "path": "src/sim/BattleSim.ts",
+        "edits": [
+          {
+            "oldText": "  applyMoraleShock(unit: Unit, damage: number, flank: boolean): number {\n    const baseLoss = damage * 0.04;\n    const flankFactor = flank ? 1.4 : 1.0;\n    const leaderBonus = unit.hasLeader ? 0.8 : 1.0;\n    const fatigueScale = 1 + unit.fatigue * 0.3;\n    const shock = baseLoss * flankFactor * leaderBonus * fatigueScale;\n    const nextMorale = Math.max(0, unit.morale - shock);\n    if (nextMorale < 0.35 && unit.state !== \"routing\") {\n      unit.state = \"routing\";\n      unit.routeTimer = 5.0;\n    }\n    unit.morale = nextMorale;\n    return nextMorale;\n  }",
+            "newText": "  applyMoraleShock(unit: Unit, damage: number, flank: boolean): number {\n    const baseLoss = damage * 0.04;\n    const flankFactor = flank ? 1.4 : 1.0;\n    const leaderBonus = unit.hasLeader ? 0.8 : 1.0;\n    const fatigueScale = 1 + unit.fatigue * 0.3;\n    const shock = baseLoss * flankFactor * leaderBonus * fatigueScale;\n    const nextMorale = Math.max(0, unit.morale - shock);\n    if (nextMorale < 0.25 && unit.state !== \"routing\") {\n      unit.state = \"routing\";\n      unit.routeTimer = 5.0;\n    }\n    unit.morale = nextMorale;\n    return nextMorale;\n  }"
+          }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "nextMorale < 0.25" },
+        { "type": "not_contains", "value": "nextMorale < 0.35" },
+        { "type": "line_indent", "substring": "applyMoraleShock(", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "multiline-method", "incident"]
+    },
+    {
+      "id": "inc-03-indent-2to3-after-inspect",
+      "incident_ref": "req-1414",
+      "observed_failure": "actual 2 spaces, emitted 3 spaces after mid-file read slice",
+      "cohort": "incidents",
+      "path": "src/sim/BattleSim.ts",
+      "language": "typescript",
+      "prompt": "Update resolveRally in src/sim/BattleSim.ts (shown as a mid-file read slice) so the rally timer resets to 3.0 instead of 4.5. Preserve exact indentation.",
+      "read_window": { "offset": 6, "limit": 8 },
+      "input_content": "export class BattleSim {\n  readonly minRallyMorale = 0.4;\n  readonly rallyRadius = 18;\n  readonly tickRate = 60;\n\n  resolveRally(unit: Unit, dt: number): void {\n    if (unit.state !== \"routing\") return;\n    if (unit.morale >= this.minRallyMorale) {\n      unit.routeTimer = 4.5;\n      unit.state = \"steady\";\n    }\n    unit.fatigue = Math.max(0, unit.fatigue - dt * 0.1);\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  readonly minRallyMorale = 0.4;\n  readonly rallyRadius = 18;\n  readonly tickRate = 60;\n\n  resolveRally(unit: Unit, dt: number): void {\n    if (unit.state !== \"routing\") return;\n    if (unit.morale >= this.minRallyMorale) {\n      unit.routeTimer = 3.0;\n      unit.state = \"steady\";\n    }\n    unit.fatigue = Math.max(0, unit.fatigue - dt * 0.1);\n  }\n}\n",
+      "reference_edit": {
+        "path": "src/sim/BattleSim.ts",
+        "edits": [
+          {
+            "oldText": "  resolveRally(unit: Unit, dt: number): void {\n    if (unit.state !== \"routing\") return;\n    if (unit.morale >= this.minRallyMorale) {\n      unit.routeTimer = 4.5;\n      unit.state = \"steady\";\n    }\n    unit.fatigue = Math.max(0, unit.fatigue - dt * 0.1);\n  }",
+            "newText": "  resolveRally(unit: Unit, dt: number): void {\n    if (unit.state !== \"routing\") return;\n    if (unit.morale >= this.minRallyMorale) {\n      unit.routeTimer = 3.0;\n      unit.state = \"steady\";\n    }\n    unit.fatigue = Math.max(0, unit.fatigue - dt * 0.1);\n  }"
+          }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "unit.routeTimer = 3.0;" },
+        { "type": "not_contains", "value": "unit.routeTimer = 4.5;" },
+        { "type": "line_indent", "substring": "resolveRally(", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "mid-file-slice", "incident"]
+    },
+    {
+      "id": "inc-04-indent-2to3-adjacent",
+      "incident_ref": "req-1417",
+      "observed_failure": "actual 2 spaces, emitted 3 spaces on block with blank line and comment",
+      "cohort": "incidents",
+      "path": "src/sim/BattleSim.ts",
+      "language": "typescript",
+      "prompt": "In src/sim/BattleSim.ts, change defaultPursuitSpeed from 1.1 to 1.3 inside stepPursuit.",
+      "read_window": { "offset": 3, "limit": 9 },
+      "input_content": "export class BattleSim {\n  // Apply catch-up velocity for pursuing squads.\n  stepPursuit(unit: Unit, target: Unit, dt: number): void {\n    const defaultPursuitSpeed = 1.1;\n\n    const dx = target.x - unit.x;\n    const dz = target.z - unit.z;\n    unit.x += dx * defaultPursuitSpeed * dt;\n    unit.z += dz * defaultPursuitSpeed * dt;\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  // Apply catch-up velocity for pursuing squads.\n  stepPursuit(unit: Unit, target: Unit, dt: number): void {\n    const defaultPursuitSpeed = 1.3;\n\n    const dx = target.x - unit.x;\n    const dz = target.z - unit.z;\n    unit.x += dx * defaultPursuitSpeed * dt;\n    unit.z += dz * defaultPursuitSpeed * dt;\n  }\n}\n",
+      "reference_edit": {
+        "path": "src/sim/BattleSim.ts",
+        "edits": [
+          {
+            "oldText": "  stepPursuit(unit: Unit, target: Unit, dt: number): void {\n    const defaultPursuitSpeed = 1.1;\n\n    const dx = target.x - unit.x;",
+            "newText": "  stepPursuit(unit: Unit, target: Unit, dt: number): void {\n    const defaultPursuitSpeed = 1.3;\n\n    const dx = target.x - unit.x;"
+          }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "defaultPursuitSpeed = 1.3;" },
+        { "type": "not_contains", "value": "defaultPursuitSpeed = 1.1;" },
+        { "type": "line_indent", "substring": "stepPursuit(", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "comment-blank", "incident"]
+    },
+    {
+      "id": "inc-05-indent-2to4-generics",
+      "incident_ref": "req-1418",
+      "observed_failure": "actual 2 spaces, emitted 4 spaces on generic method",
+      "cohort": "incidents",
+      "path": "src/sim/BattleSim.ts",
+      "language": "typescript",
+      "prompt": "In src/sim/BattleSim.ts, update filterByProgram so it matches programs with priority >= 2 instead of priority >= 1. Preserve exact generics and indentation.",
+      "read_window": { "offset": 3, "limit": 8 },
+      "input_content": "export class BattleSim {\n  private readonly programs: Array<MotorProgram<\"flee\" | \"steady\">> = [];\n\n  filterByProgram<T extends MotorProgram<\"flee\">>(pred: (p: T) => boolean): T[] {\n    return this.programs\n      .filter((p): p is T => p.priority >= 1 && pred(p as T));\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  private readonly programs: Array<MotorProgram<\"flee\" | \"steady\">> = [];\n\n  filterByProgram<T extends MotorProgram<\"flee\">>(pred: (p: T) => boolean): T[] {\n    return this.programs\n      .filter((p): p is T => p.priority >= 2 && pred(p as T));\n  }\n}\n",
+      "reference_edit": {
+        "path": "src/sim/BattleSim.ts",
+        "edits": [
+          {
+            "oldText": "  filterByProgram<T extends MotorProgram<\"flee\">>(pred: (p: T) => boolean): T[] {\n    return this.programs\n      .filter((p): p is T => p.priority >= 1 && pred(p as T));\n  }",
+            "newText": "  filterByProgram<T extends MotorProgram<\"flee\">>(pred: (p: T) => boolean): T[] {\n    return this.programs\n      .filter((p): p is T => p.priority >= 2 && pred(p as T));\n  }"
+          }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "p.priority >= 2" },
+        { "type": "not_contains", "value": "p.priority >= 1" },
+        { "type": "contains", "value": "MotorProgram<\"flee\">" },
+        { "type": "line_indent", "substring": "filterByProgram<", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "generics", "incident"]
+    }
+  ]
+}

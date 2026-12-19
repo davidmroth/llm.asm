@@ -263,8 +263,18 @@ impl Backend for Worker {
             Vec::new()
         };
         let ephemeral = job.is_correction();
+        let trace_tokens = job.has_tool_trace();
+        if trace_tokens {
+            job.record_current_trace_input();
+        }
         socket
-            .write_u32_le(encode_limit_word(job.limit, self.cache, vision, ephemeral))
+            .write_u32_le(encode_limit_word(
+                job.limit,
+                self.cache,
+                vision,
+                ephemeral,
+                trace_tokens,
+            ))
             .await?;
         socket.write_all(&job.input).await?;
         socket.write_all(&frame).await?;
@@ -352,6 +362,13 @@ impl Backend for Worker {
                 socket.write_u32_le(rank).await?;
                 frame = socket.read_u32_le().await?;
             }
+            // Trace frames (-4, token_id) precede the token bytes for the same grant
+            // word; read the following frame without sending another grant word.
+            while trace_tokens && frame == 0xffff_fffc {
+                let token_id = socket.read_u32_le().await?;
+                job.record_trace_token_id(token_id);
+                frame = socket.read_u32_le().await?;
+            }
             let size = match frame {
                 u32::MAX => continue, // prefill chunk complete
                 0xffff_fffe if !vision && self.disk.is_some() => {
@@ -432,11 +449,18 @@ impl Backend for Worker {
     }
 }
 
-fn encode_limit_word(limit: u32, cache: bool, vision: bool, preserve_prefix: bool) -> u32 {
+fn encode_limit_word(
+    limit: u32,
+    cache: bool,
+    vision: bool,
+    preserve_prefix: bool,
+    trace_tokens: bool,
+) -> u32 {
     limit
         | (u32::from(!cache || vision) << 31)
         | (u32::from(vision) << 30)
         | (u32::from(preserve_prefix) << 29)
+        | (u32::from(trace_tokens) << 28)
 }
 
 pub struct Mock(pub Duration);
@@ -477,12 +501,26 @@ impl Backend for Mock {
 }
 
 #[test]
-fn limit_word_flags_encode_cache_vision_and_preserve_prefix() {
-    assert_eq!(encode_limit_word(128, true, false, false), 128);
-    assert_eq!(encode_limit_word(128, false, false, false), 128 | (1 << 31));
+fn limit_word_flags_encode_cache_vision_preserve_prefix_and_trace() {
+    assert_eq!(encode_limit_word(128, true, false, false, false), 128);
     assert_eq!(
-        encode_limit_word(128, true, true, false),
+        encode_limit_word(128, false, false, false, false),
+        128 | (1 << 31)
+    );
+    assert_eq!(
+        encode_limit_word(128, true, true, false, false),
         128 | (1 << 31) | (1 << 30)
     );
-    assert_eq!(encode_limit_word(128, true, false, true), 128 | (1 << 29));
+    assert_eq!(
+        encode_limit_word(128, true, false, true, false),
+        128 | (1 << 29)
+    );
+    assert_eq!(
+        encode_limit_word(128, true, false, false, true),
+        128 | (1 << 28)
+    );
+    assert_eq!(
+        encode_limit_word(128, true, false, true, true),
+        128 | (1 << 29) | (1 << 28)
+    );
 }

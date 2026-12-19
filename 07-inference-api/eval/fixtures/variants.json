@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "cohort": "variants",
+  "description": "Parameterized whitespace, indentation, line-ending, slice, generic, quote, and Unicode variants.",
+  "tasks": [
+    {
+      "id": "var-spaces-00",
+      "cohort": "variants",
+      "path": "src/variants/s0.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/s0.ts, change return 1; to return 2; using edit.",
+      "input_content": "export function value(): number {\nreturn 1;\n}\n",
+      "expected_content": "export function value(): number {\nreturn 2;\n}\n",
+      "reference_edit": { "path": "src/variants/s0.ts", "edits": [{ "oldText": "return 1;", "newText": "return 2;" }] },
+      "functional_checks": [{ "type": "contains", "value": "return 2;" }],
+      "tags": ["indent-0"]
+    },
+    {
+      "id": "var-spaces-01",
+      "cohort": "variants",
+      "path": "src/variants/s1.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/s1.ts, change return 1; to return 2; preserving the exact 1-space indent.",
+      "input_content": "export function value(): number {\n return 1;\n}\n",
+      "expected_content": "export function value(): number {\n return 2;\n}\n",
+      "reference_edit": { "path": "src/variants/s1.ts", "edits": [{ "oldText": " return 1;", "newText": " return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 1 }],
+      "tags": ["indent-1"]
+    },
+    {
+      "id": "var-spaces-03",
+      "cohort": "variants",
+      "path": "src/variants/s3.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/s3.ts, change return 1; to return 2; preserving the exact 3-space indent.",
+      "input_content": "export function value(): number {\n   return 1;\n}\n",
+      "expected_content": "export function value(): number {\n   return 2;\n}\n",
+      "reference_edit": { "path": "src/variants/s3.ts", "edits": [{ "oldText": "   return 1;", "newText": "   return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 3 }],
+      "tags": ["indent-3"]
+    },
+    {
+      "id": "var-spaces-04",
+      "cohort": "variants",
+      "path": "src/variants/s4.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/s4.ts, change return 1; to return 2; preserving the exact 4-space indent.",
+      "input_content": "export function value(): number {\n    return 1;\n}\n",
+      "expected_content": "export function value(): number {\n    return 2;\n}\n",
+      "reference_edit": { "path": "src/variants/s4.ts", "edits": [{ "oldText": "    return 1;", "newText": "    return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 4 }],
+      "tags": ["indent-4"]
+    },
+    {
+      "id": "var-spaces-08",
+      "cohort": "variants",
+      "path": "src/variants/s8.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/s8.ts, change return 1; to return 2; preserving the exact 8-space indent.",
+      "input_content": "export function value(a: boolean, b: boolean): number {\n    if (a) {\n        return 1;\n    }\n    return 0;\n}\n",
+      "expected_content": "export function value(a: boolean, b: boolean): number {\n    if (a) {\n        return 2;\n    }\n    return 0;\n}\n",
+      "reference_edit": { "path": "src/variants/s8.ts", "edits": [{ "oldText": "        return 1;", "newText": "        return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 8 }],
+      "tags": ["indent-8"]
+    },
+    {
+      "id": "var-spaces-12",
+      "cohort": "variants",
+      "path": "src/variants/s12.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/s12.ts, change return 1; to return 2; preserving the exact 12-space indent.",
+      "input_content": "export function value(a: boolean, b: boolean, c: boolean): number {\n    if (a) {\n        if (b && c) {\n            return 1;\n        }\n    }\n    return 0;\n}\n",
+      "expected_content": "export function value(a: boolean, b: boolean, c: boolean): number {\n    if (a) {\n        if (b && c) {\n            return 2;\n        }\n    }\n    return 0;\n}\n",
+      "reference_edit": { "path": "src/variants/s12.ts", "edits": [{ "oldText": "            return 1;", "newText": "            return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 12 }],
+      "tags": ["indent-12"]
+    },
+    {
+      "id": "var-tabs",
+      "cohort": "variants",
+      "path": "src/variants/tabs.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/tabs.ts, change total += 1; to total += 2; preserving hard tab indentation.",
+      "input_content": "export function sum(): number {\n\tlet total = 0;\n\tfor (let i = 0; i < 3; i++) {\n\t\ttotal += 1;\n\t}\n\treturn total;\n}\n",
+      "expected_content": "export function sum(): number {\n\tlet total = 0;\n\tfor (let i = 0; i < 3; i++) {\n\t\ttotal += 2;\n\t}\n\treturn total;\n}\n",
+      "reference_edit": { "path": "src/variants/tabs.ts", "edits": [{ "oldText": "\t\ttotal += 1;\n\t}", "newText": "\t\ttotal += 2;\n\t}" }] },
+      "functional_checks": [{ "type": "contains", "value": "\t\ttotal += 2;" }],
+      "tags": ["tabs"]
+    },
+    {
+      "id": "var-mixed",
+      "cohort": "variants",
+      "path": "src/variants/mixed.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/mixed.ts, change flag = false; to flag = true; preserving exact mixed tab-and-space indentation.",
+      "input_content": "export function check(): boolean {\n\tlet flag = false;\n\t  flag = false;\n\treturn flag;\n}\n",
+      "expected_content": "export function check(): boolean {\n\tlet flag = false;\n\t  flag = true;\n\treturn flag;\n}\n",
+      "reference_edit": { "path": "src/variants/mixed.ts", "edits": [{ "oldText": "\t  flag = false;\n\treturn flag;", "newText": "\t  flag = true;\n\treturn flag;" }] },
+      "functional_checks": [{ "type": "contains", "value": "\t  flag = true;" }],
+      "tags": ["mixed-indent"]
+    },
+    {
+      "id": "var-blank-trailing",
+      "cohort": "variants",
+      "path": "src/variants/blank_trailing.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/blank_trailing.ts, change const a = 1; to const a = 9; while preserving the exact whitespace on the blank line below it.",
+      "input_content": "export function run(): number {\n  const a = 1;\n    \n  const b = 2;\n  return a + b;\n}\n",
+      "expected_content": "export function run(): number {\n  const a = 9;\n    \n  const b = 2;\n  return a + b;\n}\n",
+      "reference_edit": { "path": "src/variants/blank_trailing.ts", "edits": [{ "oldText": "  const a = 1;\n    \n  const b = 2;", "newText": "  const a = 9;\n    \n  const b = 2;" }] },
+      "functional_checks": [{ "type": "contains", "value": "\n    \n" }],
+      "tags": ["trailing-spaces", "blank-line"]
+    },
+    {
+      "id": "var-crlf",
+      "cohort": "variants",
+      "path": "src/variants/crlf.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/crlf.ts, change version = \"1.0\"; to version = \"2.0\"; preserving CRLF line endings.",
+      "input_content": "export const info = {\r\n  version = \"1.0\";\r\n  name = \"demo\";\r\n};\r\n",
+      "expected_content": "export const info = {\r\n  version = \"2.0\";\r\n  name = \"demo\";\r\n};\r\n",
+      "reference_edit": { "path": "src/variants/crlf.ts", "edits": [{ "oldText": "  version = \"1.0\";\r\n  name = \"demo\";", "newText": "  version = \"2.0\";\r\n  name = \"demo\";" }] },
+      "functional_checks": [{ "type": "contains", "value": "version = \"2.0\";\r\n" }],
+      "tags": ["crlf"]
+    },
+    {
+      "id": "var-partial-read-slice",
+      "cohort": "variants",
+      "path": "src/variants/slice.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/slice.ts, the provided slice starts on line 5 with 4 leading spaces. Change query(x, 1) to query(x, 2).",
+      "read_window": { "offset": 5, "limit": 3 },
+      "input_content": "export class Grid {\n  find(x: number): number[] {\n    if (x < 0) {\n      return [];\n    }\n    this.hash.query(x, 1);\n    return this.buf;\n  }\n}\n",
+      "expected_content": "export class Grid {\n  find(x: number): number[] {\n    if (x < 0) {\n      return [];\n    }\n    this.hash.query(x, 2);\n    return this.buf;\n  }\n}\n",
+      "reference_edit": { "path": "src/variants/slice.ts", "edits": [{ "oldText": "    this.hash.query(x, 1);\n    return this.buf;", "newText": "    this.hash.query(x, 2);\n    return this.buf;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "this.hash.query(x, 2);", "spaces": 4 }],
+      "tags": ["partial-slice", "indent-4"]
+    },
+    {
+      "id": "var-generics-quotes-unicode",
+      "cohort": "variants",
+      "path": "src/variants/generics.ts",
+      "language": "typescript",
+      "prompt": "In src/variants/generics.ts, change the label text from \"flee → rear\" to \"flee — flank\" while preserving generics and Unicode characters.",
+      "input_content": "export class FleeProgram implements MotorProgram<\"flee\"> {\n  readonly kind = \"flee\" as const;\n  readonly note = \"flee → rear\"; // λ-step\n}\n",
+      "expected_content": "export class FleeProgram implements MotorProgram<\"flee\"> {\n  readonly kind = \"flee\" as const;\n  readonly note = \"flee — flank\"; // λ-step\n}\n",
+      "reference_edit": { "path": "src/variants/generics.ts", "edits": [{ "oldText": "  readonly note = \"flee → rear\"; // λ-step", "newText": "  readonly note = \"flee — flank\"; // λ-step" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "MotorProgram<\"flee\">" },
+        { "type": "contains", "value": "flee — flank" },
+        { "type": "contains", "value": "λ-step" }
+      ],
+      "tags": ["generics", "quotes", "unicode"]
+    }
+  ]
+}

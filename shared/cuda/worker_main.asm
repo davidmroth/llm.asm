@@ -44,6 +44,7 @@ discovery: resb 1
 disk: resb 1
 loading: resb 1
 preserve: resb 1
+trace_tokens: resb 1
 anchor: resd 1
 sample_k: resd 1
 candidates: resq 256
@@ -175,6 +176,9 @@ _start:
     ; (used for ephemeral tool-call correction passes).
     btr     dword [limit], 29
     setc    byte [preserve]
+    ; Limit bit 28 enables opt-in selected-token-ID tracing frames (-4, id).
+    btr     dword [limit], 28
+    setc    byte [trace_tokens]
 .check_length:
     test    r12, r12
     jz      .stop
@@ -361,6 +365,13 @@ _start:
     cmp     eax, [g_cfg_vocab]
     jae     fail
     mov     ebx, eax
+    cmp     byte [trace_tokens], 0
+    je      .emit_bytes
+    mov     eax, -4
+    call    send_word
+    mov     eax, ebx
+    call    send_word
+.emit_bytes:
     mov     rcx, [g_ctx + CTX_TOK_OFFS_PTR]
     mov     r13d, [rcx + rbx*4]
     mov     eax, [rcx + rbx*4 + 4]

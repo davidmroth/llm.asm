@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "benchmark_id": "asm-flash-next-edit-v1",
+  "pinned_runtime": {
+    "asm_repo": "projects/asm",
+    "asm_branch": "feature/flash-next-vision",
+    "asm_commit": "64d5ce71470cc51ed7391142f8ef8db7b64b6798",
+    "mobilecode_parent_commit": "b4fdd44c4813d8826a81c3860efa525abf28f436",
+    "mobilecode_submodule_commit": "ce29446f29a9174b4f95f32d874e80e0a1cfbc30",
+    "model_id": "qwen3.8-flash-next",
+    "model_variants": {
+      "default": "qwen3.8-flash-next",
+      "none": "qwen3.8-flash-next-none",
+      "low": "qwen3.8-flash-next-low",
+      "medium": "qwen3.8-flash-next-medium",
+      "xhigh": "qwen3.8-flash-next-xhigh"
+    },
+    "tokenizer_artifacts": {
+      "host": "ai.home.arpa",
+      "dir": "/home/bot/models/Qwen3.8-Flash-Next",
+      "tokenizer_json_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+      "chat_template_jinja_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+      "config_json_sha256": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b"
+    },
+    "model_artifacts": {
+      "flash_next_asmbin_bytes": 71925274176,
+      "flash_next_ple_bin_bytes": 102400492032,
+      "q2_gguf_shard1_bytes": 37623740192
+    },
+    "docker_images": {
+      "python": "python:3.12-slim",
+      "python_id": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+      "rust": "rust:1-bookworm",
+      "rust_id": "sha256:21651606bf220133579a547a6ade7c36c0f2bf4eecd106eef1bb84f547dd5206",
+      "pi_oracle": "mobilecode-pi:local",
+      "pi_oracle_id": "sha256:665fbbf4e0006ee413bf72b41d9e17499436511d03fc5e9837000b101e6c4d42"
+    }
+  },
+  "cohorts": {
+    "incidents": {
+      "file": "fixtures/incidents.json",
+      "role": "reproduction",
+      "task_count": 5
+    },
+    "variants": {
+      "file": "fixtures/variants.json",
+      "role": "generalization",
+      "task_count": 12
+    },
+    "heldout": {
+      "file": "fixtures/heldout.json",
+      "role": "heldout",
+      "task_count": 6
+    }
+  },
+  "expected_hashes_file": "fixtures/expected_hashes.json",
+  "mutations_file": "fixtures/mutations.json",
+  "regimes": {
+    "greedy": {
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "seeds": [0]
+    },
+    "sampled": {
+      "temperature": 1.0,
+      "top_k": 20,
+      "top_p": 0.95,
+      "seeds": [101, 202, 303]
+    }
+  },
+  "budgets": {
+    "max_output_tokens": 4096,
+    "per_trial_timeout_s": 120,
+    "max_recovery_attempts": 2,
+    "total_wall_clock_s": 3600,
+    "max_trials_per_run": 100
+  },
+  "safety": {
+    "forbidden_production_hosts": ["opencode.home.arpa", "mobilecode.efficientitpros.com"],
+    "production_inference_host": "ai.home.arpa",
+    "production_inference_port": 8080,
+    "min_free_gpu_mib_per_device": 20480,
+    "trace_conversation_prefix": "asm-eval-"
+  },
+  "thresholds": {
+    "deterministic_byte_token_parity": 1.0,
+    "mutation_detection_rate": 1.0
+  }
+}

@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const MAX_INPUT: usize = 4 * 1024 * 1024;
+const MAX_WIRE_INPUT: usize = 8 * 1024 * 1024;
 pub const CONTEXT_TOKENS: u32 = 524_288;
 pub const MODEL: &str = "qwen4-35b-a3b";
 
@@ -124,7 +125,7 @@ fn images_follow_content_order_across_messages() {
 }
 
 #[derive(Default)]
-struct Prompt(Vec<u8>, Vec<image::RgbImage>);
+struct Prompt(Vec<u8>, Vec<image::RgbImage>, usize);
 
 impl Prompt {
     fn thinking(&mut self, reasoning: Option<&str>) {
@@ -140,12 +141,14 @@ impl Prompt {
 
     fn token(&mut self, id: u32) {
         self.0.extend((id | 0x80000000).to_le_bytes());
+        self.2 += 1;
     }
 
     fn text(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.0.extend((text.len() as u32).to_le_bytes());
-            self.0.extend(text.as_bytes());
+        for piece in crate::pretokenize::split(text) {
+            self.0.extend((piece.len() as u32).to_le_bytes());
+            self.0.extend(piece.as_bytes());
+            self.2 += piece.len();
         }
     }
 
@@ -523,8 +526,8 @@ impl Adapter for Profile {
             }
             p.text(request.prompt.as_deref().ok_or("prompt required")?);
         }
-        if p.0.is_empty() || p.0.len() > MAX_INPUT {
-            return Err("empty prompt or prompt exceeds 4 MiB");
+        if p.0.is_empty() || p.2 > MAX_INPUT || p.0.len() > MAX_WIRE_INPUT {
+            return Err("empty prompt or prompt exceeds limit");
         }
         p.0.extend(0u32.to_le_bytes());
         p.0.shrink_to_fit();
@@ -562,7 +565,7 @@ impl Adapter for Profile {
             "\n<function=".to_owned()
         };
         suffix.text(&prefix);
-        if input.len() + suffix.0.len() > MAX_INPUT {
+        if input.len() + suffix.0.len() > MAX_WIRE_INPUT {
             return None;
         }
         input.truncate(input.len() - 4);

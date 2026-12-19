@@ -2,6 +2,7 @@ mod anchors;
 mod dashboard;
 mod disk;
 mod model;
+mod pretokenize;
 mod qwen;
 mod scheduler;
 #[cfg(test)]

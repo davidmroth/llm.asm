@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "cohort": "heldout",
+  "description": "Held-out task families not seen during tuning, including TSX, Python, Rust, multi-edit, nested objects, and read-to-edit journey.",
+  "tasks": [
+    {
+      "id": "held-jsx-angles",
+      "cohort": "heldout",
+      "path": "src/ui/Badge.tsx",
+      "language": "tsx",
+      "prompt": "In src/ui/Badge.tsx, change the fallback label from \"Idle\" to \"Ready\" inside the generic component.",
+      "input_content": "export function Badge<T extends string>({ item }: { item?: T }) {\n  return (\n    <div data-ok={item ? \"yes\" : \"no\"}>\n      <span>{item ?? \"Idle\"}</span>\n    </div>\n  );\n}\n",
+      "expected_content": "export function Badge<T extends string>({ item }: { item?: T }) {\n  return (\n    <div data-ok={item ? \"yes\" : \"no\"}>\n      <span>{item ?? \"Ready\"}</span>\n    </div>\n  );\n}\n",
+      "reference_edit": { "path": "src/ui/Badge.tsx", "edits": [{ "oldText": "      <span>{item ?? \"Idle\"}</span>", "newText": "      <span>{item ?? \"Ready\"}</span>" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "<span>{item ?? \"Ready\"}</span>" },
+        { "type": "line_indent", "substring": "<span>{item ?? \"Ready\"}</span>", "spaces": 6 }
+      ],
+      "tags": ["tsx", "angle-brackets", "heldout"]
+    },
+    {
+      "id": "held-python-block",
+      "cohort": "heldout",
+      "path": "src/sim/morale.py",
+      "language": "python",
+      "prompt": "In src/sim/morale.py, change the floor value from 0.1 to 0.2 while keeping 4-space Python indentation.",
+      "input_content": "def clamp_morale(value: float) -> float:\n    \"\"\"Keep morale inside valid bounds.\"\"\"\n    if value < 0.1:\n        return 0.1\n    return min(1.0, value)\n",
+      "expected_content": "def clamp_morale(value: float) -> float:\n    \"\"\"Keep morale inside valid bounds.\"\"\"\n    if value < 0.2:\n        return 0.2\n    return min(1.0, value)\n",
+      "reference_edit": { "path": "src/sim/morale.py", "edits": [{ "oldText": "    if value < 0.1:\n        return 0.1", "newText": "    if value < 0.2:\n        return 0.2" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "    if value < 0.2:\n        return 0.2" }
+      ],
+      "tags": ["python", "indent-4", "heldout"]
+    },
+    {
+      "id": "held-rust-match",
+      "cohort": "heldout",
+      "path": "src/engine/state.rs",
+      "language": "rust",
+      "prompt": "In src/engine/state.rs, change the Rout arm weight from 0.5 to 0.25 preserving exact indentation and match syntax.",
+      "input_content": "pub fn weight<'a>(state: &'a str) -> f32 {\n    match state {\n        \"steady\" => 1.0,\n        \"rout\" => 0.5,\n        _ => 0.0,\n    }\n}\n",
+      "expected_content": "pub fn weight<'a>(state: &'a str) -> f32 {\n    match state {\n        \"steady\" => 1.0,\n        \"rout\" => 0.25,\n        _ => 0.0,\n    }\n}\n",
+      "reference_edit": { "path": "src/engine/state.rs", "edits": [{ "oldText": "        \"rout\" => 0.5,", "newText": "        \"rout\" => 0.25," }] },
+      "functional_checks": [
+        { "type": "line_indent", "substring": "\"rout\" => 0.25,", "spaces": 8 }
+      ],
+      "tags": ["rust", "indent-8", "heldout"]
+    },
+    {
+      "id": "held-multi-edit",
+      "cohort": "heldout",
+      "path": "src/sim/config.ts",
+      "language": "typescript",
+      "prompt": "In src/sim/config.ts, change maxUnits from 120 to 160 and tickMs from 16 to 20 in a single edit call with two edits entries.",
+      "input_content": "export const CONFIG = {\n  maxUnits: 120,\n  debug: false,\n  tickMs: 16,\n};\n",
+      "expected_content": "export const CONFIG = {\n  maxUnits: 160,\n  debug: false,\n  tickMs: 20,\n};\n",
+      "reference_edit": {
+        "path": "src/sim/config.ts",
+        "edits": [
+          { "oldText": "  maxUnits: 120,", "newText": "  maxUnits: 160," },
+          { "oldText": "  tickMs: 16,", "newText": "  tickMs: 20," }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "maxUnits: 160," },
+        { "type": "contains", "value": "tickMs: 20," }
+      ],
+      "tags": ["multi-edit", "heldout"]
+    },
+    {
+      "id": "held-nested-object",
+      "cohort": "heldout",
+      "path": "src/sim/formation.ts",
+      "language": "typescript",
+      "prompt": "In src/sim/formation.ts, update spacing.depth from 2.0 to 2.5 inside the nested object literal.",
+      "input_content": "export const FORMATION = {\n  wedge: {\n    spacing: {\n      width: 1.5,\n      depth: 2.0,\n    },\n  },\n};\n",
+      "expected_content": "export const FORMATION = {\n  wedge: {\n    spacing: {\n      width: 1.5,\n      depth: 2.5,\n    },\n  },\n};\n",
+      "reference_edit": { "path": "src/sim/formation.ts", "edits": [{ "oldText": "      depth: 2.0,", "newText": "      depth: 2.5," }] },
+      "functional_checks": [
+        { "type": "line_indent", "substring": "depth: 2.5,", "spaces": 6 }
+      ],
+      "tags": ["nested-object", "indent-6", "heldout"]
+    },
+    {
+      "id": "held-read-to-edit-journey",
+      "cohort": "heldout",
+      "journey": true,
+      "path": "src/sim/journey.ts",
+      "language": "typescript",
+      "prompt": "First call read on src/sim/journey.ts with offset 4 and limit 5, then call edit to change speed from 3.5 to 4.2 using the exact indentation returned by read.",
+      "read_window": { "offset": 4, "limit": 5 },
+      "input_content": "export class Journey {\n  active = true;\n\n  advance(dt: number): number {\n    const speed = 3.5;\n    return this.active ? speed * dt : 0;\n  }\n}\n",
+      "expected_content": "export class Journey {\n  active = true;\n\n  advance(dt: number): number {\n    const speed = 4.2;\n    return this.active ? speed * dt : 0;\n  }\n}\n",
+      "reference_edit": { "path": "src/sim/journey.ts", "edits": [{ "oldText": "    const speed = 3.5;", "newText": "    const speed = 4.2;" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "const speed = 4.2;" },
+        { "type": "line_indent", "substring": "const speed = 4.2;", "spaces": 4 }
+      ],
+      "tags": ["read-to-edit", "journey", "heldout"]
+    }
+  ]
+}
