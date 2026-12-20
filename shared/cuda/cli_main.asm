@@ -64,7 +64,12 @@ msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bi
 %ifdef MODEL_Q2_GGUF
                 db " [--q2-gguf <first-shard.gguf>]"
 %endif
-                db " [--reference-prefill] [--raw] [--think] [-n <tokens>]", 10, 0
+                db " [--reference-prefill] [--serial-prefill] [--gpu-experts-only]"
+%ifdef MODEL_DUAL_GPU
+                db " [--dump-residual]"
+%endif
+                db 10
+                db " [--raw] [--think] [-n <tokens>]", 10, 0
 %ifdef MODEL_Q2_GGUF
 extern g_q2_path
 flag_q2: db "--q2-gguf", 0
@@ -73,6 +78,14 @@ msg_q2: db "Experts     : Q2_0 GGUF, all 24576 resident across two GPUs", 10, 0
 flag_file: db "--prompt-file",0
 flag_profile: db "--profile-prefill",0
 flag_reference: db "--reference-prefill",0
+flag_serial: db "--serial-prefill",0
+flag_gpu_experts: db "--gpu-experts-only",0
+%ifdef MODEL_DUAL_GPU
+flag_dump: db "--dump-residual",0
+extern g_pf_dump
+%endif
+extern g_pf_force_serial
+extern g_cpu_expert_off
 msg_encode: db "Prompt encoding ms: ",0
 msg_input: db "[ERR] Cannot read prompt, empty input, or prompt exceeds 4 MiB or context capacity",10,0
 msg_gpu:        db "GPU 0       : ", 0
@@ -86,6 +99,7 @@ msg_prefill:    db "Prefill     : ", 0
 msg_prefill_u:  db " prompt tokens (", 0
 msg_prefill_u2: db " tok/s, TTFT ", 0
 msg_prefill_u3: db " ms)", 10, 0
+msg_first:      db "First token: ", 0
 msg_gen_hdr:    db "Generated token IDs: ", 0
 msg_sp:         db " ", 0
 msg_perf:       db 10, "Decode speed: ", 0
@@ -130,6 +144,8 @@ g_ple_path:     resq 1
 g_prompt_str:   resq 1
 g_max_seq:      resq 1
 g_bench_prefill: resq 1
+g_first_token:  resd 1
+g_have_first:   resb 1
 g_n_tokens:     resq 1
 g_raw_mode:     resq 1
 g_think_mode:   resq 1
@@ -296,6 +312,23 @@ _start:
     test    eax, eax
     jnz     .opt_reference
     mov     rdi, rbx
+    lea     rsi, [rel flag_serial]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_serial
+    mov     rdi, rbx
+    lea     rsi, [rel flag_gpu_experts]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_gpu_experts
+%ifdef MODEL_DUAL_GPU
+    mov     rdi, rbx
+    lea     rsi, [rel flag_dump]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_dump
+%endif
+    mov     rdi, rbx
     lea     rsi, [rel flag_file]
     call    str_eq
     test    eax, eax
@@ -373,6 +406,20 @@ _start:
     mov     byte [rel pf_reference], 1
     inc     r14
     jmp     .arg_lp
+.opt_serial:
+    mov     byte [rel g_pf_force_serial], 1
+    inc     r14
+    jmp     .arg_lp
+.opt_gpu_experts:
+    mov     byte [rel g_cpu_expert_off], 1
+    inc     r14
+    jmp     .arg_lp
+%ifdef MODEL_DUAL_GPU
+.opt_dump:
+    mov     byte [rel g_pf_dump], 1
+    inc     r14
+    jmp     .arg_lp
+%endif
 .opt_file:
     inc     r14
     cmp     r14, r12
@@ -652,6 +699,8 @@ _start:
     mov     edx, 1
     call    engine_forward_token
     mov     ebx, eax
+    mov     [rel g_first_token], eax
+    mov     byte [rel g_have_first], 1
     jmp     .prefill_done
 
 .bench_prefill_mode:
@@ -701,6 +750,8 @@ _start:
     mov     edx, 1
     call    engine_forward_token
     mov     ebx, eax
+    mov     [rel g_first_token], eax
+    mov     byte [rel g_have_first], 1
 
 .prefill_done:
     call    sys_clock_ns
@@ -735,6 +786,21 @@ _start:
     lea     rsi, [rel msg_prefill_u3]
     call    write_cstr
     add     rsp, 16
+    cmp     byte [rel g_have_first], 0
+    je      .start_decode
+    push    rbx
+    sub     rsp, 8
+    mov     edi, 1
+    lea     rsi, [rel msg_first]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_first_token]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    add     rsp, 8
+    pop     rbx
 
 .start_decode:
     call    sys_clock_ns

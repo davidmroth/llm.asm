@@ -34,6 +34,11 @@ QWEN4_OBJS   := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(BUILD)/expert_gem.o \
+	$(BUILD)/expert_partition.o \
+	$(BUILD)/expert_cpu.o \
+	$(BUILD)/prefill_bind.o \
+	$(BUILD)/prefill_split.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/cli_main.o
@@ -44,6 +49,11 @@ WORKER_OBJS  := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/worker_memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(BUILD)/expert_gem.o \
+	$(BUILD)/expert_partition.o \
+	$(BUILD)/expert_cpu.o \
+	$(BUILD)/prefill_bind.o \
+	$(BUILD)/prefill_split.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/worker_main.o
@@ -67,7 +77,7 @@ $(BUILD)/vision.o: $(SHARED_CUDA)/vision.asm $(SHARED_CUDA)/vision_weights.inc m
 worker: $(BUILD)/qwen4-worker
 
 $(BUILD)/qwen4-worker: $(WORKER_OBJS)
-	$(LD) $(LDFLAGS) $^ -lcuda -o $@
+	$(LD) $(LDFLAGS) $^ -lcuda -lpthread -lc -o $@
 
 $(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -100,7 +110,22 @@ $(BUILD)/worker_memory_manager.o: AFLAGS += -DQWEN4_WORKER
 $(BUILD)/worker_memory_manager.o: $(SHARED_CUDA)/memory_manager.asm $(SHARED_CUDA)/vision_positions.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(ENGINE_HDRS) | $(BUILD)
+$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_dma.inc $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_gem.o: $(SHARED_CUDA)/expert_gem.asm | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_partition.o: $(SHARED_CUDA)/expert_partition.asm $(SHARED_CUDA)/expert_partition.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_cpu.o: $(SHARED_CUDA)/expert_cpu.asm $(SHARED_CUDA)/expert_dma.inc $(SHARED_CUDA)/expert_partition.inc $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/prefill_bind.o: $(SHARED_CUDA)/prefill_bind.asm $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/prefill_split.o: $(SHARED_CUDA)/prefill_split.asm | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)
@@ -116,7 +141,7 @@ $(BENCH_TARGET): $(BENCH_OBJS)
 	$(LD) $(LDFLAGS) $(BENCH_OBJS) -lcuda -o $@
 
 $(QWEN4_TARGET): $(QWEN4_OBJS)
-	$(LD) $(LDFLAGS) $(QWEN4_OBJS) -lcuda -o $@
+	$(LD) $(LDFLAGS) $(QWEN4_OBJS) -lcuda -lpthread -lc -o $@
 
 run: $(BENCH_TARGET)
 	./$(BENCH_TARGET)

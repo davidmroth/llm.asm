@@ -33,6 +33,9 @@ stage selection
 stage full_attention
 stage routing
 stage expert_conversion
+stage expert_expand
+stage expert_upload
+stage expert_math
 stage expert_gate_up
 stage expert_down
 stage shared_and_merge
@@ -43,13 +46,14 @@ pf_newline: db 10,0
 pf_scale: dq 1000000.0
 
 section .bss
-pf_events: resq 1024
-pf_tags: resd 1024
+pf_events: resq 2048
+pf_tags: resd 2048
 pf_totals: resq stages
 pf_start: resq 1
 pf_count: resd 1
 pf_profile: resb 1
 pf_reference: resb 1
+global pf_active
 pf_active: resb 1
 
 section .text
@@ -73,7 +77,7 @@ pf_fail:
 pf_record:
     push rbx
     mov ebx, [rel pf_count]
-    cmp ebx, 1024
+    cmp ebx, 2048
     jae pf_fail
     mov [pf_tags + rbx*4], edi
     lea rdi, [pf_events + rbx*8]

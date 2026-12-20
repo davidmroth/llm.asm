@@ -221,6 +221,7 @@ q2_capturing:       resq 1
 %endif
 %ifdef MODEL_DUAL_GPU
 global g_dual_gpu
+global split_layer
 g_dual_gpu:         resq 1
 split_layer:        resq 1
 peer_rt:            resb CU_RT_SIZE
@@ -244,7 +245,7 @@ global qwen4_prefill_chunk
 
 %ifdef MODEL_DUAL_GPU
 extern cuda_init_device, cuda_stream_create, cuda_check_or_die
-extern cuCtxEnablePeerAccess, cuCtxSetCurrent, swap_expert_cache
+extern cuCtxEnablePeerAccess, cuCtxSetCurrent, swap_expert_cache, prefill_note_swap
 extern init_peer_prefill, swap_peer_prefill
 global engine_init_peer
 section .rodata
@@ -267,7 +268,8 @@ engine_init_peer:
     lea     rdi, [rel peer_rt]
     mov     esi, 1
     call    cuda_init_device
-    ; Recurrent state stays in GPU 0's UVA. Q2 replicates the dense slab.
+    ; Recurrent state stays in GPU 0's UVA. The second half of the dense
+    ; slab is replicated on GPU 1 so its projections do not cross the link.
     ; Each GPU owns its own stream, PTX handles and routed expert LRU.
     mov     rdi, [rel g_engine_rt + CU_RT_CTX]
     xor     esi, esi
@@ -314,6 +316,7 @@ switch_device:
     lea     rsi, [rel peer_context]
     call    cuda_check_or_die
     pop     rdi
+global swap_device
 swap_device:
     sub     rsp, 8
     call    swap_peer_prefill
@@ -323,7 +326,9 @@ swap_device:
     mov     rdx, [rel peer_stream]
     mov     [rel peer_stream], rax
     mov     [rel g_stream], rdx
-    jmp     swap_expert_cache
+    call    swap_expert_cache
+    call    prefill_note_swap
+    ret
 %endif
 
 ; PLE and the output head follow the omitted GPU 1 region in the file.

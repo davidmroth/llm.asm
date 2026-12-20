@@ -247,6 +247,9 @@ g_d_pf_v:           resq 1
 g_d_pf_a:           resq 1
 g_d_pf_b:           resq 1
 g_d_pf_ple_emb:     resq 1
+%if (g_d_pf_ple_emb - pf_scratch_begin) != 128
+%error ple scratch index drifted
+%endif
 g_d_pf_router:      resq 1
 g_d_pf_exp_ids:     resq 1
 g_d_pf_exp_w:       resq 1
@@ -285,10 +288,12 @@ g_d_pf_ple_cout:    resq 1
 %ifdef MODEL_DUAL_GPU
 pf_alias_end:
 pf_alloc_bytes:     resq 1
+global peer_pf
 peer_pf:            resb pf_alias_end - pf_scratch_begin
 %ifdef MODEL_Q2_GGUF
 peer_slab:          resq 1
 peer_begin:         resq 1
+global peer_bytes
 peer_bytes:         resq 1
 peer_kv:            resq 5
 global peer_decode
@@ -568,7 +573,10 @@ qwen4_init:
     ; 4. Upload GPU weight slab in 512 MiB chunks & initialize expert cache
     mov     rax, [r14 + Q4H_GPU_SLAB_BYTES]
 %ifdef MODEL_Q2_GGUF
-    cmp     qword [rel g_q2_path], 0
+    ; Dual GPU keeps the second half of the dense slab on GPU 1. Leaving it
+    ; on GPU 0 makes that card read projection, mixer, and router weights
+    ; across the peer link.
+    cmp     byte [rel g_dual_gpu], 0
     je      .slab_ready
     cmp     dword [rel g_cfg_nlayers], Q2_LAYERS
     jne     .err_magic
@@ -816,7 +824,7 @@ qwen4_init:
 %macro KV_LAYER_COUNT 0
     mov     ecx, [rel g_cfg_n_full_layers]
 %ifdef MODEL_Q2_GGUF
-    cmp     qword [rel peer_bytes], 0
+    cmp     qword [rel g_q2_path], 0
     je      %%done
     shr     ecx, 1
 %%done:
@@ -1148,16 +1156,46 @@ qwen4_init:
 .size_batch:
     cmp     byte [rel pf_reference], 0
     jne     .capacity_ready
+    mov     r15, rax
     sub     rax, 512 * 1024 * 1024
     jbe     .capacity_ready
     xor     edx, edx
     div     rbx
+    mov     [rsp + 16], rax
+    extern  g_expert_cache_budget_mb
+    mov     rcx, [rel g_expert_cache_budget_mb]
+    test    rcx, rcx
+    jnz     .cache_mb
+    mov     ecx, 512
+.cache_mb:
+    shl     rcx, 20
+    mov     rax, r15
+    sub     rax, 512 * 1024 * 1024
+    sub     rax, rcx
+    jbe     .legacy_batch
+    xor     edx, edx
+    div     rbx
+    mov     rcx, [rsp + 16]
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     r11, rax
+    mov     eax, 4096
+    xor     edx, edx
+    div     ebp
+    cmp     r11, rax
+    jb      .legacy_batch
+    mov     rax, r11
+    mov     r15d, PF_MAX_B
+    jmp     .try_larger
+.legacy_batch:
+    mov     rax, [rsp + 16]
+    mov     r15d, 4096
 .try_larger:
     cmp     r14, rax
     jae     .capacity_ready
     lea     ecx, [r14 + 1]
     imul    ecx, ebp
-    cmp     ecx, PF_MAX_B
+    cmp     ecx, r15d
     ja      .capacity_ready
     cmp     ecx, [rel g_cfg_max_seq]
     ja      .capacity_ready
@@ -1284,8 +1322,8 @@ section .text
 init_peer_prefill:
     push    rbx
 %ifdef MODEL_Q2_GGUF
-    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
-    jne     .scratch
+    cmp     qword [rel peer_bytes], 0
+    je      .scratch
     mov     rdi, [rel peer_bytes]
     call    cuda_alloc
     mov     rdi, rax
@@ -1296,6 +1334,10 @@ init_peer_prefill:
     add     rsi, [rel peer_begin]
     mov     rdx, [rel peer_bytes]
     call    cuda_htod
+    ; Q4 keeps KV and recurrent state on GPU 0. Only the Q2 resident path
+    ; splits those buffers. Splitting them on Q4 changes the token.
+    cmp     qword [rel g_q2_path], 0
+    je      .scratch
     ; Bias peer pointers so kernels retain their global layer ordinals.
 %macro PEER_KV 2
     imul    rbx, [rel %2], 6
@@ -1378,6 +1420,8 @@ swap_peer_prefill:
     mov     rdx, [rel g_d_slab]
     mov     [rel g_d_slab], rax
     mov     [rel peer_slab], rdx
+    cmp     qword [rel g_q2_path], 0
+    je      .scratch
     SWAP_DEVICE_BLOCK g_d_kq_caches, g_lin_cstate_stride, peer_kv
     SWAP_DEVICE_BLOCK g_d_h, g_d_ple_emb, peer_decode
     SWAP_DEVICE_BLOCK g_d_lin_ssm, g_d_lin_ssm + 8, peer_ssm
@@ -1402,8 +1446,10 @@ peer_prefill_input:
     call    cuMemcpyDtoDAsync_v2 wrt ..plt
     mov     edi, eax
     lea     rsi, [rel peer_copy_op]
+    call    cuda_check_or_die
+    mov     rdi, [rel g_stream]
     add     rsp, 8
-    jmp     cuda_check_or_die
+    jmp     cuda_stream_sync
 %endif
 %endif
 
@@ -1554,7 +1600,7 @@ qwen4_snapshot:
     jz      %%end
 %ifdef MODEL_Q2_GGUF
     extern peer_rt, switch_device
-    cmp     qword [rel peer_bytes], 0
+    cmp     qword [rel g_q2_path], 0
     je      %%local
     cmp     r14d, 6
     jne     %%local
@@ -1572,7 +1618,7 @@ qwen4_snapshot:
     jmp     %%loop
 %%end:
 %ifdef MODEL_Q2_GGUF
-    cmp     qword [rel peer_bytes], 0
+    cmp     qword [rel g_q2_path], 0
     je      %%primary
     lea     rdi, [rel g_engine_rt]
     call    switch_device

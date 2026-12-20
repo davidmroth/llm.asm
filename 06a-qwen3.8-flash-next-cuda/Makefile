@@ -34,6 +34,13 @@ MAIN_OBJS := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(BUILD)/expert_gem.o \
+	$(BUILD)/expert_partition.o \
+	$(BUILD)/expert_cpu.o \
+	$(BUILD)/prefill_bind.o \
+	$(BUILD)/prefill_split.o \
+	$(BUILD)/prefill_pipeline.o \
+	$(BUILD)/prefill_dump.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/cli_main.o
@@ -44,11 +51,18 @@ WORKER_OBJS := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/worker_memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(BUILD)/expert_gem.o \
+	$(BUILD)/expert_partition.o \
+	$(BUILD)/expert_cpu.o \
+	$(BUILD)/prefill_bind.o \
+	$(BUILD)/prefill_split.o \
+	$(BUILD)/prefill_pipeline.o \
+	$(BUILD)/prefill_dump.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/worker_main.o
 
-.PHONY: all worker vision check clean
+.PHONY: all worker vision check clean test-cpu
 
 all: $(MAIN_TARGET)
 
@@ -75,7 +89,28 @@ $(BUILD)/worker_memory_manager.o: AFLAGS += -DQWEN4_WORKER
 $(BUILD)/worker_memory_manager.o: $(SHARED_CUDA)/memory_manager.asm $(SHARED_CUDA)/vision_positions.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm q2_gguf.inc $(ENGINE_HDRS) | $(BUILD)
+$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_dma.inc q2_gguf.inc $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_gem.o: $(SHARED_CUDA)/expert_gem.asm | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_partition.o: $(SHARED_CUDA)/expert_partition.asm $(SHARED_CUDA)/expert_partition.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_cpu.o: $(SHARED_CUDA)/expert_cpu.asm $(SHARED_CUDA)/expert_dma.inc $(SHARED_CUDA)/expert_partition.inc $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/prefill_bind.o: $(SHARED_CUDA)/prefill_bind.asm $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/prefill_split.o: $(SHARED_CUDA)/prefill_split.asm | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/prefill_pipeline.o: $(SHARED_CUDA)/prefill_pipeline.asm $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/prefill_dump.o: $(SHARED_CUDA)/prefill_dump.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)
@@ -94,10 +129,19 @@ $(BUILD)/vision.o: $(SHARED_CUDA)/vision.asm $(SHARED_CUDA)/vision_weights.inc m
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(MAIN_TARGET): $(MAIN_OBJS)
-	$(LD) $(LDFLAGS) $^ -lcuda -o $@
+	$(LD) $(LDFLAGS) $^ -lcuda -lpthread -lc -o $@
 
 $(WORKER_TARGET): $(WORKER_OBJS)
-	$(LD) $(LDFLAGS) $^ -lcuda -o $@
+	$(LD) $(LDFLAGS) $^ -lcuda -lpthread -lc -o $@
+
+$(BUILD)/test_prefill_cpu.o: $(SHARED_CUDA)/test_prefill_cpu.asm $(SHARED_CUDA)/expert_partition.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_prefill_cpu: $(BUILD)/test_prefill_cpu.o $(BUILD)/expert_gem.o $(BUILD)/expert_partition.o $(BUILD)/prefill_split.o
+	$(LD) -z noexecstack $^ -o $@
+
+test-cpu: $(BUILD)/test_prefill_cpu
+	python3 $(SHARED_CUDA)/test_prefill_cpu.py $<
 
 $(VISION_TARGET): $(BUILD)/syscalls.o $(BUILD)/cuda_driver.o $(BUILD)/vision.o
 	$(LD) $(LDFLAGS) $^ -lcuda -o $@

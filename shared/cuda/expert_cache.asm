@@ -20,13 +20,20 @@ default rel
 extern sys_mmap_anon
 extern sys_exit_group
 extern write_cstr
+extern write_u64
 
 extern cuda_alloc
 extern cuda_free_bytes
 extern cuda_host_register
+extern cuda_host_alloc
 extern cuda_htod_async
+extern memcpy
+extern sys_madvise
+extern sys_mem_available
 extern cuda_dtoh_async
 extern cuda_stream_sync
+extern prefill_yield_sync
+extern expert_cpu_init
 
 %define EXP_STAGE_RING      16
 %define EXP_MIN_SLOTS       16
@@ -39,17 +46,17 @@ extern cuda_stream_sync
 ;   +4096   : host_pf_tasks_in   (65536 B)
 ;   +69632  : host_pf_tasks_wave (65536 B)
 ;   +135168 : host_exp_stage     (EXP_STAGE_RING * exp_bundle_bytes)
-%define DMA_OFF_EXP_IDS     0
-%define DMA_OFF_SLOT_IDS    128
-%define DMA_OFF_PF_IN       4096
-%define DMA_OFF_PF_WAVE     69632
-%define DMA_HDR_BYTES       135168
-%define PF_TASKS_MAX_BYTES  65536
+%include "expert_dma.inc"
 
 section .rodata
 err_bad_exp_hdr:    db "[ERR] Invalid host expert bundle metadata", 10, 0
 err_exp_mmap:       db "[ERR] Failed to mmap host expert cache metadata", 10, 0
 err_exp_wave_cap:   db "[ERR] Expert cache wave exceeds slot capacity", 10, 0
+msg_layer_pin:      db "[expert] half-layer pinned upload", 10, 0
+msg_mirror:         db "[expert] pinned mirror MiB ", 0
+msg_mirror_no:      db "[expert] pinned mirror unavailable", 10, 0
+msg_layer_ready:    db "[expert] layer pin MiB ", 0
+msg_nl:             db 10, 0
 
 section .bss
 alignb 8
@@ -69,8 +76,36 @@ g_expert_cache_hits:        resq 1
 g_expert_cache_misses:      resq 1
 g_expert_cache_slots:       resq 1
 g_expert_cache_bytes:       resq 1
+; Not device-swapped. One pair of pinned half-layers is enough: the two GPUs
+; fill a layer only while that GPU is current.
+g_exp_pin0:                 resq 1
+g_exp_pin1:                 resq 1
+g_exp_layer_src:            resq 1
+g_exp_half_bytes:           resq 1
+g_exp_pin_bytes:            resq 1
+g_exp_half_count:           resd 1
+g_exp_second_count:         resd 1
+g_exp_loaded_layer:         resd 1
+g_exp_primed:               resb 1
+alignb 8
+; Process-lifetime prefix of the expert slab in portable pinned memory.
+; Not device-swapped. DMA reads this directly, so prefill skips the bounce.
+g_exp_mirror:               resq 1
+g_exp_mirror_bytes:         resq 1
+; Two layer-sized pins. Layer N is copied while the GPU is still in layer N-1.
+g_exp_layer_pin0:           resq 1
+g_exp_layer_pin1:           resq 1
+g_exp_layer_bytes:          resq 1
+g_exp_layer_filled:         resd 2
 g_cache_stamp:              resq 1
 g_local_slots:              resq 1
+global g_exp_host_base
+global g_exp_dma_base
+global g_exp_key_to_slot
+global g_exp_bundle_bytes
+global g_exp_off_gu_ws
+global g_exp_off_dn_wq
+global g_exp_off_dn_ws
 g_exp_host_base:            resq 1
 g_exp_dma_base:             resq 1
 g_exp_key_to_slot:          resq 1
@@ -97,6 +132,10 @@ cache_end:
 peer_cache: resb cache_end - g_cache_stamp
 %endif
 
+global g_pf_cur_ld
+global g_pf_cur_layer
+global g_pf_wave_total
+global g_pf_wave_cursor
 g_pf_cur_ld:                resq 1
 g_pf_cur_layer:             resd 1
 g_pf_wave_total:            resd 1
@@ -338,6 +377,7 @@ expert_cache_init:
     call    cuda_host_register
 
 .ret:
+    call    expert_cpu_init
     add     rsp, 16
     pop     r15
     pop     r14
@@ -516,8 +556,338 @@ lru_acquire_victim:
     call    sys_exit_group
 
 ; ----------------------------------------------------------------------------
+; rax = mmap address of one expert bundle. Returns that address, or the same
+; bytes in the pinned mirror when the whole bundle was copied there.
+; Preserves every register except rax and r11.
+; ----------------------------------------------------------------------------
+global expert_mirror_ptr
+expert_mirror_ptr:
+    cmp     qword [rel g_exp_mirror], 0
+    jz      .out
+    mov     r11, rax
+    sub     r11, [rel g_exp_host_base]
+    jc      .out
+    add     r11, [rel g_exp_bundle_bytes]
+    jc      .out
+    cmp     r11, [rel g_exp_mirror_bytes]
+    ja      .out
+    sub     r11, [rel g_exp_bundle_bytes]
+    mov     rax, [rel g_exp_mirror]
+    add     rax, r11
+.out:
+    ret
+
+; ----------------------------------------------------------------------------
+; Drop whole pages inside [rdi, rdi+rsi) so the file cache does not keep a
+; second copy of bytes that now live in the mirror.
+; ----------------------------------------------------------------------------
+expert_drop_cached_pages:
+    mov     rax, rdi
+    add     rax, 4095
+    and     rax, -4096
+    lea     rcx, [rdi + rsi]
+    and     rcx, -4096
+    cmp     rcx, rax
+    jbe     .out
+    mov     rdi, rax
+    mov     rsi, rcx
+    sub     rsi, rax
+    mov     edx, MADV_DONTNEED
+    sub     rsp, 8
+    call    sys_madvise
+    add     rsp, 8
+.out:
+    ret
+
+; Copy the mirrored prefix in 64 MiB pieces, releasing each source piece.
+expert_mirror_fill:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    xor     ebx, ebx
+.chunk:
+    cmp     rbx, [rel g_exp_mirror_bytes]
+    jae     .done
+    mov     r12, [rel g_exp_mirror_bytes]
+    sub     r12, rbx
+    mov     rax, 64 * 1024 * 1024
+    cmp     r12, rax
+    cmova   r12, rax
+    mov     rdi, [rel g_exp_mirror]
+    add     rdi, rbx
+    mov     rsi, [rel g_exp_host_base]
+    add     rsi, rbx
+    mov     rdx, r12
+    call    memcpy
+    mov     rdi, [rel g_exp_host_base]
+    add     rdi, rbx
+    mov     rsi, r12
+    call    expert_drop_cached_pages
+    add     rbx, r12
+    jmp     .chunk
+.done:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; Largest bundle-aligned prefix that still leaves 8 GiB of RAM unlocked.
+; rdi = model header. rax = byte count, or 0.
+expert_mirror_budget:
+    push    rbx
+    mov     rbx, [rdi + Q4H_EXP_SLAB_BYTES]
+    test    rbx, rbx
+    jz      .none
+    call    sys_mem_available
+    mov     rcx, 0x200000000          ; leave 8 GiB unlocked
+    cmp     rax, rcx
+    jbe     .none
+    sub     rax, rcx
+    cmp     rax, rbx
+    cmova   rax, rbx
+    xor     edx, edx
+    div     qword [rel g_exp_bundle_bytes]
+    imul    rax, [rel g_exp_bundle_bytes]
+    test    rax, rax
+    jz      .none
+    pop     rbx
+    ret
+.none:
+    xor     eax, eax
+    pop     rbx
+    ret
+
+; Allocate the mirror once. A later device init sees g_exp_mirror and returns.
+; rdi = model header.
+expert_mirror_slab:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    cmp     qword [rel g_exp_mirror], 0
+    jne     .leave
+    mov     r12, rdi
+    call    expert_mirror_budget
+    mov     rbx, rax
+    test    rbx, rbx
+    jz      .unavailable
+.alloc:
+    mov     rdi, rbx
+    call    cuda_host_alloc
+    test    rax, rax
+    jnz     .ready
+    mov     rax, 0x100000000          ; step down by 4 GiB
+    cmp     rbx, rax
+    jbe     .unavailable
+    sub     rbx, rax
+    xor     edx, edx
+    mov     rax, rbx
+    div     qword [rel g_exp_bundle_bytes]
+    imul    rax, [rel g_exp_bundle_bytes]
+    mov     rbx, rax
+    cmp     rbx, [rel g_exp_bundle_bytes]
+    jb      .unavailable
+    jmp     .alloc
+.ready:
+    mov     [rel g_exp_mirror], rax
+    mov     [rel g_exp_mirror_bytes], rbx
+    mov     edi, 2
+    lea     rsi, [rel msg_mirror]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, rbx
+    shr     rsi, 20
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    call    expert_mirror_fill
+    jmp     .leave
+.unavailable:
+    mov     edi, 2
+    lea     rsi, [rel msg_mirror_no]
+    call    write_cstr
+.leave:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void expert_dma_bundle(edi = slot, rsi = pinned source)
+; Four async copies of one expert. The source must stay pinned until the
+; stream finishes this wave.
+; ----------------------------------------------------------------------------
+expert_dma_bundle:
+    push    rbx
+    push    r12
+    push    r13
+    mov     ebx, edi
+    mov     r12, rsi
+    mov     r13, [rel g_stream]
+
+    mov     rdx, [rel g_exp_gu_wq_b]
+    mov     rdi, rbx
+    imul    rdi, rdx
+    add     rdi, [rel g_d_cache_gu_wq]
+    mov     rsi, r12
+    mov     rcx, r13
+    call    cuda_htod_async
+
+    mov     rdx, [rel g_exp_gu_ws_b]
+    mov     rdi, rbx
+    imul    rdi, rdx
+    add     rdi, [rel g_d_cache_gu_ws]
+    mov     rsi, r12
+    add     rsi, [rel g_exp_off_gu_ws]
+    mov     rcx, r13
+    call    cuda_htod_async
+
+    mov     rdx, [rel g_exp_dn_wq_b]
+    mov     rdi, rbx
+    imul    rdi, rdx
+    add     rdi, [rel g_d_cache_dn_wq]
+    mov     rsi, r12
+    add     rsi, [rel g_exp_off_dn_wq]
+    mov     rcx, r13
+    call    cuda_htod_async
+
+    mov     rdx, [rel g_exp_dn_ws_b]
+    mov     rdi, rbx
+    imul    rdi, rdx
+    add     rdi, [rel g_d_cache_dn_ws]
+    mov     rsi, r12
+    add     rsi, [rel g_exp_off_dn_ws]
+    mov     rcx, r13
+    call    cuda_htod_async
+
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Two portable pins, each one expert layer. A failed alloc leaves the bounce path.
+expert_alloc_layer_pins:
+    cmp     qword [rel g_exp_layer_pin0], 0
+    jne     .ret
+    mov     eax, [rel g_cfg_nexp]
+    test    eax, eax
+    jz      .ret
+    imul    rax, [rel g_exp_bundle_bytes]
+    test    rax, rax
+    jz      .ret
+    mov     [rel g_exp_layer_bytes], rax
+    push    rbx
+    mov     rbx, rax
+    mov     rdi, rbx
+    call    cuda_host_alloc
+    test    rax, rax
+    jz      .fail
+    mov     [rel g_exp_layer_pin0], rax
+    mov     rdi, rbx
+    call    cuda_host_alloc
+    test    rax, rax
+    jz      .fail
+    mov     [rel g_exp_layer_pin1], rax
+    mov     dword [rel g_exp_layer_filled], -1
+    mov     dword [rel g_exp_layer_filled + 4], -1
+    mov     edi, 2
+    lea     rsi, [rel msg_layer_ready]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, rbx
+    shl     rsi, 1
+    shr     rsi, 20
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+.fail:
+    pop     rbx
+.ret:
+    ret
+
+; edi = layer. Copy that layer into pin[layer & 1] unless it is already there.
+; The other pin is the one the GPU may still be reading.
+global expert_fill_layer_pin
+expert_fill_layer_pin:
+    cmp     qword [rel g_exp_layer_pin0], 0
+    jz      .ret
+    cmp     qword [rel g_exp_layer_pin1], 0
+    jz      .ret
+    mov     eax, [rel g_cfg_nlayers]
+    cmp     edi, eax
+    jae     .ret
+    mov     ecx, edi
+    and     ecx, 1
+    lea     r11, [rel g_exp_layer_filled]
+    cmp     edi, [r11 + rcx * 4]
+    je      .ret
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     ebx, edi
+    mov     r12d, ecx
+    mov     eax, ebx
+    imul    rax, [rel g_exp_layer_bytes]
+    mov     rsi, [rel g_exp_host_base]
+    add     rsi, rax
+    lea     r11, [rel g_exp_layer_pin0]
+    mov     rdi, [r11 + r12 * 8]
+    mov     rdx, [rel g_exp_layer_bytes]
+    call    memcpy
+    lea     r11, [rel g_exp_layer_filled]
+    mov     [r11 + r12 * 4], ebx
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+
+; rdi = mmap bundle address. rax = address in the layer pin, or 0.
+; The whole bundle must sit in the pin that expert_fill_layer_pin prepared.
+expert_layer_source:
+    xor     eax, eax
+    cmp     qword [rel g_exp_layer_pin0], 0
+    jz      .out
+    cmp     qword [rel g_exp_layer_pin1], 0
+    jz      .out
+    mov     rax, rdi
+    sub     rax, [rel g_exp_host_base]
+    jc      .none
+    mov     rcx, [rel g_exp_layer_bytes]
+    test    rcx, rcx
+    jz      .none
+    xor     edx, edx
+    div     rcx
+    cmp     eax, [rel g_cfg_nlayers]
+    jae     .none
+    mov     r11, rdx
+    add     r11, [rel g_exp_bundle_bytes]
+    cmp     r11, rcx
+    ja      .none
+    mov     ecx, eax
+    and     ecx, 1
+    lea     r11, [rel g_exp_layer_filled]
+    cmp     eax, [r11 + rcx * 4]
+    jne     .none
+    mov     r11, rdx
+    lea     rdx, [rel g_exp_layer_pin0]
+    mov     rax, [rdx + rcx * 8]
+    add     rax, r11
+    ret
+.none:
+    xor     eax, eax
+.out:
+    ret
+
+; ----------------------------------------------------------------------------
 ; Helper: expert_stage_and_upload(edi = slot, rsi = host_bundle, edx = stage_idx)
 ; Returns: eax = next_stage_idx
+; Copies one missed bundle into the staging ring, then DMA's it. A pinned
+; whole-slab mirror and a full-layer prefetch were both slower on this host:
+; the slab does not fit in RAM, so the extra copy pushes the tail out to disk.
 ; ----------------------------------------------------------------------------
 expert_stage_and_upload:
     push    rbx
@@ -531,10 +901,11 @@ expert_stage_and_upload:
     mov     r13d, edx           ; stage_idx
     mov     r15, [rel g_stream]
 
+.ring:
     cmp     r13d, EXP_STAGE_RING
     jb      .copy_stage
     mov     rdi, r15
-    call    cuda_stream_sync
+    call    prefill_yield_sync
     xor     r13d, r13d
 
 .copy_stage:
@@ -550,51 +921,235 @@ expert_stage_and_upload:
     shr     rcx, 3
     rep     movsq
 
-    ; gu_wq
-    mov     rdx, [rel g_exp_gu_wq_b]
-    mov     rdi, rbx
-    imul    rdi, rdx
-    add     rdi, [rel g_d_cache_gu_wq]
+    mov     edi, ebx
     mov     rsi, r14
-    mov     rcx, r15
-    call    cuda_htod_async
-
-    ; gu_ws
-    mov     rdx, [rel g_exp_gu_ws_b]
-    mov     rdi, rbx
-    imul    rdi, rdx
-    add     rdi, [rel g_d_cache_gu_ws]
-    mov     rsi, r14
-    add     rsi, [rel g_exp_off_gu_ws]
-    mov     rcx, r15
-    call    cuda_htod_async
-
-    ; dn_wq
-    mov     rdx, [rel g_exp_dn_wq_b]
-    mov     rdi, rbx
-    imul    rdi, rdx
-    add     rdi, [rel g_d_cache_dn_wq]
-    mov     rsi, r14
-    add     rsi, [rel g_exp_off_dn_wq]
-    mov     rcx, r15
-    call    cuda_htod_async
-
-    ; dn_ws
-    mov     rdx, [rel g_exp_dn_ws_b]
-    mov     rdi, rbx
-    imul    rdi, rdx
-    add     rdi, [rel g_d_cache_dn_ws]
-    mov     rsi, r14
-    add     rsi, [rel g_exp_off_dn_ws]
-    mov     rcx, r15
-    call    cuda_htod_async
-
+    call    expert_dma_bundle
     lea     eax, [r13d + 1]
+.leave:
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Not used by prefill. Copying a whole layer does reach ~19 GB/s when the
+; source is already cached, but this host cannot keep the 63 GiB slab cached,
+; the copy includes rare experts the GPU never runs, and reusing the pinned
+; buffer on the next layer returned the wrong token. The wave loop below
+; uploads one bundle at a time through the existing ring.
+; ----------------------------------------------------------------------------
+expert_alloc_pins:
+    cmp     qword [rel g_exp_pin0], 0
+    jne     .out
+    mov     eax, [rel g_cfg_nexp]
+    cmp     eax, 2
+    jb      .out
+    cmp     qword [rel g_local_slots], rax
+    jb      .out
+    sub     rsp, 8
+    mov     ecx, eax
+    shr     ecx, 1
+    mov     [rel g_exp_half_count], ecx
+    mov     edx, eax
+    sub     edx, ecx
+    mov     [rel g_exp_second_count], edx
+    mov     rax, [rel g_exp_bundle_bytes]
+    imul    rax, rdx
+    mov     [rel g_exp_pin_bytes], rax
+    mov     rax, [rel g_exp_bundle_bytes]
+    mov     ecx, [rel g_exp_half_count]
+    imul    rax, rcx
+    mov     [rel g_exp_half_bytes], rax
+    mov     rdi, [rel g_exp_pin_bytes]
+    call    cuda_host_alloc
+    test    rax, rax
+    jz      .fail_first
+    mov     [rel g_exp_pin0], rax
+    mov     rdi, [rel g_exp_pin_bytes]
+    call    cuda_host_alloc
+    test    rax, rax
+    jz      .fail
+    mov     [rel g_exp_pin1], rax
+    mov     dword [rel g_exp_loaded_layer], -1
+    mov     edi, 2
+    lea     rsi, [rel msg_layer_pin]
+    call    write_cstr
+    add     rsp, 8
+.out:
+    ret
+.fail_first:
+    add     rsp, 8
+    ret
+.fail:
+    mov     qword [rel g_exp_pin0], 0
+    add     rsp, 8
+    ret
+
+; void expert_prefetch_first_half(const LayerDesc *ld, uint32 layer_idx)
+global expert_prefetch_first_half
+expert_prefetch_first_half:
+    cmp     qword [rel g_exp_pin0], 0
+    jz      .ret
+    mov     eax, [rel g_cfg_nexp]
+    cmp     qword [rel g_local_slots], rax
+    jb      .ret
+    cmp     esi, [rel g_exp_loaded_layer]
+    je      .ret
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12d, esi
+    ; The previous layer's DMA still reads these pinned pages until its kernel
+    ; has retired. Waiting here keeps the next fill from racing that DMA.
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    mov     rdi, [rel g_exp_key_to_slot]
+    mov     rcx, [rel g_expert_cache_total]
+    mov     eax, -1
+    cld
+    rep     stosd
+    mov     rax, [rel g_exp_host_base]
+    add     rax, [rbx + LD_MOE_GATE_UP_WQ]
+    mov     [rel g_exp_layer_src], rax
+    mov     rdi, [rel g_exp_pin0]
+    mov     rsi, rax
+    mov     rdx, [rel g_exp_half_bytes]
+    call    memcpy
+    mov     byte [rel g_exp_primed], 1
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+
+; DMA count experts starting at eid_base from a contiguous pinned bundle array.
+; rdi = pin, esi = eid_base, edx = count
+expert_dma_range:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13d, esi
+    mov     r14d, edx
+    xor     r15d, r15d
+.lp:
+    cmp     r15d, r14d
+    jge     .done
+    mov     rax, [rel g_exp_bundle_bytes]
+    imul    rax, r15
+    add     rax, r12
+    mov     rbx, rax
+    mov     eax, r13d
+    add     eax, r15d
+
+    mov     edi, eax
+    imul    rdi, qword [rel g_exp_gu_wq_b]
+    add     rdi, [rel g_d_cache_gu_wq]
+    mov     rsi, rbx
+    mov     rdx, qword [rel g_exp_gu_wq_b]
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    mov     edi, r13d
+    add     edi, r15d
+    imul    rdi, qword [rel g_exp_gu_ws_b]
+    add     rdi, [rel g_d_cache_gu_ws]
+    mov     rsi, rbx
+    add     rsi, [rel g_exp_off_gu_ws]
+    mov     rdx, qword [rel g_exp_gu_ws_b]
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    mov     edi, r13d
+    add     edi, r15d
+    imul    rdi, qword [rel g_exp_dn_wq_b]
+    add     rdi, [rel g_d_cache_dn_wq]
+    mov     rsi, rbx
+    add     rsi, [rel g_exp_off_dn_wq]
+    mov     rdx, qword [rel g_exp_dn_wq_b]
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    mov     edi, r13d
+    add     edi, r15d
+    imul    rdi, qword [rel g_exp_dn_ws_b]
+    add     rdi, [rel g_d_cache_dn_ws]
+    mov     rsi, rbx
+    add     rsi, [rel g_exp_off_dn_ws]
+    mov     rdx, qword [rel g_exp_dn_ws_b]
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    inc     r15d
+    jmp     .lp
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+expert_mark_gpu_eids:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, [rel g_exp_dma_base]
+    add     r12, DMA_OFF_PF_IN
+    mov     r13d, [rel g_pf_wave_total]
+    xor     ebx, ebx
+.lp:
+    cmp     ebx, r13d
+    jge     .done
+    mov     eax, ebx
+    shl     eax, 4
+    mov     ecx, [r12 + rax + 16]
+    mov     eax, [rel g_pf_cur_layer]
+    imul    eax, [rel g_cfg_nexp]
+    add     eax, ecx
+    mov     rdx, [rel g_exp_key_to_slot]
+    mov     [rdx + rax * 4], ecx
+    inc     ebx
+    jmp     .lp
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Copy and DMA the layer that expert_prefetch_first_half started.
+; Preserves every callee-saved register. Returns nothing.
+expert_finish_bulk:
+    cmp     byte [rel g_exp_primed], 0
+    jz      .ret
+    push    rbx
+    mov     rdi, [rel g_exp_pin0]
+    xor     esi, esi
+    mov     edx, [rel g_exp_half_count]
+    call    expert_dma_range
+    mov     rdi, [rel g_exp_pin1]
+    mov     rsi, [rel g_exp_layer_src]
+    add     rsi, [rel g_exp_half_bytes]
+    mov     ecx, [rel g_exp_second_count]
+    mov     rax, [rel g_exp_bundle_bytes]
+    imul    rax, rcx
+    mov     rdx, rax
+    call    memcpy
+    mov     rdi, [rel g_exp_pin1]
+    mov     esi, [rel g_exp_half_count]
+    mov     edx, [rel g_exp_second_count]
+    call    expert_dma_range
+    call    expert_mark_gpu_eids
+    mov     eax, [rel g_pf_cur_layer]
+    mov     [rel g_exp_loaded_layer], eax
+    mov     byte [rel g_exp_primed], 0
+    pop     rbx
+.ret:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -705,7 +1260,7 @@ expert_cache_prepare_decode:
     call    cuda_dtoh_async
 
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
 
     call    advance_cache_stamp
     xor     ebp, ebp            ; k = 0
@@ -742,6 +1297,96 @@ expert_cache_prepare_decode:
     ret
 
 ; ----------------------------------------------------------------------------
+; void expert_cache_prefer_resident(void)
+; Puts tasks whose expert is already cached for this layer ahead of the rest.
+; The following wave can hit those slots before a miss evicts them.
+; ----------------------------------------------------------------------------
+global expert_cache_prefer_resident
+expert_cache_prefer_resident:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     ebx, [rel g_pf_wave_total]
+    test    ebx, ebx
+    jz      .out
+    mov     r12, [rel g_exp_dma_base]
+    lea     r13, [r12 + DMA_OFF_PF_IN]
+    lea     r14, [r12 + DMA_OFF_PF_WAVE + 16]
+    xor     r15d, r15d
+    xor     ecx, ecx
+.hits:
+    cmp     ecx, ebx
+    jge     .misses
+    call    .is_resident
+    test    eax, eax
+    jz      .next_hit
+    call    .take
+.next_hit:
+    inc     ecx
+    jmp     .hits
+.misses:
+    xor     ecx, ecx
+.miss_lp:
+    cmp     ecx, ebx
+    jge     .write_back
+    call    .is_resident
+    test    eax, eax
+    jnz     .next_miss
+    call    .take
+.next_miss:
+    inc     ecx
+    jmp     .miss_lp
+.write_back:
+    xor     ecx, ecx
+.back:
+    cmp     ecx, r15d
+    jge     .out
+    mov     rax, rcx
+    shl     rax, 4
+    mov     r8, [r14 + rax]
+    mov     r9, [r14 + rax + 8]
+    mov     [r13 + rax + 16], r8
+    mov     [r13 + rax + 24], r9
+    inc     ecx
+    jmp     .back
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ecx = task index. eax = 1 when that expert is already cached for this layer.
+.is_resident:
+    lea     rax, [rcx + 1]
+    shl     rax, 4
+    mov     edx, [r13 + rax]
+    mov     eax, [rel g_pf_cur_layer]
+    imul    eax, [rel g_cfg_nexp]
+    add     eax, edx
+    mov     r10, [rel g_exp_key_to_slot]
+    cmp     dword [r10 + rax * 4], 0
+    setge   al
+    movzx   eax, al
+    ret
+
+; Copy task ecx onto the wave scratch at r15, then advance r15.
+.take:
+    lea     rax, [rcx + 1]
+    shl     rax, 4
+    mov     r8, [r13 + rax]
+    mov     r9, [r13 + rax + 8]
+    mov     rax, r15
+    shl     rax, 4
+    mov     [r14 + rax], r8
+    mov     [r14 + rax + 8], r9
+    inc     r15d
+    ret
+
+; ----------------------------------------------------------------------------
 ; uint32 expert_cache_begin_prefill(const LayerDesc *ld, uint32 layer_idx)
 ; Downloads moe_bucket_tokens output task table and initializes wave cursor.
 ; ----------------------------------------------------------------------------
@@ -772,7 +1417,7 @@ expert_cache_begin_prefill:
     call    cuda_dtoh_async
 
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
 
     mov     eax, [rbx + DMA_OFF_PF_IN]
     mov     [rel g_pf_wave_total], eax
@@ -791,7 +1436,7 @@ expert_cache_begin_prefill:
 expert_cache_rewind_prefill:
     sub     rsp, 8              ; 16B aligned
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
     mov     dword [rel g_pf_wave_cursor], 0
     add     rsp, 8
     ret
@@ -819,7 +1464,7 @@ expert_cache_next_prefill_wave:
     test    ebx, ebx
     jz      .start_wave
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
 
 .start_wave:
     call    advance_cache_stamp

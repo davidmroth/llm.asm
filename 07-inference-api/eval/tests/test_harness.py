@@ -19,6 +19,7 @@ from harness.scorer import (
     aggregate_scorecard,
     compare_scorecards,
     first_diff_line,
+    quality_gate_failures,
     render_markdown,
     score_trial,
 )
@@ -221,6 +222,31 @@ class ScorerTests(unittest.TestCase):
         self.assertEqual(diff["wins"], ["t1:greedy:seed0"])
         self.assertEqual(diff["losses"], ["t2:greedy:seed0"])
         self.assertEqual(diff["heldout_regressions"], ["t2:greedy:seed0"])
+
+    def test_quality_gate_accepts_a_complete_tie(self) -> None:
+        diff = {
+            "paired_trials": 23,
+            "only_in_baseline": [],
+            "only_in_candidate": [],
+            "losses": [],
+        }
+        self.assertEqual(quality_gate_failures(diff), [])
+
+    def test_quality_gate_rejects_a_lost_exact_pass(self) -> None:
+        diff = {
+            "paired_trials": 23,
+            "only_in_baseline": [],
+            "only_in_candidate": [],
+            "losses": ["inc-02-indent-2to3:greedy:seed0"],
+        }
+        self.assertEqual(
+            quality_gate_failures(diff),
+            ["exact-pass regression: inc-02-indent-2to3:greedy:seed0"],
+        )
+
+    def test_quality_gate_rejects_a_short_run(self) -> None:
+        diff = {"paired_trials": 22, "only_in_baseline": [], "only_in_candidate": [], "losses": []}
+        self.assertEqual(quality_gate_failures(diff), ["paired 22 trials, expected 23"])
 
 
 class WorkerAndReferenceTests(unittest.TestCase):

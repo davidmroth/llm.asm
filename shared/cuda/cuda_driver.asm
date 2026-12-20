@@ -27,6 +27,7 @@ extern cuMemFree_v2
 extern cuMemsetD8_v2
 extern cuMemsetD8Async
 extern cuMemHostRegister_v2
+extern cuMemHostAlloc
 extern cuMemcpyHtoD_v2
 extern cuMemcpyDtoH_v2
 extern cuMemcpyHtoDAsync_v2
@@ -92,6 +93,7 @@ global cuda_free
 global cuda_memset_zero
 global cuda_memset_zero_async
 global cuda_host_register
+global cuda_host_alloc
 global cuda_htod
 global cuda_dtoh
 global cuda_htod_async
@@ -273,6 +275,27 @@ cuda_memset_zero_async:
     lea     rsi, [rel op_cuMemsetD8A]
     call    cuda_check_or_die
     add     rsp, 8
+    ret
+
+; ----------------------------------------------------------------------------
+; void *cuda_host_alloc(uint64 bytes)
+; Portable pinned host memory. Returns 0 instead of exiting when the
+; machine cannot lock that many pages.
+; ----------------------------------------------------------------------------
+cuda_host_alloc:
+    sub     rsp, 24
+    mov     rsi, rdi
+    lea     rdi, [rsp]
+    mov     edx, 1              ; CU_MEMHOSTALLOC_PORTABLE
+    call    cuMemHostAlloc wrt ..plt
+    test    eax, eax
+    jnz     .fail
+    mov     rax, [rsp]
+    add     rsp, 24
+    ret
+.fail:
+    xor     eax, eax
+    add     rsp, 24
     ret
 
 ; ----------------------------------------------------------------------------

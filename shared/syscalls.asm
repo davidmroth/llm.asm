@@ -17,6 +17,8 @@ global sys_fstat
 global sys_mmap_file
 global sys_mmap_anon
 global sys_munmap
+global sys_madvise
+global sys_mem_available
 global sys_write_all
 global sys_clock_ns
 global sys_exit_group
@@ -52,6 +54,41 @@ sys_openat_wr:
     mov     r10d, MODE_0644
     mov     eax, SYS_openat
     syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_madvise(void *addr, uint64 length, int advice)
+; ----------------------------------------------------------------------------
+sys_madvise:
+    mov     eax, SYS_madvise
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 sys_mem_available(void)
+; Bytes of free plus buffer RAM from sysinfo, or 0 when the call fails.
+; mem_unit sits at byte 104 of the x86-64 sysinfo struct.
+; ----------------------------------------------------------------------------
+sys_mem_available:
+    sub     rsp, 128
+    mov     rdi, rsp
+    mov     eax, SYS_sysinfo
+    syscall
+    test    rax, rax
+    jnz     .none
+    mov     rax, [rsp + 40]     ; freeram
+    add     rax, [rsp + 56]     ; bufferram
+    mov     ecx, [rsp + 104]    ; mem_unit
+    test    ecx, ecx
+    jnz     .scale
+    mov     ecx, 1
+.scale:
+    imul    rax, rcx
+    add     rsp, 128
+    ret
+.none:
+    xor     eax, eax
+    add     rsp, 128
     ret
 
 ; ----------------------------------------------------------------------------

@@ -338,6 +338,23 @@ def compare_scorecards(
     }
 
 
+def quality_gate_failures(diff: dict[str, Any], *, expected_trials: int = 23) -> list[str]:
+    """Reasons a candidate fails the greedy edit gate. Empty means it passed.
+
+    A pass keeps every baseline exact pass. A different trial on either side,
+    or fewer paired trials than the benchmark, is also a failure.
+    """
+    failures: list[str] = []
+    paired = int(diff.get("paired_trials") or 0)
+    if paired != expected_trials:
+        failures.append(f"paired {paired} trials, expected {expected_trials}")
+    if diff.get("only_in_baseline") or diff.get("only_in_candidate"):
+        failures.append("baseline and candidate trial sets differ")
+    for trial_id in diff.get("losses") or []:
+        failures.append(f"exact-pass regression: {trial_id}")
+    return failures
+
+
 def _fmt_pct(value: float | None) -> str:
     return "n/a" if value is None else f"{value * 100:.1f}%"
 

@@ -718,6 +718,7 @@ pf_run_moe_and_shared:
     shr     r8d, 5
     call    run_quant_q8_bm
 
+    mark expert_conversion
     cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
     je      .pf_moe_cached
 %ifdef MODEL_Q2_GGUF
@@ -726,10 +727,9 @@ pf_run_moe_and_shared:
     mov     edi, r13d
     xor     esi, esi
     call    expand_q2_layer
+    mark expert_expand
 .gu_ready:
 %endif
-
-    mark expert_conversion
     ; moe_gate_up_grouped_tc -> g_d_pf_moe_act [B*topk, moe_inter]
     mov     rdi, r12
     call    expert_cache_gate_up_ptrs
@@ -808,23 +808,30 @@ pf_run_moe_and_shared:
     mov     r8d, 4
     mov     r9d, 11
     call    dispatch_kernel
+    mark expert_math
     jmp     .pf_moe_sum
 
 .pf_moe_cached:
-    ; Phase 1: All moe_gate_up_grouped_tc waves into g_d_pf_moe_act (aliased to g_d_pf_qkv)
+    ; One wave owns its experts for gate_up, the activation quant, and down.
+    ; The next wave may evict those slots, so down must not wait for a rewind.
     mov     rdi, r12
     mov     esi, r13d
+    extern expert_cpu_submit
+    extern expert_cpu_finish
     call    expert_cache_begin_prefill
     test    eax, eax
     jz      .pf_moe_sum
-    xor     r14d, r14d          ; wave_count = 0
+    call    expert_cpu_submit
+    extern  expert_cache_prefer_resident
+    call    expert_cache_prefer_resident
+    mark    expert_conversion
 
-.pf_gu_wave_lp:
+.pf_fused_wave:
     call    expert_cache_next_prefill_wave
     test    eax, eax
-    jz      .pf_gu_done
-    mov     ebx, eax            ; ebx = wave_tiles
-    inc     r14d
+    jz      .pf_moe_sum
+    mov     ebx, eax
+    mark    expert_upload
 
     mov     rdi, r12
     call    expert_cache_gate_up_ptrs
@@ -855,10 +862,7 @@ pf_run_moe_and_shared:
     mov     r8d, 4
     mov     r9d, 10
     call    dispatch_kernel
-    jmp     .pf_gu_wave_lp
 
-.pf_gu_done:
-    ; Single quantization of g_d_pf_moe_act -> g_d_pf_moe_xq/xmeta before Phase 2 scatters to g_d_pf_qkv
     mov     rdi, [rel g_d_pf_moe_act]
     mov     rsi, [rel g_d_pf_moe_xq]
     mov     rdx, [rel g_d_pf_moe_xmeta]
@@ -867,22 +871,9 @@ pf_run_moe_and_shared:
     mov     r8d, [rel g_cfg_moe_inter]
     shr     r8d, 5
     call    run_quant_q8_bm
-
-    ; Fast path: if all active experts fit in 1 wave, tasks & cache slots are already resident
-    cmp     r14d, 1
-    jne     .pf_dn_multiwave
     call    .launch_pf_dn_wave
-    jmp     .pf_moe_sum
-
-.pf_dn_multiwave:
-    call    expert_cache_rewind_prefill
-.pf_dn_wave_lp:
-    call    expert_cache_next_prefill_wave
-    test    eax, eax
-    jz      .pf_moe_sum
-    mov     ebx, eax
-    call    .launch_pf_dn_wave
-    jmp     .pf_dn_wave_lp
+    mark    expert_math
+    jmp     .pf_fused_wave
 
 .launch_pf_dn_wave:
     mov     rdi, r12
@@ -919,6 +910,7 @@ pf_run_moe_and_shared:
     jmp     dispatch_kernel
 
 .pf_moe_sum:
+    call    expert_cpu_finish
 
     mov     rax, [rel g_d_pf_qkv]
     mov     [rel g_kargs], rax
@@ -1095,15 +1087,43 @@ qwen4_prefill_chunk:
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     mark upload
-    ; 2. Batched N-layer forward pass
-    xor     ebp, ebp            ; L = 0
-.layer_lp:
-    cmp     ebp, [rel g_cfg_nlayers]
-    jge     .finish
 %ifdef MODEL_DUAL_GPU
+    extern prefill_run_windows
+    extern prefill_dump_residual
+    extern g_pf_seen_lin
+    extern g_pf_seen_full
+    extern g_pf_pipeline
+    extern g_pf_force_serial
+    extern g_pf_skip_restore
+    extern g_pf_dump
+    cmp     byte [rel g_dual_gpu], 0
+    je      .serial_layers
+    cmp     byte [rel g_pf_force_serial], 0
+    jne     .serial_layers
+    cmp     dword [rel g_pf_B], 64
+    jb      .serial_layers
+    call    prefill_run_windows
+    test    eax, eax
+    jz      .serial_layers
+    mov     byte [rel g_pf_skip_restore], 1
+    jmp     prefill_chunk_finish
+.serial_layers:
+%endif
+    mov     eax, [rel g_cfg_nlayers]
+    mov     [rsp + 32], eax
+    mov     dword [rsp + 24], 0
+    xor     ebp, ebp
+    jmp     layer_lp_common
+
+layer_lp_common:
+    cmp     ebp, [rsp + 32]
+    jge     layer_lp_done
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_pf_pipeline], 0
+    jne     .layer_body
     ; Flush each device's events before switching CUDA contexts.
     cmp     byte [rel pf_active], 0
-    je      .select
+    je      .maybe_dump
     cmp     ebp, [rel split_layer]
     jne     .select
     test    ebp, ebp
@@ -1112,6 +1132,22 @@ qwen4_prefill_chunk:
     call    cuda_stream_sync
     call    pf_report
     mov     byte [rel pf_active], 1
+.maybe_dump:
+    cmp     byte [rel g_pf_dump], 0
+    je      .select
+    cmp     ebp, [rel split_layer]
+    jne     .select
+    test    ebp, ebp
+    jz      .select
+    cmp     byte [rel pf_active], 0
+    jne     .split_copy
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+.split_copy:
+    mov     rdi, [rel g_d_pf_h]
+    mov     esi, [rel g_pf_B]
+    xor     edx, edx
+    call    prefill_dump_residual
 .select:
 %endif
     SELECT_LAYER_DEVICE
@@ -1124,15 +1160,18 @@ qwen4_prefill_chunk:
 .not_boundary:
 %endif
 %ifdef MODEL_Q2_GGUF
-    extern peer_prefill_input
-    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
-    jne     .have_input
+    extern peer_prefill_input, peer_bytes
+    cmp     qword [rel peer_bytes], 0
+    je      .have_input
     cmp     ebp, [rel split_layer]
     jne     .have_input
+    ; GPU 1 keeps its own activation buffer once the dense slab is local.
+    ; The split has to copy GPU 0's residual across or the second half
+    ; runs on zeros.
     call    peer_prefill_input
 .have_input:
 %endif
-
+.layer_body:
     mov     eax, ebp
     imul    rax, LD_SIZE
     add     rax, [rel g_layer_descs]
@@ -1513,17 +1552,11 @@ qwen4_prefill_chunk:
     mark shared_and_merge
 
     inc     ebp
-    jmp     .layer_lp
+    jmp     layer_lp_common
 
-.finish:
-    cmp     byte [rel pf_active], 0
-    je      .pf_return
-    mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
-    call    pf_report
-.pf_return:
-    RESTORE_PRIMARY
-
+layer_lp_done:
+    cmp     dword [rsp + 24], 0
+    je      prefill_chunk_finish
     add     rsp, 40
     pop     r15
     pop     r14
@@ -1532,3 +1565,64 @@ qwen4_prefill_chunk:
     pop     rbp
     pop     rbx
     ret
+
+prefill_chunk_finish:
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_pf_skip_restore], 0
+    je      .report
+    mov     byte [rel g_pf_skip_restore], 0
+    jmp     .epilogue
+.report:
+%endif
+    cmp     byte [rel pf_active], 0
+    je      .final_dump
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    call    pf_report
+.final_dump:
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_pf_dump], 0
+    je      .pf_return
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    mov     rdi, [rel g_d_pf_h]
+    mov     esi, [rel g_pf_B]
+    mov     edx, 1
+    call    prefill_dump_residual
+%endif
+.pf_return:
+    RESTORE_PRIMARY
+.epilogue:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; void prefill_layer_range(uint32 begin, uint32 end, uint32 lin_base, uint32 full_base)
+; Runs layers [begin, end) on the caller's installed device. The caller owns
+; the residual pointer, the chunk length, and the stream.
+global prefill_layer_range
+prefill_layer_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+%ifdef MODEL_DUAL_GPU
+    mov     [rel g_pf_seen_lin], edx
+    mov     [rel g_pf_seen_full], ecx
+%endif
+    mov     eax, edx
+    mov     [rsp + 8], rax
+    mov     eax, ecx
+    mov     [rsp + 16], rax
+    mov     [rsp + 32], esi
+    mov     dword [rsp + 24], 1
+    mov     ebp, edi
+    jmp     layer_lp_common
