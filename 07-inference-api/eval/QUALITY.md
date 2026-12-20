@@ -62,6 +62,36 @@ The same three tasks missed on both sides, each `exact_copy_mismatch` after
 10/12, held-out 6/6. Production `a111613` was restored afterward
 (`GET /v1/models` on port 8080 returned 200, both GPUs at 23,874 MiB).
 
+### Recorded 2-way run, 2026-12-20, batch path
+
+Live baseline: release `40e9b9f`, Q4, `--dual-gpu`. Candidate: the worker
+built from this tree with the 32-token CPU batches on top of that release.
+The candidate was not installed. Production `40e9b9f` was restored
+(`GET /v1/models` on port 8080 returned 200).
+
+| Metric | Live `40e9b9f` | Batch-path worker |
+|---|---:|---:|
+| Run ID | `run-20261220T205807Z-9597aa40` | `run-20261220T210812Z-4ed58897` |
+| Final exact | 19 / 23 (82.6%) | 20 / 23 (87.0%) |
+| First-attempt exact | 8 / 23 (34.8%) | 8 / 23 (34.8%) |
+| Functional | 20 / 23 (87.0%) | 21 / 23 (91.3%) |
+| Latency p50 / p95 | 15,200 / 71,526 ms | 15,539 / 33,146 ms |
+| Completion tokens | 6,211 | 6,443 |
+| Prompt tokens | 33,202 | 34,561 |
+| Cache hit rate | 39.3% (13,056 / 33,202) | 41.5% (14,336 / 34,561) |
+
+Compare: 23 paired trials, 1 win, 0 losses, 22 ties. The win is
+`inc-01-indent-6to7`, which timed out on the live service and was exact on
+the candidate. The same three tasks missed on the candidate, each
+`exact_copy_mismatch`:
+
+- `inc-02-indent-2to3`
+- `var-spaces-08`
+- `var-generics-quotes-unicode`
+
+Cohorts on the candidate: incidents 4/5, variants 10/12, held-out 6/6.
+The gate passes. This binary is not the live service.
+
 ## CPU prefill parity and schedule
 
 ```sh

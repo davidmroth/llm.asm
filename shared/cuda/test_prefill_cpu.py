@@ -66,6 +66,23 @@ def layer_slot_range(slots: int, layers: int, layer: int) -> tuple[int, int]:
     return start, end
 
 
+def repeat_uploads(
+    heat: list[int], free_slots: int, next_heat: list[int] | None = None
+) -> list[int]:
+    """Experts kept on the first pass are not uploaded again.
+
+    A later pass may fill slots the first pass left empty. It does not
+    take a slot that already holds an expert.
+    """
+    kept = admit_hottest(heat, free_slots)
+    if next_heat is None:
+        next_heat = list(heat)
+    reusable = list(next_heat)
+    for expert in kept:
+        reusable[expert] = 0
+    return admit_hottest(reusable, free_slots - len(kept))
+
+
 def admit_hottest(heat: list[int], free_slots: int) -> list[int]:
     """Highest token count first. A tie keeps the lower expert id. No eviction."""
     order = sorted(range(len(heat)), key=lambda expert: (-heat[expert], expert))
@@ -75,6 +92,74 @@ def admit_hottest(heat: list[int], free_slots: int) -> list[int]:
             break
         chosen.append(expert)
     return chosen
+
+
+def experts_to_copy(routed: list[int], resident: set[int]) -> list[int]:
+    """A long prompt copies only routed experts that are not already seated.
+
+    Residents stay where they are. Experts the prompt did not route are not
+    copied, which is the full-layer copy this host already measured as slower.
+    """
+    return [expert for expert in routed if expert not in resident]
+
+
+def share_owner(chunk_tokens: int, expert_tokens: int) -> str:
+    """A long question keeps a specialist on the main computer when at most
+    32 words use it. Busier specialists stay on the cards. A short question
+    still shares every miss with the main computer.
+    """
+    if chunk_tokens < 1000:
+        return "cpu-share"
+    if expert_tokens <= 32:
+        return "cpu-batch"
+    return "gpu"
+
+
+def cpu_batches(expert_tokens: int) -> list[int]:
+    """The main computer reads each specialist's weights once per 8 words."""
+    groups: list[int] = []
+    left = expert_tokens
+    while left > 0:
+        take = 8 if left > 8 else left
+        groups.append(take)
+        left -= take
+    return groups
+
+
+def miss_device(chunk_tokens: int) -> str:
+    """A busy miss on a long question stays on the card."""
+    return share_owner(chunk_tokens, 33)
+
+
+def residents_after_copy(resident: list[int], copied: list[int]) -> list[int]:
+    """A streamed expert uses a temporary seat and does not evict a resident."""
+    del copied
+    return list(resident)
+
+
+def overlapped_layers(layer_count: int) -> list[tuple[int, int]]:
+    """While layer i does its math, the next layer's missing experts are copied."""
+    return [(layer, layer + 1) for layer in range(layer_count - 1)]
+
+
+def overlap_waves(
+    routed: list[int], resident: set[int], wave: int = 16
+) -> list[tuple[str, list[int]]]:
+    """Seated experts do the math first. Later waves copy only the misses.
+
+    A wave is one staging ring. A miss uses an empty seat or a temporary
+    one, so the seated list does not change.
+    """
+    seated = [expert for expert in routed if expert in resident]
+    missing = experts_to_copy(routed, resident)
+    waves: list[tuple[str, list[int]]] = []
+    if seated:
+        waves.append(("math", seated))
+    start = 0
+    while start < len(missing):
+        waves.append(("copy", missing[start:start + wave]))
+        start += wave
+    return waves
 
 
 def chunk_plan(tokens: int, cap: int) -> list[int]:
@@ -120,6 +205,41 @@ def simulate() -> None:
     if chunk_plan(6144, 4096) != [4096, 2048]:
         raise SystemExit("the old cap splits 6144 into 4096 + 2048")
 
+    routed = [0, 1, 2, 3]
+    seated = {1, 2}
+    copied = experts_to_copy(routed, seated)
+    if copied != [0, 3]:
+        raise SystemExit(f"long prompt copied {copied}, want the two misses")
+    whole_layer = [expert for expert in range(512) if expert not in seated]
+    if copied == whole_layer or any(expert not in routed for expert in copied):
+        raise SystemExit("a copy included an expert the prompt did not route")
+    if miss_device(4096) != "gpu":
+        raise SystemExit("a long prompt runs a busy miss on the card")
+    if share_owner(4096, 32) != "cpu-batch":
+        raise SystemExit("32 words stay on the main computer")
+    if share_owner(4096, 33) != "gpu":
+        raise SystemExit("33 words stay on the cards")
+    if cpu_batches(32) != [8, 8, 8, 8]:
+        raise SystemExit("32 words are four batches of 8")
+    if cpu_batches(10) != [8, 2]:
+        raise SystemExit(f"a short tail stays in its own batch, got {cpu_batches(10)}")
+    if miss_device(1) != "cpu-share":
+        raise SystemExit("one token may still share misses with the main computer")
+    if residents_after_copy([1, 2], copied) != [1, 2]:
+        raise SystemExit("a copy removed a seated expert")
+    if overlapped_layers(4) != [(0, 1), (1, 2), (2, 3)]:
+        raise SystemExit("each layer's math must overlap the next layer's copy")
+    waves = overlap_waves([0, 1, 2, 3, 4], {1, 2})
+    if waves != [("math", [1, 2]), ("copy", [0, 3, 4])]:
+        raise SystemExit(f"overlap waves {waves}")
+    wide = overlap_waves(list(range(20)), set())
+    if [kind for kind, _group in wide] != ["copy", "copy"]:
+        raise SystemExit("a cold layer has no seated math to start")
+    if len(wide[0][1]) != 16 or wide[1][1] != [16, 17, 18, 19]:
+        raise SystemExit(f"copy waves must follow the staging ring, got {wide}")
+    if any(expert in {1, 2} for _kind, group in waves[1:] for expert in group):
+        raise SystemExit("a copy wave included a seated expert")
+
     covered = [layer_slot_range(10, 3, layer) for layer in range(3)]
     if covered != [(0, 3), (3, 6), (6, 10)]:
         raise SystemExit(f"layer ranges {covered}")
@@ -130,6 +250,12 @@ def simulate() -> None:
         raise SystemExit("the hottest expert takes the only free slot")
     if admit_hottest([5, 5, 0], 1) != [0]:
         raise SystemExit("an equal count keeps the lower expert id")
+    repeat = repeat_uploads([0, 50, 10, 0], free_slots=3)
+    if repeat != []:
+        raise SystemExit(f"the same experts uploaded again: {repeat}")
+    changed = repeat_uploads([0, 50, 10, 0], free_slots=3, next_heat=[9, 0, 8, 0])
+    if changed != [0]:
+        raise SystemExit(f"a new question may fill only a leftover slot, got {changed}")
     for start, _end in covered:
         if admit_hottest([1, 9, 3], 1) != [1]:
             raise SystemExit("each layer admits its own hottest expert")

@@ -1,6 +1,8 @@
 ; expert_partition.asm — Split a prefill task list into GPU tiles and rare misses.
 ; A rare miss is a cache miss whose token count is below the cutoff and
 ; still fits in the remaining host budget. Hits and hot misses stay on the GPU.
+; PART_SHARE asks a long prompt to keep only the light misses on the host.
+; A miss used by at least the cutoff stays on the GPU.
 
 bits 64
 default rel
@@ -156,8 +158,16 @@ expert_partition:
     add     eax, [rsp]
     cmp     eax, [r12 + PART_CAP]
     ja      .keep_gpu
-.take_rare:
+.force_rare:
     mov     r11d, 1
+    jmp     .keep_gpu
+.take_rare:
+    cmp     dword [r12 + PART_SHARE], 0
+    je      .force_rare
+    mov     eax, [rsp]
+    cmp     eax, [r12 + PART_CUTOFF]
+    jge     .keep_gpu
+    jmp     .force_rare
 .keep_gpu:
     mov     edi, ebx
     mov     esi, r13d

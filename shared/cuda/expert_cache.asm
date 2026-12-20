@@ -32,10 +32,20 @@ extern sys_madvise
 extern sys_mem_available
 extern cuda_dtoh_async
 extern cuda_stream_sync
+extern cuda_stream_create
+extern cuda_check_or_die
+extern cuEventCreate
+extern cuEventRecord
+extern cuEventSynchronize
+extern cuStreamWaitEvent
 extern prefill_yield_sync
 extern expert_cpu_init
+extern expert_cpu_idle
 
 %define EXP_STAGE_RING      16
+%define EXP_SWAP_WAVES      2
+%define EXP_SWAP_SLOTS      (EXP_SWAP_WAVES * EXP_STAGE_RING)
+%define EXP_LONG_PROMPT     1000
 %define EXP_MIN_SLOTS       16
 %define EXP_HEADROOM_BYTES  (256 * 1024 * 1024)
 %define SLOT_NODE_SIZE      16
@@ -57,6 +67,11 @@ msg_mirror:         db "[expert] pinned mirror MiB ", 0
 msg_mirror_no:      db "[expert] pinned mirror unavailable", 10, 0
 msg_layer_ready:    db "[expert] layer pin MiB ", 0
 msg_nl:             db 10, 0
+err_no_seat:        db "[ERR] Long prompt has no temporary expert seat", 10, 0
+op_copy_event:      db "cuEventCreate", 0
+op_copy_record:     db "cuEventRecord", 0
+op_copy_wait:       db "cuStreamWaitEvent", 0
+op_copy_sync_ev:    db "cuEventSynchronize", 0
 
 section .bss
 alignb 8
@@ -141,7 +156,25 @@ alignb 4
 g_exp_layer_q:              resd 1
 g_exp_local_layers:         resd 1
 g_layer_cursor:             resd 64
+alignb 8
+; Copy stream for one device. A long prompt uploads misses here while the
+; seated experts' math stays on g_stream. Swapped with the device.
+g_exp_copy_stream:          resq 1
+g_exp_copy_event:           resq 2
+g_exp_bank_event:           resq 2
+g_exp_upload_stream:        resq 1
+g_exp_swap_base:            resd 1
+g_exp_swap_n:               resd 1
+g_exp_overlap:              resb 1
+g_exp_overlap_phase:        resb 1
+g_exp_prev_bank:            resb 1
+g_exp_bank_mask:            resb 1
+g_exp_miss_waves:           resb 1
+g_exp_overlap_pad:          resb 3
 cache_end:
+%if ((cache_end - g_cache_stamp) % 8) != 0
+%error expert cache device block must swap as whole qwords
+%endif
 %ifdef MODEL_DUAL_GPU
 peer_cache: resb cache_end - g_cache_stamp
 %endif
@@ -173,6 +206,7 @@ global expert_cache_prepare_decode
 global expert_cache_begin_prefill
 global expert_cache_rewind_prefill
 global expert_cache_next_prefill_wave
+global expert_cache_arm_overlap
 
 ; ----------------------------------------------------------------------------
 ; void expert_cache_init(const void *model_hdr)
@@ -298,8 +332,17 @@ expert_cache_init:
     cmp     rax, r13
     cmova   rax, r13
     mov     r14, rax            ; r14 = N_slots
+    ; Spare seats come out of the free-VRAM headroom, so each layer keeps
+    ; the same number of sticky seats as the run that scored 629 tok/s.
+    cmp     qword [rel g_expert_cache_budget_mb], 0
+    jne     .store_slots
+    cmp     r14, EXP_SWAP_SLOTS + EXP_MIN_SLOTS
+    jb      .store_slots
+    add     r14, EXP_SWAP_SLOTS
+.store_slots:
     mov     [rel g_local_slots], r14
     add     [rel g_expert_cache_slots], r14
+    mov     rax, r14
     imul    rax, [rel g_exp_bundle_bytes]
     add     [rel g_expert_cache_bytes], rax
 
@@ -738,7 +781,11 @@ expert_dma_bundle:
     push    r13
     mov     ebx, edi
     mov     r12, rsi
+    mov     r13, [rel g_exp_upload_stream]
+    test    r13, r13
+    jnz     .use_upload
     mov     r13, [rel g_stream]
+.use_upload:
 
     mov     rdx, [rel g_exp_gu_wq_b]
     mov     rdi, rbx
@@ -914,6 +961,9 @@ expert_stage_and_upload:
     mov     ebx, edi            ; slot
     mov     r12, rsi            ; host_bundle
     mov     r13d, edx           ; stage_idx
+    mov     r15, [rel g_exp_upload_stream]
+    test    r15, r15
+    jnz     .ring
     mov     r15, [rel g_stream]
 
 .ring:
@@ -1187,7 +1237,15 @@ expert_cache_arm_layers:
     ja      .out
     mov     [rel g_exp_local_layers], eax
     mov     ecx, eax
+    mov     dword [rel g_exp_swap_base], 0
+    mov     dword [rel g_exp_swap_n], 0
     mov     rax, [rel g_local_slots]
+    cmp     rax, EXP_SWAP_SLOTS + EXP_MIN_SLOTS
+    jb      .divide_slots
+    sub     rax, EXP_SWAP_SLOTS
+    mov     [rel g_exp_swap_base], eax
+    mov     dword [rel g_exp_swap_n], EXP_SWAP_SLOTS
+.divide_slots:
     xor     edx, edx
     div     rcx
     test    eax, eax
@@ -1210,6 +1268,16 @@ expert_cache_arm_layers:
     jmp     .cursors
 .on:
     mov     byte [rel g_exp_per_layer], 1
+    cmp     dword [rel g_exp_swap_n], 0
+    je      .out
+    mov     eax, [rel g_exp_swap_base]
+    test    eax, eax
+    jz      .out
+    dec     eax
+    mov     [rel g_lru_tail], eax
+    mov     rcx, [rel g_slot_nodes]
+    shl     rax, 4
+    mov     dword [rcx + rax + 8], -1
 .out:
     ret
 
@@ -1236,6 +1304,9 @@ layer_take_slot:
     imul    eax, edx
     cmp     edx, ecx
     jne     .hi
+    mov     eax, [rel g_exp_swap_base]
+    test    eax, eax
+    jnz     .hi
     mov     eax, dword [rel g_local_slots]
 .hi:
     lea     r8, [rel g_layer_cursor]
@@ -1499,6 +1570,9 @@ expert_cache_begin_prefill:
     push    r12
     sub     rsp, 8              ; 2*8 + 8 + 8 = 32 (16B aligned)
 
+    mov     byte [rel g_exp_overlap], 0
+    mov     byte [rel g_exp_quota_armed], 0
+    mov     qword [rel g_exp_upload_stream], 0
     mov     [rel g_pf_cur_ld], rdi
     mov     [rel g_pf_cur_layer], esi
     mov     dword [rel g_pf_wave_cursor], 0
@@ -1552,6 +1626,8 @@ expert_cache_rewind_prefill:
 ; the wave task table to g_d_pf_moe_tasks. Returns 0 when all tiles complete.
 ; ----------------------------------------------------------------------------
 expert_cache_next_prefill_wave:
+    cmp     byte [rel g_exp_overlap], 0
+    jne     expert_overlap_wave
     push    rbx
     push    rbp
     push    r12
@@ -1653,6 +1729,351 @@ expert_cache_next_prefill_wave:
     xor     eax, eax
 .ret:
     add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; eax = 1 when this prompt copies misses while seated experts run.
+; A short prompt keeps the one-word path: rare misses stay on the CPU.
+; ----------------------------------------------------------------------------
+expert_cache_arm_overlap:
+    xor     eax, eax
+    cmp     dword [rel g_pf_B], EXP_LONG_PROMPT
+    jb      .no
+    cmp     byte [rel g_exp_per_layer], 0
+    je      .no
+    cmp     dword [rel g_exp_swap_n], EXP_SWAP_SLOTS
+    jne     .no
+    push    rbx
+    cmp     byte [rel g_exp_quota_armed], 0
+    je      .no_pop
+    mov     byte [rel g_exp_overlap], 1
+    mov     byte [rel g_exp_overlap_phase], 0
+    mov     byte [rel g_exp_prev_bank], 0xFF
+    mov     byte [rel g_exp_bank_mask], 0
+    mov     byte [rel g_exp_miss_waves], 0
+    call    expert_ensure_copy_stream
+    pop     rbx
+    mov     eax, 1
+    ret
+.no_pop:
+    pop     rbx
+.no:
+    ret
+
+expert_ensure_copy_stream:
+    cmp     qword [rel g_exp_copy_stream], 0
+    jne     .have
+    push    rbx
+    call    cuda_stream_create
+    mov     [rel g_exp_copy_stream], rax
+    lea     rdi, [rel g_exp_copy_event]
+    mov     esi, 2
+    call    cuEventCreate wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_event]
+    call    cuda_check_or_die
+    lea     rdi, [rel g_exp_copy_event + 8]
+    mov     esi, 2
+    call    cuEventCreate wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_event]
+    call    cuda_check_or_die
+    lea     rdi, [rel g_exp_bank_event]
+    mov     esi, 2
+    call    cuEventCreate wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_event]
+    call    cuda_check_or_die
+    lea     rdi, [rel g_exp_bank_event + 8]
+    mov     esi, 2
+    call    cuEventCreate wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_event]
+    call    cuda_check_or_die
+    pop     rbx
+.have:
+    ret
+
+; eax = bank whose temporary seats this wave may fill.
+expert_overlap_open_bank:
+    push    rbx
+    sub     rsp, 16
+    movzx   ebx, byte [rel g_exp_prev_bank]
+    cmp     bl, 0xFF
+    je      .pick
+    lea     rdx, [rel g_exp_bank_event]
+    mov     rdi, [rdx + rbx * 8]
+    mov     rsi, [rel g_stream]
+    call    cuEventRecord wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_record]
+    call    cuda_check_or_die
+    mov     cl, bl
+    mov     al, 1
+    shl     al, cl
+    or      byte [rel g_exp_bank_mask], al
+.pick:
+    movzx   eax, byte [rel g_exp_miss_waves]
+    and     eax, 1
+    mov     ebx, eax
+    inc     byte [rel g_exp_miss_waves]
+    mov     cl, bl
+    mov     al, 1
+    shl     al, cl
+    test    byte [rel g_exp_bank_mask], al
+    jz      .have
+    lea     rdx, [rel g_exp_bank_event]
+    mov     rdi, [rdx + rbx * 8]
+    call    cuEventSynchronize wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_sync_ev]
+    call    cuda_check_or_die
+.have:
+    mov     [rel g_exp_prev_bank], bl
+    mov     eax, ebx
+    add     rsp, 16
+    pop     rbx
+    ret
+
+; edx = eid, ecx = stage, r8d = bank, r9d = next temporary index.
+; eax = slot, edx = next stage, r9d = updated temporary index.
+; An empty layer slot becomes seated. A full layer borrows a temporary
+; seat and does not remove anyone already seated.
+expert_hold_miss:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 16
+    mov     [rsp], r9d
+    mov     r12d, edx
+    mov     r14d, ecx
+    mov     r15d, r8d
+    mov     ebx, [rel g_pf_cur_layer]
+    imul    ebx, [rel g_cfg_nexp]
+    add     ebx, r12d
+    mov     r13d, r12d
+    call    layer_take_slot
+    test    eax, eax
+    jns     .publish
+    mov     eax, [rel g_exp_swap_base]
+    test    eax, eax
+    jz      .none
+    mov     ecx, r15d
+    shl     ecx, 4
+    add     eax, ecx
+    add     eax, [rsp]
+    mov     ecx, [rsp]
+    inc     ecx
+    cmp     ecx, EXP_STAGE_RING
+    ja      .none
+    mov     [rsp], ecx
+    mov     r13d, eax
+    mov     rcx, [rel g_slot_nodes]
+    mov     rax, r13
+    shl     rax, 4
+    mov     edx, [rcx + rax]
+    cmp     edx, -1
+    je      .upload
+    mov     r10, [rel g_exp_key_to_slot]
+    mov     dword [r10 + rdx * 4], -1
+    mov     dword [rcx + rax], -1
+    jmp     .upload
+.publish:
+    mov     r13d, eax
+    mov     r10, [rel g_exp_key_to_slot]
+    mov     [r10 + rbx * 4], eax
+    mov     rcx, [rel g_slot_nodes]
+    mov     rax, r13
+    shl     rax, 4
+    mov     [rcx + rax], ebx
+    mov     edx, [rel g_cache_stamp]
+    mov     [rcx + rax + 12], edx
+    mov     edi, r13d
+    call    lru_move_to_head
+.upload:
+    mov     rsi, [rel g_exp_bundle_bytes]
+    imul    rsi, r12
+    mov     r10, [rel g_pf_cur_ld]
+    add     rsi, [r10 + LD_MOE_GATE_UP_WQ]
+    add     rsi, [rel g_exp_host_base]
+    mov     edi, r13d
+    mov     edx, r14d
+    call    expert_stage_and_upload
+    mov     edx, eax
+    mov     eax, r13d
+    mov     r9d, [rsp]
+    add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.none:
+    mov     edi, 2
+    lea     rsi, [rel err_no_seat]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+; Seated experts return first. The caller runs their math, then the next
+; call copies misses on the copy stream into seats that are empty or temporary.
+expert_overlap_wave:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56
+    mov     rax, [rel g_exp_dma_base]
+    add     rax, DMA_OFF_PF_IN
+    mov     [rsp], rax
+    add     rax, DMA_OFF_PF_WAVE - DMA_OFF_PF_IN
+    mov     [rsp + 8], rax
+    cmp     byte [rel g_exp_overlap_phase], 0
+    jne     .misses
+    xor     ebp, ebp
+    xor     ebx, ebx
+.res_tile:
+    cmp     ebx, [rel g_pf_wave_total]
+    jge     .res_done
+    mov     rax, [rsp]
+    mov     rcx, rbx
+    shl     rcx, 4
+    mov     edx, [rax + rcx + 16]
+    mov     r8d, [rax + rcx + 20]
+    mov     r9d, [rax + rcx + 24]
+    mov     r10d, [rax + rcx + 28]
+    mov     eax, [rel g_pf_cur_layer]
+    imul    eax, [rel g_cfg_nexp]
+    add     eax, edx
+    mov     r11, [rel g_exp_key_to_slot]
+    mov     ecx, [r11 + rax * 4]
+    test    ecx, ecx
+    js      .res_done
+    mov     rax, [rsp + 8]
+    mov     r11, rbp
+    shl     r11, 4
+    mov     [rax + r11 + 16], ecx
+    mov     [rax + r11 + 20], r8d
+    mov     [rax + r11 + 24], r9d
+    mov     [rax + r11 + 28], r10d
+    inc     ebp
+    inc     ebx
+    jmp     .res_tile
+.res_done:
+    mov     [rel g_pf_wave_cursor], ebx
+    mov     byte [rel g_exp_overlap_phase], 1
+    test    ebp, ebp
+    jnz     .publish_compute
+.misses:
+    mov     ebx, [rel g_pf_wave_cursor]
+    cmp     ebx, [rel g_pf_wave_total]
+    jge     .done
+    call    expert_overlap_open_bank
+    mov     [rsp + 32], eax
+    mov     rdi, [rel g_exp_copy_stream]
+    call    prefill_yield_sync
+    mov     rax, [rel g_exp_copy_stream]
+    mov     [rel g_exp_upload_stream], rax
+    mov     ebx, [rel g_pf_wave_cursor]
+    xor     ebp, ebp
+    mov     dword [rsp + 16], -1
+    mov     dword [rsp + 24], 0
+    mov     dword [rsp + 28], 0
+    mov     dword [rsp + 36], 0
+.miss_tile:
+    cmp     ebx, [rel g_pf_wave_total]
+    jge     .miss_ready
+    mov     rax, [rsp]
+    mov     rcx, rbx
+    shl     rcx, 4
+    mov     edx, [rax + rcx + 16]
+    mov     r8d, [rax + rcx + 20]
+    mov     r9d, [rax + rcx + 24]
+    mov     r10d, [rax + rcx + 28]
+    mov     [rsp + 52], edx
+    mov     [rsp + 40], r8d
+    mov     [rsp + 44], r9d
+    mov     [rsp + 48], r10d
+    cmp     edx, [rsp + 16]
+    je      .miss_emit
+    cmp     dword [rsp + 36], EXP_STAGE_RING
+    jae     .miss_ready
+    mov     ecx, [rsp + 24]
+    mov     r8d, [rsp + 32]
+    mov     r9d, [rsp + 28]
+    mov     edx, [rsp + 52]
+    call    expert_hold_miss
+    mov     [rsp + 20], eax
+    mov     [rsp + 24], edx
+    mov     [rsp + 28], r9d
+    mov     eax, [rsp + 52]
+    mov     [rsp + 16], eax
+    inc     dword [rsp + 36]
+.miss_emit:
+    mov     rax, [rsp + 8]
+    mov     rcx, rbp
+    shl     rcx, 4
+    mov     edx, [rsp + 20]
+    mov     [rax + rcx + 16], edx
+    mov     edx, [rsp + 40]
+    mov     [rax + rcx + 20], edx
+    mov     edx, [rsp + 44]
+    mov     [rax + rcx + 24], edx
+    mov     edx, [rsp + 48]
+    mov     [rax + rcx + 28], edx
+    inc     ebp
+    inc     ebx
+    jmp     .miss_tile
+.miss_ready:
+    mov     [rel g_pf_wave_cursor], ebx
+    mov     qword [rel g_exp_upload_stream], 0
+    test    ebp, ebp
+    jz      .done
+    mov     eax, [rsp + 32]
+    lea     rdi, [rel g_exp_copy_event]
+    mov     rdi, [rdi + rax * 8]
+    mov     rsi, [rel g_exp_copy_stream]
+    call    cuEventRecord wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_record]
+    call    cuda_check_or_die
+    mov     eax, [rsp + 32]
+    mov     rdi, [rel g_stream]
+    lea     rsi, [rel g_exp_copy_event]
+    mov     rsi, [rsi + rax * 8]
+    xor     edx, edx
+    call    cuStreamWaitEvent wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_wait]
+    call    cuda_check_or_die
+.publish_compute:
+    mov     rax, [rsp + 8]
+    mov     [rax], ebp
+    mov     rdi, [rel g_d_pf_moe_tasks]
+    mov     rsi, rax
+    lea     edx, [ebp + 1]
+    shl     rdx, 4
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+    mov     eax, ebp
+    jmp     .leave
+.done:
+    mov     byte [rel g_exp_overlap], 0
+    xor     eax, eax
+.leave:
+    mov     qword [rel g_exp_upload_stream], 0
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13

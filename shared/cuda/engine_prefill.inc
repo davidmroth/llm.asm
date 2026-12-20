@@ -813,7 +813,9 @@ pf_run_moe_and_shared:
 
 .pf_moe_cached:
     ; One wave owns its experts for gate_up, the activation quant, and down.
-    ; The next wave may evict those slots, so down must not wait for a rewind.
+    ; A long prompt keeps specialists used by at most 32 tokens on the main
+    ; computer, in batches of 8. Busier misses are copied into an empty or
+    ; temporary seat while the seated specialists are still working.
     mov     rdi, r12
     mov     esi, r13d
     extern expert_cpu_submit
@@ -822,6 +824,8 @@ pf_run_moe_and_shared:
     test    eax, eax
     jz      .pf_moe_sum
     call    expert_cpu_submit
+    extern  expert_cache_arm_overlap
+    call    expert_cache_arm_overlap
     extern  expert_cache_prefer_resident
     call    expert_cache_prefer_resident
     mark    expert_conversion

@@ -203,6 +203,10 @@ g_lin_cstate_stride: resq 1
 g_lin_ssm_stride:   resq 1
 g_kvq_layer_stride: resq 1
 g_kvs_layer_stride: resq 1
+g_kvq_bytes:        resq 1
+g_kvs_bytes:        resq 1
+g_idx_k_bytes:      resq 1
+g_idx_tail_bytes:   resq 1
 
 ; QSA Indexer scratch & compressed key cache
 global g_d_idx_qk, g_d_idx_q, g_d_idx_tails, g_d_idx_k_caches
@@ -840,6 +844,7 @@ qwen4_init:
     KV_LAYER_COUNT
     imul    rax, rcx
     mov     r12, rax
+    mov     [rel g_kvq_bytes], r12
     ALLOC_ZERO r12, g_d_kq_caches
     ALLOC_ZERO r12, g_d_vq_caches
 
@@ -854,6 +859,7 @@ qwen4_init:
     KV_LAYER_COUNT
     imul    rax, rcx
     mov     r12, rax
+    mov     [rel g_kvs_bytes], r12
     ALLOC_ZERO r12, g_d_ks_caches
     ALLOC_ZERO r12, g_d_vs_caches
 
@@ -876,6 +882,7 @@ qwen4_init:
     mov     [rel g_idx_tail_stride], rax
     mov     ecx, [rel g_cfg_n_full_layers]
     imul    rax, rcx
+    mov     [rel g_idx_tail_bytes], rax
     ALLOC_RECURRENT rax, g_d_idx_tails
 
     ; max_groups = (max_seq + 3) >> 2
@@ -889,6 +896,7 @@ qwen4_init:
     mov     [rel g_idx_k_layer_stride], rax
     KV_LAYER_COUNT
     imul    rax, rcx
+    mov     [rel g_idx_k_bytes], rax
     ALLOC_ZERO rax, g_d_idx_k_caches
 
     mov     rax, r13
@@ -1470,8 +1478,10 @@ peer_prefill_input:
 
 ; ----------------------------------------------------------------------------
 ; void prefill_zero_recurrent(void)
-; Zeros DeltaNet and PLE state on GPU 0 so a second prefill matches a cold start.
-; Q4 keeps this state on GPU 0. Expert slots are left resident.
+; Zeros DeltaNet, PLE, and attention memory on GPU 0 so a second prefill
+; asks for the same experts as the first. Expert slots are left resident.
+; Q4 keeps this state on GPU 0. Leaving the attention memory in place makes
+; the repeated prompt route elsewhere and count those loads as cache misses.
 ; ----------------------------------------------------------------------------
 global prefill_zero_recurrent
 prefill_zero_recurrent:
@@ -1488,16 +1498,37 @@ prefill_zero_recurrent:
     mov     rsi, rax
     call    .zero_span
     cmp     qword [rel g_ple_base], 0
-    je      .sync
+    je      .attn
     mov     eax, [rel g_cfg_ple_convk]
     dec     eax
-    jle     .sync
+    jle     .attn
     imul    eax, [rel g_cfg_ple_dil]
     mov     ecx, [rel g_cfg_hc_d]
     imul    rax, rcx
     shl     rax, 2
     mov     rdi, [rel g_d_ple_cstate]
     mov     rsi, rax
+    call    .zero_span
+.attn:
+    ; Prefill returns on GPU 0, and Q4 keeps this memory there.
+    ; A second pass that keeps it routes to a different expert set.
+    mov     rdi, [rel g_d_kq_caches]
+    mov     rsi, [rel g_kvq_bytes]
+    call    .zero_span
+    mov     rdi, [rel g_d_vq_caches]
+    mov     rsi, [rel g_kvq_bytes]
+    call    .zero_span
+    mov     rdi, [rel g_d_ks_caches]
+    mov     rsi, [rel g_kvs_bytes]
+    call    .zero_span
+    mov     rdi, [rel g_d_vs_caches]
+    mov     rsi, [rel g_kvs_bytes]
+    call    .zero_span
+    mov     rdi, [rel g_d_idx_k_caches]
+    mov     rsi, [rel g_idx_k_bytes]
+    call    .zero_span
+    mov     rdi, [rel g_d_idx_tails]
+    mov     rsi, [rel g_idx_tail_bytes]
     call    .zero_span
 .sync:
     call    cuda_sync

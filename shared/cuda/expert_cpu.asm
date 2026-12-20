@@ -1,5 +1,6 @@
-; expert_cpu.asm — Run rare Q4 expert misses on AVX2 workers.
-; The GPU keeps cache hits and experts whose upload pays for itself.
+; expert_cpu.asm — Run light Q4 expert misses on AVX2 workers.
+; A long prompt keeps specialists used by at most 32 tokens here, in
+; batches of 8 that share one weight read, while the cards do the rest.
 ; Workers share one queue. Each GPU has its own host buffers and leftover count.
 
 bits 64
@@ -13,7 +14,7 @@ default rel
 %define MAX_TOPK        16
 %define MAX_INTER       8192
 %define MAX_WORKERS     8
-%define TASK_STRIDE     96
+%define TASK_STRIDE     256
 %define TQ_GUW          0
 %define TQ_GUS          8
 %define TQ_UPW          16
@@ -26,10 +27,15 @@ default rel
 %define TQ_HID          68
 %define TQ_INT          72
 %define TQ_DEV          76
+%define TQ_N            80
+%define TQ_X0           88
+%define TQ_OUT0         152
+%define TQ_W0           216
 %define LINK_NUM        254
 %define LINK_DEN        10
 
 extern q4_gemv
+extern q4_gemm_n
 extern expert_silu
 extern expert_partition
 extern expert_rank_admit
@@ -108,6 +114,7 @@ section .text
 global expert_cpu_init
 global expert_cpu_submit
 global expert_cpu_finish
+global expert_cpu_idle
 
 expert_cpu_init:
     cmp     byte [rel cpu_ready], 0
@@ -326,9 +333,14 @@ expert_cpu_submit:
     mov     eax, [rel g_cfg_nexp]
     mov     [rsp + PART_NEXP], eax
     mov     eax, [rel g_rare_cutoff]
+    cmp     dword [rel g_pf_B], CPU_SHARE_PROMPT
+    jb      .use_cutoff
+    mov     eax, CPU_SHARE_TOKENS + 1
+.use_cutoff:
     mov     [rsp + PART_CUTOFF], eax
     mov     dword [rsp + PART_CAP], RARE_CAP
     mov     qword [rsp + PART_ADMIT], 0
+    mov     dword [rsp + PART_SHARE], 0
     mov     byte [rel g_exp_quota_armed], 0
     lea     r10, [rel rare_limit]
     mov     dword [r10 + rbx * 4], 0
@@ -343,6 +355,9 @@ expert_cpu_submit:
     jz      .part
     lea     rax, [rel admit_mask]
     mov     [rsp + PART_ADMIT], rax
+    cmp     dword [rel g_pf_B], CPU_SHARE_PROMPT
+    jb      .part
+    mov     dword [rsp + PART_SHARE], 1
 .part:
     mov     rdi, rsp
     call    expert_partition
@@ -406,6 +421,20 @@ expert_cpu_submit:
 .skip:
     ret
 
+; Drop a queued rare-miss batch. A long prompt keeps those experts on the card.
+expert_cpu_idle:
+    mov     eax, [rel pf_installed]
+    cmp     eax, 2
+    jae     .idle_ret
+    lea     r10, [rel rare_limit]
+    mov     dword [r10 + rax * 4], 0
+    lea     r10, [rel rare_resume_tile]
+    mov     dword [r10 + rax * 4], 0
+    lea     r10, [rel rare_resume_pos]
+    mov     dword [r10 + rax * 4], 0
+.idle_ret:
+    ret
+
 expert_cpu_finish:
     cmp     byte [rel cpu_ready], 0
     je      .skip
@@ -463,12 +492,12 @@ expert_cpu_finish:
 ; edi = worker id pointer
 expert_worker:
     mov     rbx, [rdi]
-    mov     eax, MAX_INTER * 8
+    mov     eax, CPU_SHARE_BATCH * MAX_INTER * 8
     imul    eax, ebx
     add     rax, [rel temp_base]
     mov     r12, rax
-    lea     r13, [rax + MAX_INTER * 4]
-    sub     rsp, 104
+    lea     r13, [rax + CPU_SHARE_BATCH * MAX_INTER * 4]
+    sub     rsp, 256
 .loop:
     lea     rdi, [rel q_mu]
     call    pthread_mutex_lock wrt ..plt
@@ -519,63 +548,135 @@ expert_worker:
     call    pthread_mutex_unlock wrt ..plt
     jmp     .loop
 
-; rdi = task, rsi = gate temp, rdx = up temp
+; rdi = task, rsi = gate temp, rdx = up temp.
+; Up to 8 tokens share one decode of the gate, up, and down weights.
 expert_apply:
     push    rbx
     push    r12
     push    r13
     push    r14
-    sub     rsp, 8
+    push    r15
+    sub     rsp, 160
     mov     r12, rdi
     mov     r13, rsi
     mov     r14, rdx
+    mov     r15d, [r12 + TQ_N]
+    test    r15d, r15d
+    jz      .scaled
+    xor     ebx, ebx
+.gate_ptrs:
+    cmp     ebx, r15d
+    jge     .gate
+    mov     rax, [r12 + TQ_X0 + rbx * 8]
+    mov     [rsp + rbx * 8], rax
+    mov     rax, rbx
+    imul    rax, MAX_INTER * 4
+    add     rax, r13
+    mov     [rsp + 64 + rbx * 8], rax
+    inc     ebx
+    jmp     .gate_ptrs
+.gate:
     mov     rdi, [r12 + TQ_GUW]
     mov     rsi, [r12 + TQ_GUS]
-    mov     rdx, [r12 + TQ_X]
-    mov     rcx, r13
+    mov     rdx, rsp
+    lea     rcx, [rsp + 64]
     mov     r8d, [r12 + TQ_INT]
     mov     r9d, [r12 + TQ_HID]
-    call    q4_gemv
+    mov     r10d, r15d
+    call    q4_gemm_n
+    xor     ebx, ebx
+.up_ptrs:
+    cmp     ebx, r15d
+    jge     .up
+    mov     rax, rbx
+    imul    rax, MAX_INTER * 4
+    add     rax, r14
+    mov     [rsp + 64 + rbx * 8], rax
+    inc     ebx
+    jmp     .up_ptrs
+.up:
     mov     rdi, [r12 + TQ_UPW]
     mov     rsi, [r12 + TQ_UPS]
-    mov     rdx, [r12 + TQ_X]
-    mov     rcx, r14
+    mov     rdx, rsp
+    lea     rcx, [rsp + 64]
     mov     r8d, [r12 + TQ_INT]
     mov     r9d, [r12 + TQ_HID]
-    call    q4_gemv
-    mov     ecx, [r12 + TQ_INT]
+    mov     r10d, r15d
+    call    q4_gemm_n
     xor     ebx, ebx
+.silu_tok:
+    cmp     ebx, r15d
+    jge     .down_ptrs
+    mov     rax, rbx
+    imul    rax, MAX_INTER * 4
+    lea     r8, [r13 + rax]
+    lea     r9, [r14 + rax]
+    mov     ecx, [r12 + TQ_INT]
+    xor     eax, eax
 .silu:
-    cmp     ebx, ecx
-    jge     .down
-    movss   xmm0, [r13 + rbx * 4]
+    cmp     eax, ecx
+    jge     .silu_next
+    mov     [rsp + 128], rax
+    mov     [rsp + 136], rcx
+    mov     [rsp + 144], r8
+    mov     [rsp + 152], r9
+    movss   xmm0, [r8 + rax * 4]
     call    expert_silu
-    mulss   xmm0, [r14 + rbx * 4]
-    movss   [r13 + rbx * 4], xmm0
-    inc     ebx
+    mov     rax, [rsp + 128]
+    mov     rcx, [rsp + 136]
+    mov     r8, [rsp + 144]
+    mov     r9, [rsp + 152]
+    mulss   xmm0, [r9 + rax * 4]
+    movss   [r8 + rax * 4], xmm0
+    inc     eax
     jmp     .silu
+.silu_next:
+    inc     ebx
+    jmp     .silu_tok
+.down_ptrs:
+    xor     ebx, ebx
+.down_one:
+    cmp     ebx, r15d
+    jge     .down
+    mov     rax, rbx
+    imul    rax, MAX_INTER * 4
+    add     rax, r13
+    mov     [rsp + rbx * 8], rax
+    mov     rax, [r12 + TQ_OUT0 + rbx * 8]
+    mov     [rsp + 64 + rbx * 8], rax
+    inc     ebx
+    jmp     .down_one
 .down:
     mov     rdi, [r12 + TQ_DNW]
     mov     rsi, [r12 + TQ_DNS]
-    mov     rdx, r13
-    mov     rcx, [r12 + TQ_OUT]
+    mov     rdx, rsp
+    lea     rcx, [rsp + 64]
     mov     r8d, [r12 + TQ_HID]
     mov     r9d, [r12 + TQ_INT]
-    call    q4_gemv
-    movss   xmm1, [r12 + TQ_W]
-    mov     rdi, [r12 + TQ_OUT]
+    mov     r10d, r15d
+    call    q4_gemm_n
+    xor     ebx, ebx
+.scale_tok:
+    cmp     ebx, r15d
+    jge     .scaled
+    movss   xmm1, [r12 + TQ_W0 + rbx * 4]
+    mov     rdi, [r12 + TQ_OUT0 + rbx * 8]
     mov     ecx, [r12 + TQ_HID]
     xor     eax, eax
 .scale:
     cmp     eax, ecx
-    jge     .scaled
+    jge     .scale_next
     movss   xmm0, [rdi + rax * 4]
     mulss   xmm0, xmm1
     movss   [rdi + rax * 4], xmm0
     inc     eax
     jmp     .scale
+.scale_next:
+    inc     ebx
+    jmp     .scale_tok
 .scaled:
-    add     rsp, 8
+    add     rsp, 160
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -687,10 +788,8 @@ enqueue_rare:
     lea     r10, [rel job_active]
     cmp     byte [r10 + rbx], 0
     jne     .full
-    mov     eax, RARE_CAP
-    sub     eax, [rel q_count]
-    cmp     eax, r14d
-    jb      .full
+    cmp     dword [rel q_count], RARE_CAP
+    jae     .full
     lea     r10, [rel job_left]
     mov     dword [r10 + rbx*4], 0
     lea     r10, [rel job_open]
@@ -727,19 +826,14 @@ enqueue_rare:
 .assign:
     cmp     r9d, r15d
     jge     .next_tile
-    lea     r10, [rel job_nout]
-    mov     eax, [r10 + rbx*4]
-    cmp     eax, RARE_CAP
-    jb      .push_one
+    call    pack_batch
+    test    eax, eax
+    jz      .assign
     lea     r10, [rel rare_resume_tile]
     mov     [r10 + rbx * 4], r14d
     lea     r10, [rel rare_resume_pos]
     mov     [r10 + rbx * 4], r9d
     jmp     .queued
-.push_one:
-    call    push_assignment
-    inc     r9d
-    jmp     .assign
 .next_tile:
     inc     r14d
     jmp     .tile
@@ -788,96 +882,139 @@ enqueue_rare:
     pop     rbx
     ret
 
-; r8d = eid, r9d = assignment, ebx = device. Queue lock is held.
-push_assignment:
-    push    r10
-    push    r11
-    push    r15
-    lea     r10, [rel host_tok]
-    mov     rax, [r10 + rbx*8]
-    mov     ecx, [rax + r9 * 4]
-    cmp     ecx, [rel g_pf_B]
-    jae     .drop
-    lea     r10, [rel host_flat]
-    mov     rax, [r10 + rbx*8]
-    mov     r10d, [rax + r9 * 4]
-    cmp     r10d, r13d
-    jae     .drop
-    mov     esi, r10d
+; r8d = eid, r9d = assignment in/out, r15d = window end, ebx = device.
+; r13d = ntot. Queue lock is held. eax = 1 when the caller should resume at r9.
+; A batch holds up to 8 tokens and shares one read of this specialist's weights.
+pack_batch:
+    push    rbp
+    mov     rbp, rsp
+    sub     rsp, 32
+    cmp     r9d, r15d
+    jge     .zero
+    cmp     dword [rel q_count], RARE_CAP
+    jae     .stop
+    lea     r10, [rel job_nout]
+    mov     eax, [r10 + rbx * 4]
+    mov     ecx, RARE_CAP
+    sub     ecx, eax
+    jbe     .stop
+    cmp     ecx, CPU_SHARE_BATCH
+    jbe     .limited
+    mov     ecx, CPU_SHARE_BATCH
+.limited:
+    mov     [rbp - 4], ecx
+    mov     dword [rbp - 8], 0
     mov     eax, [rel q_head]
     add     eax, [rel q_count]
     cmp     eax, RARE_CAP
     jb      .idx
     sub     eax, RARE_CAP
 .idx:
-    mov     r11d, eax
     imul    rax, TASK_STRIDE
-    lea     rdx, [rel tasks]
-    add     rdx, rax
+    lea     r10, [rel tasks]
+    add     r10, rax
+.scan:
+    mov     eax, [rbp - 8]
+    cmp     eax, [rbp - 4]
+    jge     .publish
+    cmp     r9d, r15d
+    jge     .publish
+    lea     r11, [rel host_tok]
+    mov     r11, [r11 + rbx * 8]
+    mov     ecx, [r11 + r9 * 4]
+    cmp     ecx, [rel g_pf_B]
+    jae     .skip
+    lea     r11, [rel host_flat]
+    mov     r11, [r11 + rbx * 8]
+    mov     edx, [r11 + r9 * 4]
+    cmp     edx, r13d
+    jae     .skip
+    lea     r11, [rel host_w]
+    mov     r11, [r11 + rbx * 8]
+    mov     eax, [r11 + r9 * 4]
+    mov     [rbp - 12], ecx
+    mov     [rbp - 16], edx
+    mov     [rbp - 20], eax
+    mov     eax, [rel g_cfg_hidden]
+    imul    eax, [rbp - 12]
+    shl     rax, 2
+    lea     r11, [rel host_x]
+    add     rax, [r11 + rbx * 8]
+    mov     ecx, [rbp - 8]
+    mov     [r10 + TQ_X0 + rcx * 8], rax
+    lea     r11, [rel job_nout]
+    mov     eax, [r11 + rbx * 4]
+    add     eax, ecx
+    imul    eax, [rel g_cfg_hidden]
+    shl     rax, 2
+    lea     r11, [rel host_out]
+    add     rax, [r11 + rbx * 8]
+    mov     ecx, [rbp - 8]
+    mov     [r10 + TQ_OUT0 + rcx * 8], rax
+    mov     eax, [rbp - 20]
+    mov     [r10 + TQ_W0 + rcx * 4], eax
+    lea     r11, [rel host_slots]
+    mov     r11, [r11 + rbx * 8]
+    lea     rax, [rel job_nout]
+    mov     eax, [rax + rbx * 4]
+    add     eax, ecx
+    mov     edx, [rbp - 16]
+    mov     [r11 + rax * 4], edx
+    inc     dword [rbp - 8]
+.skip:
+    inc     r9d
+    jmp     .scan
+.publish:
+    cmp     dword [rbp - 8], 0
+    je      .zero
     mov     rax, [rel g_pf_cur_ld]
     mov     rax, [rax + LD_MOE_GATE_UP_WQ]
     add     rax, [rel g_exp_host_base]
-    mov     r15, [rel g_exp_bundle_bytes]
-    imul    r15, r8
-    add     rax, r15
-    mov     [rdx + TQ_GUW], rax
-    mov     r15, rax
+    mov     r11, [rel g_exp_bundle_bytes]
+    imul    r11, r8
+    add     rax, r11
+    mov     [r10 + TQ_GUW], rax
+    mov     r11, rax
     add     rax, [rel g_exp_off_gu_ws]
-    mov     [rdx + TQ_GUS], rax
+    mov     [r10 + TQ_GUS], rax
     mov     eax, [rel g_cfg_hidden]
     shr     eax, 1
     imul    eax, [rel g_cfg_moe_inter]
-    add     rax, r15
-    mov     [rdx + TQ_UPW], rax
+    add     rax, r11
+    mov     [r10 + TQ_UPW], rax
     mov     eax, [rel g_cfg_hidden]
     shr     eax, 5
     shl     eax, 1
     imul    eax, [rel g_cfg_moe_inter]
-    add     rax, [rdx + TQ_GUS]
-    mov     [rdx + TQ_UPS], rax
-    mov     rax, r15
+    add     rax, [r10 + TQ_GUS]
+    mov     [r10 + TQ_UPS], rax
+    mov     rax, r11
     add     rax, [rel g_exp_off_dn_wq]
-    mov     [rdx + TQ_DNW], rax
-    mov     rax, r15
+    mov     [r10 + TQ_DNW], rax
+    mov     rax, r11
     add     rax, [rel g_exp_off_dn_ws]
-    mov     [rdx + TQ_DNS], rax
+    mov     [r10 + TQ_DNS], rax
+    mov     eax, [rbp - 8]
+    mov     [r10 + TQ_N], eax
     mov     eax, [rel g_cfg_hidden]
-    imul    eax, ecx
-    shl     rax, 2
-    lea     r10, [rel host_x]
-    add     rax, [r10 + rbx*8]
-    mov     [rdx + TQ_X], rax
-    lea     r10, [rel job_nout]
-    mov     eax, [r10 + rbx*4]
-    imul    eax, [rel g_cfg_hidden]
-    shl     rax, 2
-    lea     r10, [rel host_out]
-    add     rax, [r10 + rbx*8]
-    mov     [rdx + TQ_OUT], rax
-    lea     r10, [rel host_w]
-    mov     rax, [r10 + rbx*8]
-    mov     eax, [rax + r9 * 4]
-    mov     [rdx + TQ_W], eax
-    mov     eax, [rel g_cfg_hidden]
-    mov     [rdx + TQ_HID], eax
+    mov     [r10 + TQ_HID], eax
     mov     eax, [rel g_cfg_moe_inter]
-    mov     [rdx + TQ_INT], eax
-    mov     [rdx + TQ_DEV], ebx
-    lea     r10, [rel host_slots]
-    mov     rax, [r10 + rbx*8]
-    lea     r10, [rel job_nout]
-    mov     ecx, [r10 + rbx*4]
-    mov     [rax + rcx * 4], esi
-    inc     ecx
-    lea     r10, [rel job_nout]
-    mov     [r10 + rbx*4], ecx
+    mov     [r10 + TQ_INT], eax
+    mov     [r10 + TQ_DEV], ebx
     inc     dword [rel q_count]
-    lea     r10, [rel job_left]
-    inc     dword [r10 + rbx*4]
-.drop:
-    pop     r15
-    pop     r11
-    pop     r10
+    lea     r11, [rel job_left]
+    inc     dword [r11 + rbx * 4]
+    lea     r11, [rel job_nout]
+    mov     eax, [rbp - 8]
+    add     [r11 + rbx * 4], eax
+.zero:
+    xor     eax, eax
+    jmp     .leave
+.stop:
+    mov     eax, 1
+.leave:
+    mov     rsp, rbp
+    pop     rbp
     ret
 
 ; edi = device
@@ -1036,7 +1173,7 @@ map_host_buffers:
     test    rax, rax
     js      .no
     mov     [rel rare_buf + 8], rax
-    mov     edi, MAX_WORKERS * MAX_INTER * 8
+    mov     edi, MAX_WORKERS * CPU_SHARE_BATCH * MAX_INTER * 8
     call    sys_mmap_anon
     test    rax, rax
     js      .no

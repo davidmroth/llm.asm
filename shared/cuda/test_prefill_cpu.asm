@@ -31,10 +31,16 @@ m_part:     db "partition", 10
 m_part_n    equ $ - m_part
 m_rank:     db "rank", 10
 m_rank_n    equ $ - m_rank
+m_batch:    db "batch", 10
+m_batch_n   equ $ - m_batch
+m_share:    db "share", 10
+m_share_n   equ $ - m_share
+xzero:      times 32 dd 0.0
 
 section .bss
 alignb 32
 y:          resd 4
+gemm_y:     resd 2
 win:        resb 16
 tasks:      resb 80
 gpu_buf:    resb 80
@@ -47,6 +53,7 @@ rank:       resb 24
 
 section .text
 extern q4_gemv
+extern q4_gemm_n
 extern expert_silu
 extern prefill_split_chunk
 extern expert_partition
@@ -56,9 +63,11 @@ global _start
 _start:
     and     rsp, -16
     call    test_gemv
+    call    test_batch
     call    test_silu
     call    test_split
     call    test_partition
+    call    test_share
     call    test_rank
     mov     eax, 60
     xor     edi, edi
@@ -109,6 +118,54 @@ test_gemv:
     jmp     fail
 .ok:
     ret
+
+test_batch:
+    sub     rsp, 32
+    lea     rax, [rel xones]
+    mov     [rsp], rax
+    lea     rax, [rel xzero]
+    mov     [rsp + 8], rax
+    lea     rax, [rel gemm_y]
+    mov     [rsp + 16], rax
+    lea     rax, [rel gemm_y + 4]
+    mov     [rsp + 24], rax
+    lea     rdi, [rel wq99]
+    lea     rsi, [rel ws1]
+    mov     rdx, rsp
+    lea     rcx, [rsp + 16]
+    mov     r8d, 1
+    mov     r9d, 32
+    mov     r10d, 2
+    call    q4_gemm_n
+    mov     eax, [rel gemm_y]
+    mov     ecx, 0x42000000
+    cmp     eax, ecx
+    jne     .bad
+    cmp     dword [rel gemm_y + 4], 0
+    jne     .bad
+    lea     rax, [rel xones]
+    mov     [rsp], rax
+    lea     rax, [rel gemm_y]
+    mov     [rsp + 16], rax
+    lea     rdi, [rel wq99]
+    lea     rsi, [rel ws1]
+    mov     rdx, rsp
+    lea     rcx, [rsp + 16]
+    mov     r8d, 1
+    mov     r9d, 32
+    mov     r10d, 1
+    call    q4_gemm_n
+    mov     eax, [rel gemm_y]
+    mov     ecx, 0x42000000
+    cmp     eax, ecx
+    jne     .bad
+    add     rsp, 32
+    ret
+.bad:
+    add     rsp, 32
+    lea     rsi, [rel m_batch]
+    mov     edx, m_batch_n
+    jmp     fail
 
 test_silu:
     xorps   xmm0, xmm0
@@ -285,6 +342,91 @@ run_part:
     mov     [rax + PART_CUTOFF], edi
     mov     dword [rax + PART_CAP], 1024
     mov     qword [rax + PART_ADMIT], 0
+    mov     dword [rax + PART_SHARE], 0
+    mov     rdi, rax
+    call    expert_partition
+    mov     eax, [rel part + PART_GPU_N]
+    mov     edx, [rel part + PART_RARE_N]
+    mov     ecx, [rel part + PART_RARE_TOK]
+    ret
+
+test_share:
+    lea     rdi, [rel keys]
+    mov     eax, -1
+    mov     ecx, 16
+    rep     stosd
+    mov     dword [rel admit], 0
+    mov     dword [rel tasks], 2
+    mov     dword [rel tasks + 16], 1
+    mov     dword [rel tasks + 20], 0
+    mov     dword [rel tasks + 24], 2
+    mov     dword [rel tasks + 32], 2
+    mov     dword [rel tasks + 36], 0
+    mov     dword [rel tasks + 40], 40
+    mov     edi, 33
+    mov     esi, 1
+    call    run_share
+    cmp     eax, 1
+    jne     .bad
+    cmp     edx, 1
+    jne     .bad
+    cmp     ecx, 2
+    jne     .bad
+    mov     edi, 33
+    xor     esi, esi
+    call    run_share
+    cmp     eax, 0
+    jne     .bad
+    cmp     edx, 2
+    jne     .bad
+    cmp     ecx, 42
+    jne     .bad
+    mov     byte [rel admit + 1], 1
+    mov     edi, 33
+    mov     esi, 1
+    call    run_share
+    cmp     eax, 2
+    jne     .bad
+    cmp     edx, 0
+    jne     .bad
+    mov     byte [rel admit + 1], 0
+    mov     dword [rel keys + 1 * 4], 0
+    mov     dword [rel tasks + 24], 2
+    mov     dword [rel tasks + 40], 2
+    mov     edi, 33
+    mov     esi, 1
+    call    run_share
+    cmp     eax, 1
+    jne     .bad
+    cmp     edx, 1
+    jne     .bad
+    cmp     ecx, 2
+    jne     .bad
+    ret
+.bad:
+    lea     rsi, [rel m_share]
+    mov     edx, m_share_n
+    jmp     fail
+
+; edi = cutoff, esi = share flag. eax = gpu tiles, edx = rare tiles, ecx = rare tokens.
+run_share:
+    lea     rax, [rel part]
+    lea     rcx, [rel tasks]
+    mov     [rax + PART_TASKS], rcx
+    lea     rcx, [rel keys]
+    mov     [rax + PART_KEYS], rcx
+    lea     rcx, [rel gpu_buf]
+    mov     [rax + PART_GPU], rcx
+    lea     rcx, [rel rare_buf]
+    mov     [rax + PART_RARE], rcx
+    mov     dword [rax + PART_NTILES], 2
+    mov     dword [rax + PART_LAYER], 0
+    mov     dword [rax + PART_NEXP], 8
+    mov     [rax + PART_CUTOFF], edi
+    mov     dword [rax + PART_CAP], 1024
+    lea     rcx, [rel admit]
+    mov     [rax + PART_ADMIT], rcx
+    mov     [rax + PART_SHARE], esi
     mov     rdi, rax
     call    expert_partition
     mov     eax, [rel part + PART_GPU_N]
