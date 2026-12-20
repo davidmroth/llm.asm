@@ -11,4 +11,5 @@
 %define PART_GPU_N      52
 %define PART_RARE_N     56
 %define PART_RARE_TOK   60
-%define PART_SIZE       64
+%define PART_ADMIT      64
+%define PART_SIZE       80

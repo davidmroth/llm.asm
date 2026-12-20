@@ -29,6 +29,8 @@ m_split:    db "split", 10
 m_split_n   equ $ - m_split
 m_part:     db "partition", 10
 m_part_n    equ $ - m_part
+m_rank:     db "rank", 10
+m_rank_n    equ $ - m_rank
 
 section .bss
 alignb 32
@@ -39,12 +41,16 @@ gpu_buf:    resb 80
 rare_buf:   resb 80
 keys:       resd 16
 part:       resb PART_SIZE
+heat:       resd 4
+admit:      resb 4
+rank:       resb 24
 
 section .text
 extern q4_gemv
 extern expert_silu
 extern prefill_split_chunk
 extern expert_partition
+extern expert_rank_admit
 
 global _start
 _start:
@@ -53,6 +59,7 @@ _start:
     call    test_silu
     call    test_split
     call    test_partition
+    call    test_rank
     mov     eax, 60
     xor     edi, edi
     syscall
@@ -277,12 +284,52 @@ run_part:
     mov     dword [rax + PART_NEXP], 8
     mov     [rax + PART_CUTOFF], edi
     mov     dword [rax + PART_CAP], 1024
+    mov     qword [rax + PART_ADMIT], 0
     mov     rdi, rax
     call    expert_partition
     mov     eax, [rel part + PART_GPU_N]
     mov     edx, [rel part + PART_RARE_N]
     mov     ecx, [rel part + PART_RARE_TOK]
     ret
+
+test_rank:
+    mov     dword [rel heat], 1
+    mov     dword [rel heat + 4], 50
+    mov     dword [rel heat + 8], 10
+    mov     dword [rel heat + 12], 5
+    mov     dword [rel admit], 0
+    lea     rax, [rel rank]
+    lea     rcx, [rel heat]
+    mov     [rax], rcx
+    lea     rcx, [rel admit]
+    mov     [rax + 8], rcx
+    mov     dword [rax + 16], 4
+    mov     dword [rax + 20], 1
+    mov     rdi, rax
+    call    expert_rank_admit
+    cmp     byte [rel admit + 1], 1
+    jne     .bad
+    cmp     byte [rel admit], 0
+    jne     .bad
+    cmp     byte [rel admit + 2], 0
+    jne     .bad
+    mov     dword [rel heat], 5
+    mov     dword [rel heat + 4], 5
+    mov     dword [rel heat + 8], 0
+    mov     dword [rel heat + 12], 0
+    mov     dword [rel admit], 0
+    mov     dword [rel rank + 20], 1
+    lea     rdi, [rel rank]
+    call    expert_rank_admit
+    cmp     byte [rel admit], 1
+    jne     .bad
+    cmp     byte [rel admit + 1], 0
+    jne     .bad
+    ret
+.bad:
+    lea     rsi, [rel m_rank]
+    mov     edx, m_rank_n
+    jmp     fail
 
 fail:
     mov     edi, 2

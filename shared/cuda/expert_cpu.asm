@@ -32,6 +32,13 @@ default rel
 extern q4_gemv
 extern expert_silu
 extern expert_partition
+extern expert_rank_admit
+extern g_exp_per_layer
+extern g_exp_quota_armed
+extern g_exp_layer_q
+extern g_exp_local_layers
+extern g_layer_cursor
+extern g_local_slots
 extern pthread_mutex_init
 extern pthread_mutex_lock
 extern pthread_mutex_unlock
@@ -89,6 +96,13 @@ host_out:           resq 2
 host_slots:         resq 2
 rare_buf:           resq 2
 temp_base:          resq 1
+heat_counts:        resd 1024
+admit_mask:         resb 1024
+rank_arg:           resb 24
+rare_limit:         resd 2
+rare_ntot:          resd 2
+rare_resume_tile:   resd 2
+rare_resume_pos:    resd 2
 
 section .text
 global expert_cpu_init
@@ -146,6 +160,111 @@ expert_cpu_init:
     ret
 .fail:
     mov     byte [rel g_cpu_expert_off], 1
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; Build the per-layer admit mask from this layer's token counts.
+; eax = 1 when admit_mask is ready. Residents are already marked.
+fill_layer_admit:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     eax, [rel g_pf_cur_layer]
+    mov     ecx, [rel g_exp_local_layers]
+    test    ecx, ecx
+    jz      .no
+    cmp     eax, ecx
+    jb      .have_local
+    sub     eax, ecx
+.have_local:
+    cmp     eax, ecx
+    jae     .no
+    mov     r12d, eax
+    mov     r13d, [rel g_cfg_nexp]
+    test    r13d, r13d
+    jz      .no
+    cmp     r13d, 1024
+    ja      .no
+    mov     ecx, [rel g_exp_local_layers]
+    lea     edx, [r12d + 1]
+    mov     eax, [rel g_exp_layer_q]
+    imul    eax, edx
+    cmp     edx, ecx
+    jne     .have_hi
+    mov     eax, dword [rel g_local_slots]
+.have_hi:
+    mov     ecx, r12d
+    lea     r8, [rel g_layer_cursor]
+    sub     eax, [r8 + rcx * 4]
+    jns     .have_free
+    xor     eax, eax
+.have_free:
+    mov     r14d, eax
+    lea     r10, [rel heat_counts]
+    lea     r11, [rel admit_mask]
+    mov     rdi, r10
+    xor     eax, eax
+    mov     ecx, r13d
+    rep     stosd
+    mov     rdi, r11
+    mov     ecx, r13d
+    xor     eax, eax
+    rep     stosb
+    mov     r15, [rel g_exp_dma_base]
+    add     r15, DMA_OFF_PF_IN
+    xor     ebx, ebx
+.count:
+    cmp     ebx, [rel g_pf_wave_total]
+    jge     .residents
+    mov     eax, ebx
+    shl     eax, 4
+    mov     ecx, [r15 + rax + 16]
+    cmp     ecx, r13d
+    jae     .count_next
+    mov     edx, [r15 + rax + 24]
+    sub     edx, [r15 + rax + 20]
+    jle     .count_next
+    add     [r10 + rcx * 4], edx
+.count_next:
+    inc     ebx
+    jmp     .count
+.residents:
+    mov     eax, [rel g_pf_cur_layer]
+    imul    eax, r13d
+    mov     r15d, eax
+    mov     rbx, [rel g_exp_key_to_slot]
+    xor     ecx, ecx
+.res:
+    cmp     ecx, r13d
+    jge     .rank
+    lea     eax, [r15d + ecx]
+    cmp     dword [rbx + rax * 4], 0
+    jl      .res_next
+    mov     dword [r10 + rcx * 4], 0
+    mov     byte [r11 + rcx], 1
+.res_next:
+    inc     ecx
+    jmp     .res
+.rank:
+    lea     rdi, [rel rank_arg]
+    lea     rax, [rel heat_counts]
+    mov     [rdi], rax
+    lea     rax, [rel admit_mask]
+    mov     [rdi + 8], rax
+    mov     [rdi + 16], r13d
+    mov     [rdi + 20], r14d
+    call    expert_rank_admit
+    mov     eax, 1
+    jmp     .out
+.no:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -209,10 +328,55 @@ expert_cpu_submit:
     mov     eax, [rel g_rare_cutoff]
     mov     [rsp + PART_CUTOFF], eax
     mov     dword [rsp + PART_CAP], RARE_CAP
+    mov     qword [rsp + PART_ADMIT], 0
+    mov     byte [rel g_exp_quota_armed], 0
+    lea     r10, [rel rare_limit]
+    mov     dword [r10 + rbx * 4], 0
+    lea     r10, [rel rare_resume_tile]
+    mov     dword [r10 + rbx * 4], 0
+    lea     r10, [rel rare_resume_pos]
+    mov     dword [r10 + rbx * 4], 0
+    cmp     byte [rel g_exp_per_layer], 0
+    je      .part
+    call    fill_layer_admit
+    test    eax, eax
+    jz      .part
+    lea     rax, [rel admit_mask]
+    mov     [rsp + PART_ADMIT], rax
+.part:
     mov     rdi, rsp
     call    expert_partition
     mov     r13d, [rsp + PART_RARE_N]
     mov     r14d, [rsp + PART_GPU_N]
+    cmp     qword [rsp + PART_ADMIT], 0
+    je      .legacy
+    lea     r10, [rel rare_limit]
+    mov     [r10 + rbx * 4], r13d
+    lea     r10, [rel rare_ntot]
+    mov     [r10 + rbx * 4], r12d
+    mov     eax, r14d
+    mov     [rel g_pf_wave_total], eax
+    mov     rdi, [rel g_exp_dma_base]
+    add     rdi, DMA_OFF_PF_IN
+    mov     rsi, [rel g_exp_dma_base]
+    add     rsi, DMA_OFF_PF_WAVE
+    mov     edx, r14d
+    inc     edx
+    shl     rdx, 4
+    call    copy_bytes
+    mov     byte [rel g_exp_quota_armed], 1
+    mov     ebx, [rel pf_installed]
+    lea     r10, [rel rare_limit]
+    mov     r13d, [r10 + rbx * 4]
+    test    r13d, r13d
+    jz      .no_rare
+    mov     edi, ebx
+    mov     esi, r13d
+    lea     r10, [rel rare_ntot]
+    mov     edx, [r10 + rbx * 4]
+    call    enqueue_rare
+    jmp     .no_rare
+.legacy:
     test    r13d, r13d
     jz      .no_rare
     mov     edi, ebx
@@ -249,9 +413,10 @@ expert_cpu_finish:
     mov     ebx, [rel pf_installed]
     cmp     ebx, 2
     jae     .out
+.drain:
     lea     r10, [rel job_active]
     cmp     byte [r10 + rbx], 0
-    je      .out
+    je      .more
     mov     edi, ebx
     call    prefill_bind_drop
     lea     rdi, [rel q_mu]
@@ -277,6 +442,19 @@ expert_cpu_finish:
     call    upload_outputs
     lea     r10, [rel job_active]
     mov     byte [r10 + rbx], 0
+.more:
+    lea     r10, [rel rare_resume_tile]
+    mov     eax, [r10 + rbx * 4]
+    lea     r10, [rel rare_limit]
+    cmp     eax, [r10 + rbx * 4]
+    jae     .out
+    mov     edi, ebx
+    mov     esi, [r10 + rbx * 4]
+    lea     r10, [rel rare_ntot]
+    mov     edx, [r10 + rbx * 4]
+    call    enqueue_rare
+    test    eax, eax
+    jnz     .drain
 .out:
     pop     rbx
 .skip:
@@ -522,10 +700,13 @@ enqueue_rare:
     mov     eax, [rel g_cfg_hidden]
     lea     r10, [rel job_hidden]
     mov     [r10 + rbx*4], eax
-    xor     r14d, r14d
+    lea     r10, [rel rare_resume_tile]
+    mov     r14d, [r10 + rbx * 4]
+    lea     r10, [rel rare_resume_pos]
+    mov     r11d, [r10 + rbx * 4]
 .tile:
     cmp     r14d, r12d
-    jge     .queued
+    jge     .tiles_done
     lea     r10, [rel rare_buf]
     mov     rax, [r10 + rbx*8]
     mov     rcx, r14
@@ -538,19 +719,35 @@ enqueue_rare:
     cmp     eax, r15d
     cmova   eax, r15d
     mov     r15d, eax
+    test    r11d, r11d
+    jz      .assign
+    cmp     r11d, r9d
+    cmovae  r9d, r11d
+    xor     r11d, r11d
 .assign:
     cmp     r9d, r15d
     jge     .next_tile
     lea     r10, [rel job_nout]
     mov     eax, [r10 + rbx*4]
     cmp     eax, RARE_CAP
-    jge     .queued
+    jb      .push_one
+    lea     r10, [rel rare_resume_tile]
+    mov     [r10 + rbx * 4], r14d
+    lea     r10, [rel rare_resume_pos]
+    mov     [r10 + rbx * 4], r9d
+    jmp     .queued
+.push_one:
     call    push_assignment
     inc     r9d
     jmp     .assign
 .next_tile:
     inc     r14d
     jmp     .tile
+.tiles_done:
+    lea     r10, [rel rare_resume_tile]
+    mov     [r10 + rbx * 4], r14d
+    lea     r10, [rel rare_resume_pos]
+    mov     dword [r10 + rbx * 4], 0
 .queued:
     lea     r10, [rel job_open]
     mov     dword [r10 + rbx*4], 0
@@ -829,12 +1026,12 @@ map_host_buffers:
     test    rax, rax
     js      .no
     mov     [rel host_slots + 8], rax
-    mov     edi, 16 + RARE_CAP * 16
+    mov     edi, PF_TASKS_MAX_BYTES
     call    sys_mmap_anon
     test    rax, rax
     js      .no
     mov     [rel rare_buf], rax
-    mov     edi, 16 + RARE_CAP * 16
+    mov     edi, PF_TASKS_MAX_BYTES
     call    sys_mmap_anon
     test    rax, rax
     js      .no

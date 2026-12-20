@@ -58,6 +58,25 @@ def down_replay_misses(experts: int, slots: int) -> int:
     return misses
 
 
+def layer_slot_range(slots: int, layers: int, layer: int) -> tuple[int, int]:
+    """Strata's rule: layer l owns [l*q, (l+1)*q). The last layer takes the remainder."""
+    quota = slots // layers
+    start = layer * quota
+    end = slots if layer == layers - 1 else (layer + 1) * quota
+    return start, end
+
+
+def admit_hottest(heat: list[int], free_slots: int) -> list[int]:
+    """Highest token count first. A tie keeps the lower expert id. No eviction."""
+    order = sorted(range(len(heat)), key=lambda expert: (-heat[expert], expert))
+    chosen: list[int] = []
+    for expert in order:
+        if heat[expert] <= 0 or len(chosen) >= free_slots:
+            break
+        chosen.append(expert)
+    return chosen
+
+
 def chunk_plan(tokens: int, cap: int) -> list[int]:
     pieces: list[int] = []
     pos = 0
@@ -100,6 +119,22 @@ def simulate() -> None:
         raise SystemExit("6144 tokens must stay one chunk when the cap is 8192")
     if chunk_plan(6144, 4096) != [4096, 2048]:
         raise SystemExit("the old cap splits 6144 into 4096 + 2048")
+
+    covered = [layer_slot_range(10, 3, layer) for layer in range(3)]
+    if covered != [(0, 3), (3, 6), (6, 10)]:
+        raise SystemExit(f"layer ranges {covered}")
+    owned = [slot for start, end in covered for slot in range(start, end)]
+    if owned != list(range(10)):
+        raise SystemExit("layer ranges must cover every slot once")
+    if admit_hottest([1, 50, 10, 5], 1) != [1]:
+        raise SystemExit("the hottest expert takes the only free slot")
+    if admit_hottest([5, 5, 0], 1) != [0]:
+        raise SystemExit("an equal count keeps the lower expert id")
+    for start, _end in covered:
+        if admit_hottest([1, 9, 3], 1) != [1]:
+            raise SystemExit("each layer admits its own hottest expert")
+        if start not in (0, 3, 6):
+            raise SystemExit("a layer's first slot belongs to that layer")
 
     print("schedule simulation")
     print(f"  tiny window-major misses {tiny_window}")

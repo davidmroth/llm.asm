@@ -67,6 +67,11 @@ global g_expert_cache_total
 global g_expert_cache_bytes
 global g_expert_cache_hits
 global g_expert_cache_misses
+global g_exp_per_layer
+global g_exp_quota_armed
+global g_exp_layer_q
+global g_exp_local_layers
+global g_layer_cursor
 
 g_expert_cache_mode:        resd 1
 alignb 8
@@ -98,6 +103,7 @@ g_exp_layer_pin1:           resq 1
 g_exp_layer_bytes:          resq 1
 g_exp_layer_filled:         resd 2
 g_cache_stamp:              resq 1
+global g_local_slots
 g_local_slots:              resq 1
 global g_exp_host_base
 global g_exp_dma_base
@@ -127,6 +133,14 @@ g_d_cache_gu_ws:            resq 1
 g_d_cache_dn_wq:            resq 1
 g_d_cache_dn_ws:            resq 1
 g_d_exp_slot_ids:           resq 1
+; Per GPU, swapped with the rest of the cache. Strata's per-layer rule:
+; layer l owns [l*q, (l+1)*q) and a full layer does not take another's slot.
+g_exp_per_layer:            resb 1
+g_exp_quota_armed:          resb 1
+alignb 4
+g_exp_layer_q:              resd 1
+g_exp_local_layers:         resd 1
+g_layer_cursor:             resd 64
 cache_end:
 %ifdef MODEL_DUAL_GPU
 peer_cache: resb cache_end - g_cache_stamp
@@ -377,6 +391,7 @@ expert_cache_init:
     call    cuda_host_register
 
 .ret:
+    call    expert_cache_arm_layers
     call    expert_cpu_init
     add     rsp, 16
     pop     r15
@@ -1152,6 +1167,88 @@ expert_finish_bulk:
 .ret:
     ret
 
+; Arm per-layer slots when this GPU can keep at least half of each layer.
+; A one-layer cache stays on the LRU: that cache is reused by every layer.
+expert_cache_arm_layers:
+    mov     byte [rel g_exp_per_layer], 0
+    mov     byte [rel g_exp_quota_armed], 0
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .out
+    mov     eax, [rel g_cfg_nlayers]
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      .layers
+    shr     eax, 1
+.layers:
+%endif
+    test    eax, eax
+    jz      .out
+    cmp     eax, 64
+    ja      .out
+    mov     [rel g_exp_local_layers], eax
+    mov     ecx, eax
+    mov     rax, [rel g_local_slots]
+    xor     edx, edx
+    div     rcx
+    test    eax, eax
+    jz      .out
+    mov     [rel g_exp_layer_q], eax
+    mov     ecx, [rel g_cfg_nexp]
+    shr     ecx, 1
+    cmp     eax, ecx
+    jb      .out
+    xor     ecx, ecx
+.cursors:
+    cmp     ecx, [rel g_exp_local_layers]
+    jae     .on
+    mov     eax, ecx
+    imul    eax, [rel g_exp_layer_q]
+    mov     r8, rcx
+    lea     r9, [rel g_layer_cursor]
+    mov     [r9 + r8 * 4], eax
+    inc     ecx
+    jmp     .cursors
+.on:
+    mov     byte [rel g_exp_per_layer], 1
+.out:
+    ret
+
+; ebx = layer * nexp + eid, r13d = eid. eax = slot, or -1 when the layer is full.
+; Does not evict. The last layer owns the slots left over from the division.
+layer_take_slot:
+    mov     eax, ebx
+    sub     eax, r13d
+    xor     edx, edx
+    mov     ecx, [rel g_cfg_nexp]
+    test    ecx, ecx
+    jz      .none
+    div     ecx
+    mov     ecx, [rel g_exp_local_layers]
+    cmp     eax, ecx
+    jb      .local
+    sub     eax, ecx
+.local:
+    cmp     eax, ecx
+    jae     .none
+    mov     esi, eax
+    lea     edx, [esi + 1]
+    mov     eax, [rel g_exp_layer_q]
+    imul    eax, edx
+    cmp     edx, ecx
+    jne     .hi
+    mov     eax, dword [rel g_local_slots]
+.hi:
+    lea     r8, [rel g_layer_cursor]
+    mov     edx, [r8 + rsi * 4]
+    cmp     edx, eax
+    jae     .none
+    inc     dword [r8 + rsi * 4]
+    mov     eax, edx
+    ret
+.none:
+    mov     eax, -1
+    ret
+
 ; ----------------------------------------------------------------------------
 ; Helper: expert_resolve_slot(rdi = ld, esi = layer_idx, edx = eid, ecx = stage_idx)
 ; Returns: eax = slot, edx = next_stage_idx
@@ -1192,7 +1289,14 @@ expert_resolve_slot:
 
 .miss:
     inc     qword [rel g_expert_cache_misses]
+    cmp     byte [rel g_exp_quota_armed], 0
+    je      .lru_miss
+    call    layer_take_slot
+    test    eax, eax
+    jns     .have_slot
+.lru_miss:
     call    lru_acquire_victim
+.have_slot:
     mov     [r15 + rbx * 4], eax
     mov     r15d, eax           ; slot
 

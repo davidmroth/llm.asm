@@ -1166,7 +1166,22 @@ qwen4_init:
     mov     rcx, [rel g_expert_cache_budget_mb]
     test    rcx, rcx
     jnz     .cache_mb
-    mov     ecx, 512
+    ; No fixed budget: keep a 4096-token scratch and leave the rest of VRAM
+    ; for experts. A 512 MB reserve was one layer, so every later layer
+    ; reloaded. Strata sizes the cache from whatever the scratch did not take.
+    mov     eax, 4096
+    xor     edx, edx
+    div     ebp
+    mov     r11, rax
+    mov     rax, r15
+    sub     rax, 512 * 1024 * 1024
+    jbe     .capacity_ready
+    xor     edx, edx
+    div     rbx
+    cmp     rax, r11
+    cmova   rax, r11
+    mov     r15d, 4096
+    jmp     .try_larger
 .cache_mb:
     shl     rcx, 20
     mov     rax, r15
@@ -1452,6 +1467,50 @@ peer_prefill_input:
     jmp     cuda_stream_sync
 %endif
 %endif
+
+; ----------------------------------------------------------------------------
+; void prefill_zero_recurrent(void)
+; Zeros DeltaNet and PLE state on GPU 0 so a second prefill matches a cold start.
+; Q4 keeps this state on GPU 0. Expert slots are left resident.
+; ----------------------------------------------------------------------------
+global prefill_zero_recurrent
+prefill_zero_recurrent:
+    push    rbx
+    mov     eax, [rel g_cfg_n_lin_layers]
+    imul    rax, [rel g_lin_ssm_stride]
+    mov     rdi, [rel g_d_lin_ssm]
+    mov     rsi, rax
+    call    .zero_span
+    mov     rax, [rel g_lin_cstate_stride]
+    mov     ecx, [rel g_cfg_n_lin_layers]
+    imul    rax, rcx
+    mov     rdi, [rel g_d_lin_cstates]
+    mov     rsi, rax
+    call    .zero_span
+    cmp     qword [rel g_ple_base], 0
+    je      .sync
+    mov     eax, [rel g_cfg_ple_convk]
+    dec     eax
+    jle     .sync
+    imul    eax, [rel g_cfg_ple_dil]
+    mov     ecx, [rel g_cfg_hc_d]
+    imul    rax, rcx
+    shl     rax, 2
+    mov     rdi, [rel g_d_ple_cstate]
+    mov     rsi, rax
+    call    .zero_span
+.sync:
+    call    cuda_sync
+    pop     rbx
+    ret
+.zero_span:
+    test    rdi, rdi
+    jz      .zero_skip
+    test    rsi, rsi
+    jz      .zero_skip
+    jmp     cuda_memset_zero
+.zero_skip:
+    ret
 
 ; ----------------------------------------------------------------------------
 %ifdef ENGINE_WORKER

@@ -38,6 +38,7 @@ extern tok_write_stdout
 extern engine_init
 extern engine_forward_token
 extern engine_prefill_chunk
+extern prefill_zero_recurrent
 extern g_pf_capacity
 extern g_engine_rt
 extern g_cfg_hidden
@@ -96,6 +97,8 @@ msg_ctx:        db "Context     : ", 0
 msg_chunk:      db "Chunk size  : ", 0
 msg_ctx_u:      db " tokens (Q4_0 KV + QSA sparse)", 10, 0
 msg_prefill:    db "Prefill     : ", 0
+msg_fill:       db "Resident fill: ", 0
+msg_fill_u:     db " ms", 10, 0
 msg_prefill_u:  db " prompt tokens (", 0
 msg_prefill_u2: db " tok/s, TTFT ", 0
 msg_prefill_u3: db " ms)", 10, 0
@@ -146,6 +149,7 @@ g_max_seq:      resq 1
 g_bench_prefill: resq 1
 g_first_token:  resd 1
 g_have_first:   resb 1
+bench_pass:     resb 1
 g_n_tokens:     resq 1
 g_raw_mode:     resq 1
 g_think_mode:   resq 1
@@ -705,6 +709,7 @@ _start:
 
 .bench_prefill_mode:
     mov     r12, [rel g_bench_prefill]
+    mov     byte [rel bench_pass], 0
     call    sys_clock_ns
     mov     [rel g_t0_ns], rax
     xor     r14d, r14d
@@ -752,6 +757,33 @@ _start:
     mov     ebx, eax
     mov     [rel g_first_token], eax
     mov     byte [rel g_have_first], 1
+    cmp     byte [rel bench_pass], 0
+    jne     .prefill_done
+    call    sys_clock_ns
+    sub     rax, [rel g_t0_ns]
+    xor     edx, edx
+    mov     rcx, 1000000
+    div     rcx
+    mov     r13, rax
+    mov     edi, 1
+    lea     rsi, [rel msg_fill]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_fill_u]
+    call    write_cstr
+    call    prefill_zero_recurrent
+    mov     qword [rel g_expert_cache_hits], 0
+    mov     qword [rel g_expert_cache_misses], 0
+    mov     byte [rel g_have_first], 0
+    mov     byte [rel bench_pass], 1
+    call    sys_clock_ns
+    mov     [rel g_t0_ns], rax
+    xor     r14d, r14d
+    lea     r15, [r12 - 1]
+    jmp     .bp_lp
 
 .prefill_done:
     call    sys_clock_ns

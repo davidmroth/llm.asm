@@ -7,8 +7,85 @@ default rel
 
 %include "expert_partition.inc"
 
+section .bss
+alignb 8
+rank_order: resd 1024
+
 section .text
 global expert_partition
+global expert_rank_admit
+
+; RankAdmit: +0 heat i32*, +8 admit u8*, +16 nexp, +20 free slots.
+; Marks the hottest experts that still fit. A tie keeps the lower id.
+; Does not clear bits the caller already set.
+expert_rank_admit:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13d, [r12 + 16]
+    mov     r14, [r12]
+    mov     r15, [r12 + 8]
+    lea     r11, [rel rank_order]
+    xor     ecx, ecx
+.ids:
+    cmp     ecx, r13d
+    jge     .sort
+    mov     [r11 + rcx * 4], ecx
+    inc     ecx
+    jmp     .ids
+.sort:
+    mov     ebx, 1
+.outer:
+    cmp     ebx, r13d
+    jge     .mark
+    mov     eax, [r11 + rbx * 4]
+    mov     ecx, ebx
+.inner:
+    test    ecx, ecx
+    jz      .place
+    mov     edx, [r11 + rcx * 4 - 4]
+    mov     r8d, [r14 + rax * 4]
+    mov     r9d, [r14 + rdx * 4]
+    cmp     r8d, r9d
+    ja      .shift
+    jne     .place
+    cmp     eax, edx
+    jb      .shift
+    jmp     .place
+.shift:
+    mov     [r11 + rcx * 4], edx
+    dec     ecx
+    jmp     .inner
+.place:
+    mov     [r11 + rcx * 4], eax
+    inc     ebx
+    jmp     .outer
+.mark:
+    mov     ebx, [r12 + 20]
+    xor     ecx, ecx
+.pick:
+    cmp     ecx, r13d
+    jge     .done
+    test    ebx, ebx
+    jz      .done
+    mov     eax, [r11 + rcx * 4]
+    cmp     dword [r14 + rax * 4], 0
+    jle     .done
+    mov     byte [r15 + rax], 1
+    dec     ebx
+    inc     ecx
+    jmp     .pick
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 
 ; void expert_partition(Partition *p)
 ; Rewrites p->gpu and p->rare as task buffers (count at +0, records at +16).
@@ -55,21 +132,31 @@ expert_partition:
     xor     r11d, r11d
     cmp     r15d, r14d
     jbe     .keep_gpu
+    mov     eax, ebx
+    call    .eid
+    mov     r8d, eax
+    mov     ecx, [r12 + PART_LAYER]
+    imul    ecx, [r12 + PART_NEXP]
+    add     ecx, r8d
+    mov     rdx, [r12 + PART_KEYS]
+    cmp     dword [rdx + rcx * 4], 0
+    jge     .keep_gpu
+    mov     rdx, [r12 + PART_ADMIT]
+    test    rdx, rdx
+    jz      .by_count
+    cmp     byte [rdx + r8], 0
+    jne     .keep_gpu
+    jmp     .take_rare
+.by_count:
     mov     eax, [rsp]
     cmp     eax, [r12 + PART_CUTOFF]
     jge     .keep_gpu
+.as_rare:
     mov     eax, [r12 + PART_RARE_TOK]
     add     eax, [rsp]
     cmp     eax, [r12 + PART_CAP]
     ja      .keep_gpu
-    mov     eax, ebx
-    call    .eid
-    mov     ecx, [r12 + PART_LAYER]
-    imul    ecx, [r12 + PART_NEXP]
-    add     ecx, eax
-    mov     rdx, [r12 + PART_KEYS]
-    cmp     dword [rdx + rcx * 4], 0
-    jge     .keep_gpu
+.take_rare:
     mov     r11d, 1
 .keep_gpu:
     mov     edi, ebx
