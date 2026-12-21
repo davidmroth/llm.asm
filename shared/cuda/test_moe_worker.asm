@@ -1,0 +1,83 @@
+; External model boundary for testing the real worker_main and MOE1 framing.
+; One short text segment becomes two tokens. Each forward emits "x".
+bits 64
+default rel
+%include "constants.inc"
+%include "moe_account.inc"
+
+section .data
+global g_cfg_max_seq, g_cfg_nlayers, g_cfg_nexp, g_expert_cache_mode
+global g_cfg_vocab, g_cfg_eos, g_cfg_hidden, g_exp_key_to_slot
+g_cfg_max_seq: dd 524288
+g_cfg_nlayers: dd 48
+g_cfg_nexp: dd 512
+g_expert_cache_mode: dd 1
+g_cfg_vocab: dd 250000
+g_cfg_eos: dd 248046
+g_cfg_hidden: dd 2560
+g_exp_key_to_slot: dq slots
+slots: dd -1, 0
+offsets: dd 0, 0, 1
+token: db 'x'
+pick: dd 1
+tiles: dd 1,0,0,0, 0,0,1,0
+
+section .bss
+global g_ctx, g_dual_gpu, g_q2_path, pf_installed, g_pf_capacity
+global g_prev_tok1, g_d_logits, g_vision_count, g_vision_grids, g_vision_rows
+g_ctx: resb CTX_SIZE
+g_dual_gpu: resq 1
+g_q2_path: resq 1
+pf_installed: resq 1
+g_pf_capacity: resq 1
+g_prev_tok1: resq 1
+g_d_logits: resq 1
+g_vision_count: resq 1
+g_vision_grids: resq 1
+g_vision_rows: resq 1
+
+section .text
+global engine_init, engine_prepare_positions, engine_reset, engine_prefix
+global engine_prefill_group, engine_prefill_chunk, engine_forward_token
+global tok_encode_bpe, engine_snapshot, cuda_htod, cuda_dtoh
+global cuEventCreate, cuEventRecord, cuEventElapsedTime
+engine_init:
+    lea rax, [offsets]
+    mov [g_ctx + CTX_TOK_OFFS_PTR], rax
+    lea rax, [token]
+    mov [g_ctx + CTX_TOK_BYTES_PTR], rax
+    mov qword [g_pf_capacity], 64
+engine_prepare_positions:
+engine_reset:
+engine_prefix:
+    xor eax, eax
+    ret
+tok_encode_bpe:
+    mov dword [rdx], 1
+    mov dword [rdx + 4], 1
+    mov eax, 2
+    ret
+engine_prefill_group:
+engine_prefill_chunk:
+    push rdx
+    xor edi, edi
+    lea rsi, [tiles]
+    call moe_prefill_routes
+    pop rax
+    ret
+engine_forward_token:
+    push rdx
+    xor edi, edi
+    lea rsi, [pick]
+    mov edx, 1
+    call moe_decode_routes
+    pop rdx
+    mov eax, 1
+    ret
+engine_snapshot:
+cuda_htod:
+cuda_dtoh:
+cuEventCreate:
+cuEventRecord:
+cuEventElapsedTime:
+    ud2

@@ -132,6 +132,10 @@ void cuda_host_alloc(void) { abort(); }
 void cuda_htod(void) { abort(); }
 void *cuda_stream_create(void) { return &copy_stream; }
 void cuda_check_or_die(int code) { assert(code == 0); }
+int cuEventElapsedTime(float *ms, void *first, void *last) {
+    (void)ms; (void)first; (void)last;
+    abort(); /* Unnegotiated clients must not issue timing events. */
+}
 int cuEventCreate(unsigned **event, unsigned flags) {
     assert(flags == 2 && event_count < 20);
     unsigned idx = event_count++;

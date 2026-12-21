@@ -140,6 +140,7 @@ fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
 }
 
 pub struct Worker {
+    moe: bool,
     disk: Option<crate::disk::Store>,
     encoder: Option<Command>,
     cache: bool,
@@ -196,6 +197,7 @@ impl Worker {
         let mut socket = UnixStream::from_std(server)?;
         let process = Command::new(&command[0])
             .env_remove("API_KEY")
+            .env("ASM_MOE_V1", "1")
             .args(&command[1..3])
             .args(mode)
             .args(profile.expert_flag())
@@ -208,10 +210,13 @@ impl Worker {
         let mut version = [0; 4];
         socket.read_exact(&mut version).await?;
         let expected = mode.unwrap_or("Q4W4").as_bytes();
-        if version != expected || socket.read_u32_le().await? != profile.context() {
+        let context = socket.read_u32_le().await?;
+        let moe = context & crate::moe::CAPABILITY != 0;
+        if version != expected || context & !crate::moe::CAPABILITY != profile.context() {
             return Err(io::Error::other("incompatible Qwen worker"));
         }
         Ok(Self {
+            moe,
             disk,
             encoder: crate::vision::command(profile)?,
             cache,
@@ -420,6 +425,10 @@ impl Backend for Worker {
                 }
             }
         };
+        // Even a cancelled grant has a trailer. Drain it before the next prompt.
+        if self.moe {
+            job.moe.include(crate::moe::read_pass(socket).await?);
+        }
         if !disconnected && !job.cancelled() {
             if let Some(first) = first {
                 job.timings(first - start, last - first, generated - 1);

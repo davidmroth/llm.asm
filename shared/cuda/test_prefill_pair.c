@@ -26,6 +26,12 @@ extern void prefill_note_swap(void), prefill_yield_sync(void *);
 extern int prefill_yield_event(void *);
 static unsigned yield_events;
 
+/* This scheduler harness has no CUDA context or pending timing events. */
+uint8_t moe_enabled, moe_parallel;
+uint64_t sys_clock_ns(void) { abort(); }
+void moe_window_wait(uint64_t start) { (void)start; abort(); }
+void moe_collect(void) {}
+
 void swap_device(void) {
     void *h = g_d_pf_h, *embedding = g_d_pf_ple_emb;
     g_d_pf_h = peer_pf[0];

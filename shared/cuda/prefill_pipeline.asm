@@ -17,6 +17,10 @@ extern prefill_bind_leave
 extern prefill_yield_sync
 extern prefill_window_publish
 extern prefill_window_wait
+%ifdef MOE_ACCOUNT
+%include "moe_account.inc"
+extern sys_clock_ns
+%endif
 extern pf_window_ready
 extern prefill_layer_range
 extern g_pf_pipeline
@@ -186,6 +190,9 @@ run_windows:
     call    pthread_create wrt ..plt
     test    eax, eax
     jnz     .thread_fail
+%ifdef MOE_ACCOUNT
+    mov     byte [rel moe_parallel], 1
+%endif
     lea     rdi, [rsp + 160]
     call    run_stage
     mov     rdi, [rel stage_thread]
@@ -262,6 +269,18 @@ run_stage:
     je      .armed
     cmp     r13d, [r12 + ST_LO]
     jne     .armed
+%ifdef MOE_ACCOUNT
+    cmp     byte [rel moe_enabled], 0
+    je      .plain_wait
+    call    sys_clock_ns
+    mov     r15, rax
+    mov     edi, r14d
+    call    prefill_window_wait
+    mov     rdi, r15
+    call    moe_window_wait
+    jmp     .armed
+.plain_wait:
+%endif
     mov     edi, r14d
     call    prefill_window_wait
 .armed:
@@ -364,6 +383,9 @@ run_stage:
     call    prefill_bind_enter
     mov     rdi, [rel g_stream]
     call    prefill_yield_sync
+%ifdef MOE_ACCOUNT
+    call    moe_collect
+%endif
     call    prefill_bind_leave
     add     rsp, 16
     pop     r15

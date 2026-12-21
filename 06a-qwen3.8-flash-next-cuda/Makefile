@@ -5,7 +5,7 @@ SHARED      := ../shared
 SHARED_CUDA := $(SHARED)/cuda
 KERNELS     := $(SHARED_CUDA)/kernels
 
-AFLAGS      := -f elf64 -I$(SHARED)/ -I$(SHARED_CUDA)/ -I./
+AFLAGS      := -f elf64 -I$(SHARED)/ -I$(SHARED_CUDA)/ -I./ -DMOE_ACCOUNT
 LDFLAGS     := -dynamic-linker /lib64/ld-linux-x86-64.so.2 -z noexecstack -s --gc-sections
 
 # Keep experimental objects out of release builds, including incremental builds.
@@ -45,6 +45,7 @@ ENGINE_PTX := \
 
 ENGINE_HDRS := \
 	model.inc \
+	$(SHARED_CUDA)/moe_account.inc \
 	$(SHARED)/constants.inc \
 	$(SHARED_CUDA)/cuda_driver.inc \
 	$(SHARED_CUDA)/model_format.inc \
@@ -55,6 +56,7 @@ WORKER_TARGET := $(BUILD)/flash-next-worker
 VISION_TARGET := $(BUILD)/flash-next-vision
 
 MAIN_OBJS := \
+	$(BUILD)/moe_account.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/cuda_driver.o \
@@ -72,6 +74,7 @@ MAIN_OBJS := \
 	$(BUILD)/cli_main.o
 
 WORKER_OBJS := \
+	$(BUILD)/moe_account.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/cuda_driver.o \
@@ -100,6 +103,9 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/moe_account.o: $(SHARED_CUDA)/moe_account.asm $(SHARED_CUDA)/expert_dma.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)
@@ -148,7 +154,7 @@ $(BUILD)/engine.o: $(SHARED_CUDA)/engine.asm $(SHARED_CUDA)/prefill_profile.inc 
 $(BUILD)/cli_main.o: $(SHARED_CUDA)/cli_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm $(ENGINE_HDRS) $(SHARED_CUDA)/prompt_bpe.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/vision.o: $(SHARED_CUDA)/vision.asm $(SHARED_CUDA)/vision_weights.inc model.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc $(KERNELS)/vision.ptx $(KERNELS)/vision_input.ptx | $(BUILD)
@@ -166,7 +172,7 @@ $(BUILD)/test_prefill_cpu.o: $(SHARED_CUDA)/test_prefill_cpu.asm $(SHARED_CUDA)/
 $(BUILD)/test_prefill_cpu: $(BUILD)/test_prefill_cpu.o $(BUILD)/expert_gem.o $(BUILD)/expert_partition.o $(BUILD)/prefill_split.o
 	$(LD) -z noexecstack $^ -o $@
 
-$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/syscalls.o
+$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_clock_ns $^ -pthread -o $@
 
 ifneq ($(filter pipeline layered,$(PREFILL)),)
@@ -176,7 +182,18 @@ $(BUILD)/test_prefill_pair: $(SHARED_CUDA)/test_prefill_pair.c $(BUILD)/prefill_
 test-cpu: $(BUILD)/test_prefill_pair
 endif
 
-test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_expert_cache
+$(BUILD)/test_moe_account: $(SHARED_CUDA)/test_moe_account.c $(BUILD)/moe_account.o $(BUILD)/expert_partition.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack $^ -o $@
+
+$(BUILD)/test_moe_worker.o: $(SHARED_CUDA)/test_moe_worker.asm $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_moe_worker: $(BUILD)/test_moe_worker.o $(BUILD)/worker_main.o $(BUILD)/moe_account.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
+	$(LD) -z noexecstack $^ -o $@
+
+test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_expert_cache $(BUILD)/test_moe_account $(BUILD)/test_moe_worker
+	$(BUILD)/test_moe_account
+	python3 $(SHARED_CUDA)/test_moe_worker.py $(BUILD)/test_moe_worker
 	python3 $(SHARED_CUDA)/test_prefill_cpu.py $(BUILD)/test_prefill_cpu
 	$(BUILD)/test_expert_cache single
 	$(BUILD)/test_expert_cache split

@@ -25,6 +25,7 @@ pub enum Event {
 }
 
 pub struct Job {
+    pub(crate) moe: crate::moe::Reply,
     pub sampling: Option<crate::model::Sampling>,
     adapter: &'static dyn crate::model::Adapter,
     conversation_id: Option<String>,
@@ -643,6 +644,7 @@ impl State {
 
 pub struct Queue {
     state: Mutex<State>,
+    reports: Mutex<crate::moe::Reports>,
     wake: Notify,
     pub ready: AtomicBool,
     capacity: usize,
@@ -709,6 +711,7 @@ impl Queue {
     pub fn with_max_batch(capacity: usize, memory: usize, max_batch: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
+            reports: Mutex::default(),
             wake: Notify::new(),
             ready: AtomicBool::new(true),
             capacity,
@@ -772,6 +775,7 @@ impl Queue {
             .and_then(|_| adapter.close_thinking_token());
         s.bytes += queued_bytes;
         s.pending.push_back(Job {
+            moe: Default::default(),
             sampling,
             adapter,
             images,
@@ -918,8 +922,19 @@ impl Queue {
         Some(job)
     }
 
-    fn record_completion(&self, job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
+    pub(crate) fn latest_moe(&self) -> Option<crate::moe::Snapshot> {
+        self.reports.lock().unwrap().latest.clone()
+    }
+
+    fn record_completion(&self, mut job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
         let t = &job.telemetry;
+        if result.is_ok() && t.complete && !t.failed {
+            self.reports.lock().unwrap().publish(
+                job.entry.id,
+                job.conversation_id.as_deref(),
+                std::mem::take(&mut job.moe),
+            );
+        }
         {
             let mut s = self.state.lock().unwrap();
             if single {

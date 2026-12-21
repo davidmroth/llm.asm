@@ -3,6 +3,7 @@ mod batch;
 mod dashboard;
 mod disk;
 mod model;
+mod moe;
 mod pretokenize;
 mod qwen;
 mod scheduler;
@@ -396,6 +397,8 @@ async fn openapi() -> Json<Value> {
         "/metrics",
         "/dashboard",
         "/dashboard/data",
+        "/model",
+        "/model/data",
         "/openapi.json",
     ] {
         paths[path] = json!({"get":{"responses":{"200":{"description":"Successful request"}}}});
@@ -453,6 +456,14 @@ fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
         .route("/queue", get(queue))
         .route("/queue/{id}", get(status).delete(cancel))
         .route("/metrics", get(metrics))
+        .route("/model", get(moe::page))
+        .route("/model/data", get(moe::data))
+        .route("/model/view.js", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("moe/view.js"))
+        }))
+        .route("/model/view.css", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("moe/view.css"))
+        }))
         .route("/dashboard", get(dashboard::page))
         .route(
             "/dashboard/data",

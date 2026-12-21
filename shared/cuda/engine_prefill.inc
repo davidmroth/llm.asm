@@ -836,6 +836,11 @@ pf_run_moe_and_shared:
     jz      .pf_moe_sum
     mov     ebx, eax
     mark    expert_upload
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_stream]
+    mov     esi, MoeCard.math_ns
+    call    moe_gpu_start
+%endif
 
     mov     rdi, r12
     call    expert_cache_gate_up_ptrs
@@ -880,6 +885,10 @@ pf_run_moe_and_shared:
     mov     r10d, ebx
     call    run_quant_q8_wave
     call    .launch_pf_dn_wave
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_stream]
+    call    moe_gpu_end
+%endif
     mark    expert_math
     jmp     .pf_fused_wave
 

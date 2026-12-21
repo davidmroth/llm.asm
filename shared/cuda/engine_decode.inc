@@ -677,6 +677,11 @@ record_qwen4_pass:
     mov     esi, ebp
     call    expert_cache_prepare_decode
     mov     r13, rax
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_stream]
+    mov     esi, MoeCard.math_ns
+    call    moe_gpu_start
+%endif
 %ifdef MODEL_Q2_GGUF
     cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
     jne     .gu_ready
@@ -766,6 +771,10 @@ record_qwen4_pass:
     mov     r9d, 10
     call    dispatch_kernel
 
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_stream]
+    call    moe_gpu_end
+%endif
     ; --- 3f. Shared Expert + Sigmoid Gate (reuses g_d_x quantized for moe_gate_up) ---
     mov     rdi, [r12 + LD_SH_GATE_UP_WQ]
     mov     rsi, [r12 + LD_SH_GATE_UP_WS]

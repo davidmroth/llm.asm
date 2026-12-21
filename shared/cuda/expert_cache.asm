@@ -16,6 +16,9 @@ default rel
 
 %define ENGINE_EXP_OWNER 1
 %include "engine_state.inc"
+%ifdef MOE_ACCOUNT
+%include "moe_account.inc"
+%endif
 
 extern sys_mmap_anon
 extern sys_exit_group
@@ -1030,15 +1033,29 @@ expert_stage_and_upload:
     add     rax, [rel g_exp_dma_base]
     mov     r14, rax            ; pinned stage buffer
 
+%ifdef MOE_ACCOUNT
+    call    moe_stage_begin
+%endif
     mov     rdi, r14
     mov     rsi, r12
     mov     rcx, [rel g_exp_bundle_bytes]
     shr     rcx, 3
     rep     movsq
 
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_exp_bundle_bytes]
+    call    moe_stage_end
+    mov     rdi, r15
+    mov     esi, MoeCard.upload_ns
+    call    moe_gpu_start
+%endif
     mov     edi, ebx
     mov     rsi, r14
     call    expert_dma_bundle
+%ifdef MOE_ACCOUNT
+    mov     rdi, r15
+    call    moe_gpu_end
+%endif
     lea     eax, [r13d + 1]
 .leave:
     pop     r15
@@ -1522,6 +1539,13 @@ expert_cache_prepare_decode:
     mov     rdi, [rel g_stream]
     call    prefill_yield_sync
 
+%ifdef MOE_ACCOUNT
+    call    moe_collect
+    mov     edi, r13d
+    lea     rsi, [rbx + DMA_OFF_EXP_IDS]
+    mov     edx, r14d
+    call    moe_decode_routes
+%endif
     call    advance_cache_stamp
     xor     ebp, ebp            ; k = 0
     xor     r15d, r15d          ; stage_idx = 0
@@ -1742,6 +1766,12 @@ expert_cache_begin_prefill:
     mov     rdi, [rel g_stream]
     call    prefill_yield_sync
 
+%ifdef MOE_ACCOUNT
+    call    moe_collect
+    mov     edi, [rel g_pf_cur_layer]
+    lea     rsi, [rbx + DMA_OFF_PF_IN]
+    call    moe_prefill_routes
+%endif
     mov     eax, [rbx + DMA_OFF_PF_IN]
     mov     [rel g_pf_wave_total], eax
 

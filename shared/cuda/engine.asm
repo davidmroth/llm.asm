@@ -36,6 +36,9 @@ extern cuda_graph_end_instantiate
 extern cuda_graph_launch
 
 %include "prefill_profile.inc"
+%ifdef MOE_ACCOUNT
+%include "moe_account.inc"
+%endif
 
 section .rodata
 
@@ -311,6 +314,9 @@ switch_device:
     push    rdi
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
+%ifdef MOE_ACCOUNT
+    call    moe_switch
+%endif
     mov     rax, [rsp]
     mov     rdi, [rax + CU_RT_CTX]
     call    cuCtxSetCurrent wrt ..plt

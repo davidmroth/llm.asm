@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inside the model · llm.asm</title>
+  <link rel="stylesheet" href="/model/view.css">
+  <script defer src="/model/view.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <a href="/dashboard">← Inference health</a>
+      <strong>llm.asm</strong>
+    </header>
+    <div class="row">
+      <h1>Inside the model</h1>
+      <div class="controls">
+        <span id="status" role="status">Checking for a reply…</span>
+        <button type="button" id="refresh">Refresh</button>
+      </div>
+    </div>
+    <section id="empty" hidden>
+      <h2>Waiting for a measured reply</h2>
+      <p>Send a prompt to a measurement-enabled Flash Next Q4 worker. The breakdown appears when the reply finishes.</p>
+    </section>
+    <div id="report" hidden>
+      <section aria-label="Latest reply" class="overview">
+        <div class="headline">
+          <strong id="largest"></strong>
+          <div><span>Largest share of measured time</span><h2 id="stage"></h2></div>
+        </div>
+        <div id="distribution"></div>
+        <p>Both cards · reading and writing combined. Work can overlap, so these shares describe measured activity, not elapsed reply time.</p>
+      </section>
+      <div class="row">
+        <h2>Time by card</h2>
+        <label><input type="checkbox" id="absolute"> Show milliseconds</label>
+      </div>
+      <div id="cards"></div>
+      <section aria-label="Specialist coverage">
+        <div class="row"><h2>Specialist coverage</h2><span id="scope"></span></div>
+        <p>Share of all picks handled by the busiest specialists.</p>
+        <div id="coverage"></div>
+        <details>
+          <summary>View counts</summary>
+          <p id="distinct"></p>
+          <ul id="counts"></ul>
+        </details>
+      </section>
+      <details id="method">
+        <summary>How to read these measurements</summary>
+        <p>Drive wait estimates time off the processor during staging copies with major page faults. It is not a direct drive timer. Memory copy measures processor time spent staging weights.</p>
+        <p>GPU timers cover weight transfers and routed specialist math. Card wait measures the other card's turn in serial passes, or the handoff wait during parallel prompt reading. It does not measure all GPU idle time.</p>
+        <p>Cache coverage counts picks already on that card before placement. Counts include routed specialists, not shared layers. Other model work and time in the queue are excluded.</p>
+      </details>
+    </div>
+  </main>
+</body>
+</html>

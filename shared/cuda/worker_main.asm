@@ -6,6 +6,13 @@ bits 64
 default rel
 %include "constants.inc"
 %include "model.inc"
+%ifdef MOE_ACCOUNT
+%include "moe_account.inc"
+%include "model_format.inc"
+extern g_expert_cache_mode, g_cfg_nlayers, g_cfg_nexp
+section .rodata
+moe_offer: db "ASM_MOE_V1=1", 0
+%endif
 
 %define PROMPT_BYTES (4 * 1024 * 1024)
 %ifndef MODEL_VISION_HIDDEN
@@ -45,6 +52,9 @@ disk: resb 1
 loading: resb 1
 preserve: resb 1
 trace_tokens: resb 1
+%ifdef MOE_ACCOUNT
+moe_requested: resb 1
+%endif
 anchor: resd 1
 sample_k: resd 1
 candidates: resq 256
@@ -52,6 +62,23 @@ candidates: resq 256
 section .text
 global _start
 _start:
+%ifdef MOE_ACCOUNT
+    ; Negotiate before option parsing changes argc. Standalone replay clients
+    ; keep the original handshake and receive no trailing bytes.
+    mov     rax, [rsp]
+    lea     rbx, [rsp + rax*8 + 16]
+.environment:
+    mov     rdi, [rbx]
+    test    rdi, rdi
+    jz      .options
+    add     rbx, 8
+    lea     rsi, [rel moe_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .environment
+    mov     byte [moe_requested], 1
+.options:
+%endif
 %ifdef MODEL_Q2_GGUF
     mov     r15d, Q2_NATIVE_CTX
     mov     rax, [rsp]
@@ -128,6 +155,22 @@ _start:
 .version:
     call    send_word
     mov     eax, [g_cfg_max_seq]
+%ifdef MOE_ACCOUNT
+    ; Do not insert timing events into graph capture during engine_init.
+    cmp     byte [moe_requested], 1
+    jne     .context
+    cmp     byte [g_dual_gpu], 1
+    jne     .context
+    cmp     dword [g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .context
+    cmp     dword [g_cfg_nlayers], 48
+    jne     .context
+    cmp     dword [g_cfg_nexp], 512
+    jne     .context
+    mov     byte [moe_enabled], 1
+    bts     eax, 31
+.context:
+%endif
     call    send_word
 .request:
     mov     dword [g_vision_count], 0
@@ -181,13 +224,13 @@ _start:
     setc    byte [trace_tokens]
 .check_length:
     test    r12, r12
-    jz      .stop
+    jz      .reject
     mov     eax, [limit]
     and     eax, 0x7fffffff
     add     rax, r12
     mov     ecx, [g_cfg_max_seq]
     cmp     rax, rcx
-    ja      .stop
+    ja      .reject
     mov     edi, eax
     call    engine_prepare_positions
     test    eax, eax
@@ -263,6 +306,9 @@ _start:
     je      .begin_prefill
     mov     dword [boundary], 0
 .begin_prefill:
+%ifdef MOE_ACCOUNT
+    call    moe_reset
+%endif
     dec     r12
     mov     ebx, [tokens + r12*4]
 .step:
@@ -270,7 +316,7 @@ _start:
     ; High bit (0x80000000 | id) forces token id during decode.
     call    read_word
     test    eax, eax
-    jz      .request
+    jz      .complete
     js      .force
     dec     eax
     cmp     eax, 256
@@ -297,6 +343,10 @@ _start:
     cmp     r13, rax
     cmova   r13, rax
 .prefill:
+%ifdef MOE_ACCOUNT
+    mov     edi, MOE_READ
+    call    moe_begin
+%endif
     lea     rdi, [tokens + r14*4]
     mov     esi, r14d
     mov     edx, r13d
@@ -307,6 +357,9 @@ _start:
     mov     r13d, eax
 %else
     call    engine_prefill_chunk
+%endif
+%ifdef MOE_ACCOUNT
+    call    moe_end
 %endif
     add     r14, r13
     cmp     byte [disk], 0
@@ -345,22 +398,33 @@ _start:
     je      fail
     dec     dword [limit]
     mov     r13d, eax
-    mov     edi, ebx
-    mov     esi, r14d
     xor     edx, edx
-    call    engine_forward_token
-    inc     r14
-    mov     eax, r13d
-    jmp     .selected
+    jmp     .forward
 .decode:
     cmp     dword [limit], 0
     je      fail
     dec     dword [limit]
+    mov     edx, 1
+.forward:
+    mov     r15d, edx
+%ifdef MOE_ACCOUNT
+    mov     edi, MOE_WRITE
+    call    moe_begin
+%endif
     mov     edi, ebx
     mov     esi, r14d
-    mov     edx, 1
+    mov     edx, r15d
     call    engine_forward_token
+%ifdef MOE_ACCOUNT
+    mov     [word_buf], eax
+    call    moe_collect
+    call    moe_end
+    mov     eax, [word_buf]
+%endif
     inc     r14
+    test    r15d, r15d
+    cmovz   eax, r13d
+    jz      .selected
     cmp     dword [sample_k], 0
     je      .selected
     call    sample_token
@@ -397,6 +461,27 @@ _start:
     jnz     fail
     jmp     .step
 .stop:
+    xor     eax, eax
+    call    send_word
+.complete:
+%ifdef MOE_ACCOUNT
+    cmp     byte [moe_enabled], 0
+    je      .request
+    mov     eax, 'MOE1'
+    call    send_word
+    cmp     byte [moe_invalid], 0
+    jne     .reject
+    mov     eax, MOE_BYTES
+    call    send_word
+    mov     edi, 1
+    lea     rsi, [moe_reply]
+    mov     edx, MOE_BYTES
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+%endif
+    jmp     .request
+.reject:
     xor     eax, eax
     call    send_word
     jmp     .request
