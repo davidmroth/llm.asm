@@ -1,0 +1,80 @@
+.site-menu { position: relative; margin: 0 0 0 auto; }
+.site-menu > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid #2e3f54;
+  border-radius: 8px;
+  background: var(--surface-alt, #152132);
+  color: var(--ink, #eef4fc);
+  font: 600 13px/1 inherit;
+  list-style: none;
+  cursor: pointer;
+}
+.site-menu > summary::-webkit-details-marker { display: none; }
+.site-menu > summary:hover { border-color: #496280; }
+.site-menu > nav {
+  display: flex;
+  gap: 4px;
+}
+.site-menu > nav a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--ink, #eef4fc);
+  text-decoration: none;
+}
+.site-menu > nav a:hover { text-decoration: none; background: rgba(126, 182, 255, 0.12); }
+.site-menu > nav a[aria-current="page"] {
+  background: rgba(126, 182, 255, 0.16);
+  color: var(--blue, #7eb6ff);
+  font-weight: 700;
+}
+.site-menu .count:empty { display: none; }
+.site-menu .count {
+  color: var(--dim, #95a6bd);
+  font-size: 12px;
+  font-weight: 600;
+}
+@media (max-width: 1100px) {
+  header { position: relative; }
+  .site-menu { position: static; }
+  .site-menu[open] > nav {
+    position: absolute;
+    z-index: 30;
+    top: calc(100% + 8px);
+    left: 0;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    width: auto;
+    padding: 8px;
+    border: 1px solid var(--edge, #223042);
+    border-radius: 14px;
+    background: var(--surface, #101926);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.4);
+  }
+  .site-menu a[aria-current="page"]::after {
+    content: "Current";
+    margin-left: auto;
+    color: var(--dim, #95a6bd);
+    font-size: 12px;
+    font-weight: 600;
+  }
+}
+@media (min-width: 1101px) {
+  .site-menu > summary { display: none; }
+  .site-menu > nav {
+    display: flex !important;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+  }
+  .site-menu > nav a { min-height: 36px; padding: 0 10px; }
+}

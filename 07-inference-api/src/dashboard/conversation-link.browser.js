@@ -1,4 +1,4 @@
-// Playwright: run with a page on the mock server's /dashboard.
+// Playwright: run with a page on the mock server. Request rows live on /requests.
 async (page) => {
   const context = await page.context().browser().newContext({
     viewport: {width: 375, height: 812}, hasTouch: true, isMobile: true
@@ -6,7 +6,8 @@ async (page) => {
   try {
     const mobile = await context.newPage();
     mobile.setDefaultTimeout(3000);
-    await mobile.goto(page.url());
+    const requestsUrl = new URL('/requests', page.url()).href;
+    await mobile.goto(requestsUrl);
     const id = '12345678-1234-4321-8123-00000000abcd';
     await mobile.evaluate(async conversation_id => {
       const snapshot = await (await fetch('/dashboard/data')).json();
@@ -29,7 +30,7 @@ async (page) => {
 
     await row.getByText('12345678…abcd', {exact: true}).tap();
     await link.waitFor();
-    if (context.pages().length !== 1 || mobile.url() !== page.url()) {
+    if (context.pages().length !== 1 || mobile.url() !== requestsUrl) {
       throw new Error('Tapping the UUID must only expand the request');
     }
     if (await link.getAttribute('href') !== `https://mobilecode.efficientitpros.com/?c=${id}`

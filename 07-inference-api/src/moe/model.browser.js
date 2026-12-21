@@ -31,7 +31,11 @@ async page => {
   const respond = route => route.fulfill(failure ? {status: 503} : {json: report});
   try {
     await page.goto(`${origin}/dashboard`);
-    await page.getByRole('link', {name: 'Inside the model'}).click({timeout});
+    const modelLink = page.getByRole('link', {name: 'Inside the model'});
+    if (!(await modelLink.isVisible())) {
+      await page.getByRole('button', {name: 'Menu'}).click({timeout});
+    }
+    await modelLink.click({timeout});
     await page.waitForURL(`${origin}/model`, {timeout});
     await visible(page.getByRole('heading', {name: 'Waiting for a measured reply'}));
     requireState(await page.getByRole('article').count() === 0, 'Empty view shows GPU values');

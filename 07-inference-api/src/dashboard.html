@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inference · llm.asm</title>
+<script>
+  const requestsPage = location.pathname === '/requests';
+  document.documentElement.dataset.page = requestsPage ? 'requests' : 'health';
+  if (requestsPage) document.title = 'Recent requests · llm.asm';
+</script>
 <style>
 :root {
   color-scheme: dark;
@@ -158,6 +163,22 @@ article {
   padding: 16px 18px;
   min-width: 0;
 }
+html[data-page="health"] .requests-only,
+html[data-page="requests"] .health-only { display: none !important; }
+a.button-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--blue-bg);
+  border: 1px solid var(--blue);
+  color: var(--blue);
+  font: 600 13px/1.2 inherit;
+  text-decoration: none;
+}
+a.button-link:hover { color: var(--ink); text-decoration: none; }
 #anchors { margin-bottom: 14px; }
 #cache-panel article, nav { margin-bottom: 14px; }
 #learning { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); gap: 14px; }
@@ -344,12 +365,18 @@ footer { margin-top: 18px; }
   #summaries.dual article:last-child { grid-column: span 2; }
 }
 @media (max-width: 1060px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 720px) {
+  .toolbar { flex-direction: column; align-items: stretch; }
+  .controls { width: 100%; }
+}
 @media (max-width: 560px) {
   main { padding: 14px 14px 36px; }
   .grid-4 { grid-template-columns: 1fr; gap: 10px; }
   .hero b { font-size: 25px; }
 }
 </style>
+<link rel="stylesheet" href="/nav.css">
+<script src="/nav.js" defer></script>
 </head>
 <body>
 <main>
@@ -359,15 +386,25 @@ footer { margin-top: 18px; }
       <span class="chip" id="model-chip">Connecting…</span>
       <span class="chip" id="ctx-chip" hidden></span>
       <span class="chip" id="engine-chip" hidden></span>
-      <a href="/model" class="inline-icon">Inside the model &#8594;</a>
     </div>
+    <details class="site-menu">
+      <summary role="button" aria-controls="page-links">Menu</summary>
+      <nav id="page-links" aria-label="Pages">
+        <a href="/dashboard">Inference health</a>
+        <a href="/requests">Recent requests <span class="count" id="requests-count"></span></a>
+        <a href="/model">Inside the model</a>
+        <a href="/metrics">Raw metrics</a>
+      </nav>
+    </details>
     <div class="pill" role="status" id="status" data-tone="neutral"></div>
   </header>
 
   <div class="toolbar">
     <div>
-      <h1>Inference health</h1>
-      <p class="subtitle">Percentages for utilization &amp; cache · actual time to first token · click rows for raw breakdown</p>
+      <h1 class="health-only">Inference health</h1>
+      <h1 class="requests-only">Recent requests</h1>
+      <p class="subtitle health-only" id="health-subtitle">Percentages for utilization &amp; cache · actual time to first token</p>
+      <p class="subtitle requests-only">Last 1,000 finished requests · click a row for the exact breakdown</p>
     </div>
     <div class="controls">
       <span class="chip" id="poll-state"></span>
@@ -376,12 +413,12 @@ footer { margin-top: 18px; }
     </div>
   </div>
 
-  <nav aria-label="Dashboard views">
+  <nav class="health-only" aria-label="Dashboard views">
     <button id="overview-tab" aria-controls="overview-panel" aria-pressed="true">Overview</button>
     <button id="cache-tab" aria-controls="cache-panel" aria-pressed="false">Cache Intelligence</button>
   </nav>
 
-  <section id="cache-panel" hidden aria-labelledby="cache-tab">
+  <section id="cache-panel" class="health-only" hidden aria-labelledby="cache-tab">
   <article id="cache-empty">No simulation reports yet. Enable PREFIX_DISCOVERY=1 and PREFIX_ANCHORS=1, then run a prompt.</article>
   <div id="cache-content" hidden>
   <article id="anchors" hidden aria-labelledby="anchor-title">
@@ -417,19 +454,16 @@ footer { margin-top: 18px; }
   </div>
   </section>
 
-  <section id="overview-panel" aria-labelledby="overview-tab">
+  <section id="overview-panel" class="health-only" aria-labelledby="overview-tab">
   <section class="grid-4" id="trends" aria-label="Key performance trends"></section>
   <section class="grid-4" id="summaries" aria-label="System and cache percentages"></section>
 
+  </section>
+
+  <section id="requests-panel" class="requests-only" aria-label="Recent requests">
   <article>
     <div class="row-between">
-      <div class="card-head-left">
-        <span class="icon-box" data-tone="active" id="req-card-icon"></span>
-        <div>
-          <h2>Recent requests</h2>
-          <small id="filter-status">Click any row to inspect exact token and millisecond breakdown</small>
-        </div>
-      </div>
+      <small id="filter-status">Click any row to inspect exact token and millisecond breakdown</small>
       <div class="legend" aria-label="Time split legend">
         <span><i style="background:var(--amber)"></i>Queue</span>
         <span><i style="background:var(--blue)"></i>Prefill</span>
@@ -455,7 +489,8 @@ footer { margin-top: 18px; }
   </section>
 
   <footer>
-    <span>Last 1,000 finished requests · No prompts or responses stored · Auto-refreshes every 2s</span>
+    <span class="health-only">Summary refreshes every 2s · No prompts or responses stored</span>
+    <span class="requests-only">Last 1,000 finished requests · No prompts or responses stored · Auto-refreshes every 2s</span>
     <a href="/metrics" class="inline-icon" id="metrics-link">Raw metrics</a>
   </footer>
 </main>
@@ -582,7 +617,6 @@ footer { margin-top: 18px; }
 
   function initStaticChrome() {
     el('brand-title').replaceChildren(icon('brand'), document.createTextNode('llm.asm'));
-    el('req-card-icon').replaceChildren(icon('list'));
     el('metrics-link').replaceChildren(
       document.createTextNode('Raw metrics'),
       icon('external', true)
@@ -1012,6 +1046,15 @@ footer { margin-top: 18px; }
     pill.replaceChildren(icon(banner.icon, true), document.createTextNode(banner.label));
   }
 
+  function renderRequestsEntry(view) {
+    const counts = view.filter_counts;
+    el('requests-count').textContent = counts.all === 0
+      ? ''
+      : counts.issues > 0
+        ? `${counts.issues.toLocaleString()} issues`
+        : counts.all.toLocaleString();
+  }
+
   function renderRequests(view) {
     renderFilterBar(view);
     const {filter: activeFilter, requests: visible, filter_counts: counts} = view;
@@ -1056,9 +1099,9 @@ footer { margin-top: 18px; }
     el('cache-panel').hidden = !cache;
     el('overview-tab').setAttribute('aria-pressed', String(!cache));
     el('cache-tab').setAttribute('aria-pressed', String(cache));
-    document.querySelector('.toolbar .subtitle').textContent = cache
+    el('health-subtitle').textContent = cache
       ? 'Shadow simulation · 524,288 token slots per strategy · six-hour lifetime'
-      : 'Percentages for utilization & cache · actual time to first token · click rows for raw breakdown';
+      : 'Percentages for utilization & cache · actual time to first token';
     if (cache && latestSnapshot) renderAnchors(latestSnapshot.anchors);
   }
   el('overview-tab').onclick = () => selectView(false);
@@ -1178,6 +1221,7 @@ footer { margin-top: 18px; }
     summaries.classList.toggle('dual', cards.length === 2);
     summaries.replaceChildren(...[...cards, view.queue, view.cache, view.service].map(buildSummaryCard));
     if (!el('cache-panel').hidden) renderAnchors(snapshot.anchors);
+    renderRequestsEntry(view);
     renderRequests(view);
   }
 

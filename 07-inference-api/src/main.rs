@@ -396,6 +396,7 @@ async fn openapi() -> Json<Value> {
         "/queue/{id}",
         "/metrics",
         "/dashboard",
+        "/requests",
         "/dashboard/data",
         "/model",
         "/model/data",
@@ -464,7 +465,14 @@ fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
         .route("/model/view.css", get(|| async {
             ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("moe/view.css"))
         }))
+        .route("/nav.css", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("nav.css"))
+        }))
+        .route("/nav.js", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("nav.js"))
+        }))
         .route("/dashboard", get(dashboard::page))
+        .route("/requests", get(dashboard::page))
         .route(
             "/dashboard/data",
             get(dashboard::data).layer(axum::Extension(dashboard)),

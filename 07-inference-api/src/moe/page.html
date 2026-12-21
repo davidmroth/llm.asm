@@ -5,13 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Inside the model · llm.asm</title>
   <link rel="stylesheet" href="/model/view.css">
+  <link rel="stylesheet" href="/nav.css">
+  <script defer src="/nav.js"></script>
   <script defer src="/model/view.js"></script>
 </head>
 <body>
   <main>
     <header>
-      <a href="/dashboard">← Inference health</a>
       <strong>llm.asm</strong>
+      <details class="site-menu">
+        <summary role="button" aria-controls="page-links">Menu</summary>
+        <nav id="page-links" aria-label="Pages">
+          <a href="/dashboard">Inference health</a>
+          <a href="/requests">Recent requests <span class="count" id="requests-count"></span></a>
+          <a href="/model">Inside the model</a>
+          <a href="/metrics">Raw metrics</a>
+        </nav>
+      </details>
     </header>
     <div class="row">
       <h1>Inside the model</h1>
