@@ -39,11 +39,13 @@ extern q4_gemm_n
 extern expert_silu
 extern expert_partition
 extern expert_rank_admit
+extern expert_count_routes
 extern g_exp_per_layer
 extern g_exp_quota_armed
 extern g_exp_layer_q
 extern g_exp_local_layers
 extern g_layer_cursor
+extern g_exp_swap_base
 extern g_local_slots
 extern pthread_mutex_init
 extern pthread_mutex_lock
@@ -112,6 +114,7 @@ rare_resume_pos:    resd 2
 
 section .text
 global expert_cpu_init
+global expert_cpu_enabled
 global expert_cpu_submit
 global expert_cpu_finish
 global expert_cpu_idle
@@ -119,12 +122,16 @@ global expert_cpu_idle
 expert_cpu_init:
     cmp     byte [rel cpu_ready], 0
     jne     .done
+    cmp     byte [rel g_cpu_expert_off], 0
+    jne     .done
     cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
     jne     .done
     push    rbx
     push    r12
     push    r13
     call    calibrate_cutoff
+    cmp     dword [rel g_rare_cutoff], 0
+    je      .fail
     call    map_host_buffers
     test    eax, eax
     jz      .fail
@@ -202,7 +209,10 @@ fill_layer_admit:
     imul    eax, edx
     cmp     edx, ecx
     jne     .have_hi
-    mov     eax, dword [rel g_local_slots]
+    mov     eax, [rel g_exp_swap_base]
+    test    eax, eax
+    jnz     .have_hi
+    mov     eax, [rel g_local_slots]
 .have_hi:
     mov     ecx, r12d
     lea     r8, [rel g_layer_cursor]
@@ -211,35 +221,18 @@ fill_layer_admit:
     xor     eax, eax
 .have_free:
     mov     r14d, eax
+    lea     rdi, [rel heat_counts]
+    mov     esi, r13d
+    mov     rdx, [rel g_exp_dma_base]
+    add     rdx, DMA_OFF_PF_IN
+    mov     ecx, [rel g_pf_wave_total]
+    call    expert_count_routes
     lea     r10, [rel heat_counts]
     lea     r11, [rel admit_mask]
-    mov     rdi, r10
-    xor     eax, eax
-    mov     ecx, r13d
-    rep     stosd
     mov     rdi, r11
     mov     ecx, r13d
     xor     eax, eax
     rep     stosb
-    mov     r15, [rel g_exp_dma_base]
-    add     r15, DMA_OFF_PF_IN
-    xor     ebx, ebx
-.count:
-    cmp     ebx, [rel g_pf_wave_total]
-    jge     .residents
-    mov     eax, ebx
-    shl     eax, 4
-    mov     ecx, [r15 + rax + 16]
-    cmp     ecx, r13d
-    jae     .count_next
-    mov     edx, [r15 + rax + 24]
-    sub     edx, [r15 + rax + 20]
-    jle     .count_next
-    add     [r10 + rcx * 4], edx
-.count_next:
-    inc     ebx
-    jmp     .count
-.residents:
     mov     eax, [rel g_pf_cur_layer]
     imul    eax, r13d
     mov     r15d, eax
@@ -277,16 +270,22 @@ fill_layer_admit:
     pop     rbx
     ret
 
+; Use the same eligibility decision for cache sizing and submission.
+expert_cpu_enabled:
+    xor     eax, eax
+    cmp     byte [rel g_cpu_expert_off], 0
+    jne     .out
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .out
+    movzx   eax, byte [rel cpu_ready]
+.out:
+    ret
+
 ; Compact GPU tasks and queue rare misses for this device. Lock is the caller's.
 expert_cpu_submit:
-    cmp     byte [rel cpu_ready], 0
-    je      .skip
-    cmp     byte [rel g_cpu_expert_off], 0
-    jne     .skip
-    cmp     dword [rel g_rare_cutoff], 0
-    je      .skip
-    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
-    jne     .skip
+    call    expert_cpu_enabled
+    test    eax, eax
+    jz      .skip
     push    rbx
     push    r12
     push    r13
@@ -497,7 +496,7 @@ expert_worker:
     add     rax, [rel temp_base]
     mov     r12, rax
     lea     r13, [rax + CPU_SHARE_BATCH * MAX_INTER * 4]
-    sub     rsp, 256
+    sub     rsp, TASK_STRIDE + 8
 .loop:
     lea     rdi, [rel q_mu]
     call    pthread_mutex_lock wrt ..plt
@@ -530,13 +529,12 @@ expert_worker:
     mov     rsi, r12
     mov     rdx, r13
     call    expert_apply
-    mov     eax, [rsp + TQ_DEV]
     lea     rdi, [rel q_mu]
     call    pthread_mutex_lock wrt ..plt
+    ; pthread_mutex_lock returns its status in eax, not the device index.
+    mov     eax, [rsp + TQ_DEV]
     lea     r10, [rel job_left]
     dec     dword [r10 + rax*4]
-    lea     r10, [rel job_left]
-    cmp     dword [r10 + rax*4], 0
     jne     .unlock
     lea     r10, [rel job_open]
     cmp     dword [r10 + rax*4], 0
@@ -741,7 +739,7 @@ count_assignments:
     mov     r9d, [rdx + r8 + 20]
     mov     r10d, [rdx + r8 + 24]
     mov     r11d, r9d
-    add     r11d, 32
+    add     r11d, PART_TILE_TOKENS
     cmp     r11d, r10d
     cmova   r11d, r10d
 .cas:
@@ -814,7 +812,7 @@ enqueue_rare:
     mov     r9d, [rax + rcx + 20]
     mov     r15d, [rax + rcx + 24]
     mov     eax, r9d
-    add     eax, 32
+    add     eax, PART_TILE_TOKENS
     cmp     eax, r15d
     cmova   eax, r15d
     mov     r15d, eax

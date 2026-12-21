@@ -38,6 +38,27 @@ extern tok_write_stdout
 extern engine_init
 extern engine_forward_token
 extern engine_prefill_chunk
+%ifdef PREFILL_PAIR
+extern engine_prefill_group
+%define PROMPT_CHUNKS 2
+%else
+%define PROMPT_CHUNKS 1
+%endif
+
+%macro LIMIT_PREFILL 0
+    imul    rcx, [rel g_pf_capacity], PROMPT_CHUNKS
+    cmp     rax, rcx
+    cmova   rax, rcx
+%endmacro
+
+%macro RUN_PREFILL 0
+%ifdef PREFILL_PAIR
+    call    engine_prefill_group
+    mov     ebx, eax
+%else
+    call    engine_prefill_chunk
+%endif
+%endmacro
 extern prefill_zero_recurrent
 extern g_pf_capacity
 extern g_engine_rt
@@ -158,7 +179,7 @@ g_t0_ns:        resq 1
 g_file_path: resq 1
 g_file_stat: resb STAT_SIZE
 g_prompt_toks:  resd PROMPT_BYTES + 16
-g_bp_chunk_toks: resd PF_MAX_B
+g_bp_chunk_toks: resd PF_MAX_B * PROMPT_CHUNKS
 %include "prompt_bpe.inc"
 
 section .text
@@ -685,13 +706,12 @@ _start:
     jge     .prefill_last
     mov     rax, r15
     sub     rax, r14
-    cmp     rax, [rel g_pf_capacity]
-    cmova   rax, [rel g_pf_capacity]
+    LIMIT_PREFILL
     mov     rbx, rax            ; chunk_len
     lea     rdi, [r13 + r14 * 4]
     mov     esi, r14d
     mov     edx, ebx
-    call    engine_prefill_chunk
+    RUN_PREFILL
     add     r14, rbx
     jmp     .prefill_lp
 
@@ -719,8 +739,7 @@ _start:
     jge     .bp_last
     mov     rax, r15
     sub     rax, r14
-    cmp     rax, [rel g_pf_capacity]
-    cmova   rax, [rel g_pf_capacity]
+    LIMIT_PREFILL
     mov     rbx, rax            ; chunk_len
     lea     r13, [rel g_bp_chunk_toks]
     xor     r8d, r8d
@@ -739,7 +758,7 @@ _start:
     mov     rdi, r13
     mov     esi, r14d
     mov     edx, ebx
-    call    engine_prefill_chunk
+    RUN_PREFILL
     add     r14, rbx
     jmp     .bp_lp
 

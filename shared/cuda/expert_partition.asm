@@ -16,6 +16,37 @@ rank_order: resd 1024
 section .text
 global expert_partition
 global expert_rank_admit
+global expert_count_routes
+
+; void expert_count_routes(int *heat, unsigned nexp, const Tasks *tasks, unsigned count)
+; Each tile ends at the group's limit, not the end of the tile. Counting
+; the remaining span of every tile would over-weight large groups.
+expert_count_routes:
+    mov     r8, rdi
+    mov     r9d, ecx
+    mov     ecx, esi
+    xor     eax, eax
+    rep     stosd
+    test    r9d, r9d
+    jz      .done
+.tile:
+    add     rdx, 16
+    mov     eax, [rdx]
+    cmp     eax, esi
+    jae     .next
+    mov     ecx, [rdx + 8]
+    sub     ecx, [rdx + 4]
+    jbe     .next
+    cmp     ecx, PART_TILE_TOKENS
+    jbe     .add
+    mov     ecx, PART_TILE_TOKENS
+.add:
+    add     [r8 + rax * 4], ecx
+.next:
+    dec     r9d
+    jnz     .tile
+.done:
+    ret
 
 ; RankAdmit: +0 heat i32*, +8 admit u8*, +16 nexp, +20 free slots.
 ; Marks the hottest experts that still fit. A tie keeps the lower id.

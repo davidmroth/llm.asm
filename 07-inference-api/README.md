@@ -263,6 +263,9 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 ## Prefix reuse and telemetry
 
 Open `/dashboard` in a browser on the same host and port as the API.
+Expand a finished request to see when it entered the queue in your browser's
+time zone. `history[].queued_at_s` is the same Unix timestamp in seconds as
+the completion's `created` field. Older records show “Not recorded”.
 Expand a Qwen chat row for thinking time (from the first reasoning frame),
 budget use, non-thinking generation (including tool syntax and retries),
 and time from enqueue to the first nonblank answer or complete tool call.
@@ -271,8 +274,9 @@ block is flagged separately. History stores metrics, not reasoning text.
 Both completion endpoints accept an optional top-level `conversation_id`
 (nonblank string, at most 128 characters, no control characters). Send the
 same ID on every turn, retry, tool continuation, and compaction request.
-Clients send it only to servers that advertise `capabilities.conversation_id`. The ID is saved with
-finished job metrics and displayed as a MobileCode link with a copy button.
+Clients send it only to servers that advertise `capabilities.conversation_id`.
+The ID is saved with finished job metrics and shown as plain text with a Copy
+button. Tap the ID to expand the row, then choose Open conversation to visit MobileCode.
 Use an opaque ID, never a secret. Omit it or send `null` for numeric labels.
 Numeric request IDs still identify individual jobs for cancellation.
 
@@ -284,7 +288,22 @@ starts with the newest page. Filters (`all`, `hits`, `cold`, `tools`, `issues`)
 apply before pagination. `history` and `view.requests` contain only that page;
 charts and filter counts use the full retained window. Both routes use the same
 optional bearer authentication as the API. No external assets or analytics.
-GPU data requires `nvidia-smi` on the server. Unavailable values show a dash.
+GPU data requires `nvidia-smi` on the server. `gpus` and `view.gpus` list
+the worker's configured devices, labeled by physical GPU index; `gpu` and
+`view.gpu` retain the first reading for older clients. GPU active time is the
+fraction of the sample interval with a kernel running on that device, **not**
+percent of peak arithmetic throughput or per-process occupancy. VRAM used is
+allocated capacity, not bandwidth. Unavailable values show a dash.
+
+The dashboard identifies the **worker**, not the API checkout. `deploy.sh`
+writes `<worker>.release.json` alongside each immutable worker before the
+switch. The `engine` header tag shows its Git revision and UTC release date;
+hover for the full worker SHA-256 and timestamp. For direct installs, a
+manifest may omit `commit` and supply only `sha256` (lowercase hex) and
+`deployed_at_s` (Unix seconds). Missing or mismatched metadata falls back
+to the worker SHA-256 without guessing a date or commit. The API reads this
+identity once at startup; deploy into a fresh directory and restart the API
+when changing workers. Mock mode has no worker tag.
 
 SQLite stores the last 1,000 finished jobs' metrics, cumulative counters and
 anchor comparisons in `dashboard.sqlite` (`dashboard-mock.sqlite` for mock)

@@ -42,6 +42,7 @@ extern g_layer_descs
 
 %define WIN_B      0
 %define WIN_START  4
+%define WIN_SOURCE 8
 %define WIN_H      16
 %define WIN_PLE    24
 %define WIN_SIZE   32
@@ -83,10 +84,15 @@ ctx_op:     db "cuCtxSetCurrent", 0
 
 section .text
 global prefill_run_windows
+%ifdef PREFILL_PAIR
+%include "prefill_pair.inc"
+%endif
 
 ; int prefill_run_windows(void)
 ; Returns 1 when both windows ran. Returns 0 to keep the serial layer loop.
 prefill_run_windows:
+    xor     edi, edi
+run_windows:
     push    rbx
     push    rbp
     push    r12
@@ -94,22 +100,30 @@ prefill_run_windows:
     push    r14
     push    r15
     sub     rsp, 328
+    mov     [rsp + 224], rdi
+    mov     [rsp + 232], esi
     cmp     byte [rel g_pf_force_serial], 0
     jne     .fallback
     call    prefill_bind_init
+    cmp     qword [rsp + 224], 0
+    jne     .save
     call    ensure_handoff
     test    eax, eax
     jz      .fallback
+.save:
     mov     edi, [rel g_pf_B]
     mov     esi, [rel g_pf_start_pos]
     mov     [rel saved_b], edi
     mov     [rel saved_start], esi
+    cmp     qword [rsp + 224], 0
+    jne     .buffers
     mov     rcx, [rel g_pf_capacity]
     shr     rcx, 1
     lea     rdx, [rsp]
     call    prefill_split_chunk
     test    eax, eax
     jz      .fallback
+.buffers:
     mov     rax, [rel g_d_pf_h]
     mov     [rel saved_h0], rax
     mov     rax, [rel g_d_pf_ple_emb]
@@ -118,12 +132,23 @@ prefill_run_windows:
     mov     [rel saved_h1], rax
     mov     rax, [rel peer_pf + 128]
     mov     [rel saved_ple1], rax
+%ifdef PREFILL_PAIR
+    mov     rsi, [rsp + 224]
+    test    rsi, rsi
+    jz      .subwindows
+    lea     rdi, [rsp + 32]
+    mov     edx, [rsp + 232]
+    call    fill_chunk_pair
+    jmp     .stages
+.subwindows:
+%endif
     lea     rdi, [rsp + 32]
     xor     esi, esi
     call    fill_device_windows
     lea     rdi, [rsp + 96]
     mov     esi, 1
     call    fill_device_windows
+.stages:
     call    count_prefix
     mov     r12d, eax
     mov     r13d, edx
@@ -209,9 +234,8 @@ prefill_stage_thread:
     ret
 
 ; rdi = Stage *
-; Layers are the outer loop. Window 1 of a layer runs while that layer's
-; experts are still the most recently used, which is the serial load count
-; when the layer fits in the cache and the tail of the cache when it does not.
+; Layer-major order keeps a layer's experts hot across both windows. For a
+; full-chunk pipeline, each window traverses the entire stage instead.
 run_stage:
     push    rbx
     push    r12
@@ -253,18 +277,27 @@ run_stage:
     mov     [rel g_d_pf_h], rax
     mov     rax, [rbx + WIN_PLE]
     mov     [rel g_d_pf_ple_emb], rax
+%ifdef PREFILL_PAIR
+    call    stage_pair_input
+%endif
     mov     edi, r13d
     mov     esi, r13d
     inc     esi
+%ifdef PREFILL_pipeline
+    cmp     qword [rbx + WIN_SOURCE], 0
+    cmovne  esi, [r12 + ST_HI]
+%endif
+    mov     [rsp + 8], esi
     mov     edx, [rsp]
     mov     ecx, [rsp + 4]
     call    prefill_layer_range
     mov     eax, [r12 + ST_HI]
-    dec     eax
-    cmp     r13d, eax
+    cmp     [rsp + 8], eax
     jne     .unlock
     cmp     dword [r12 + ST_DEV], 0
     jne     .late_dump
+    cmp     qword [rbx + WIN_SOURCE], 0
+    jne     .publish
     mov     rax, r14
     lea     r10, [rel handoff]
     mov     rdi, [r10 + rax*8]
@@ -278,6 +311,7 @@ run_stage:
     mov     edi, eax
     lea     rsi, [rel copy_op]
     call    cuda_check_or_die
+.publish:
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     mov     edi, r14d
@@ -292,6 +326,8 @@ run_stage:
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     cmp     dword [r12 + ST_DEV], 0
+    jne     .late_ptr
+    cmp     qword [rbx + WIN_SOURCE], 0
     jne     .late_ptr
     mov     rax, r14
     lea     r10, [rel handoff]
@@ -308,6 +344,9 @@ run_stage:
     inc     r14d
     jmp     .win
 .next_layer:
+    mov     eax, [rsp + 8]
+    cmp     eax, [r12 + ST_HI]
+    je      .synced
     mov     rax, r13
     imul    rax, LD_SIZE
     add     rax, [rel g_layer_descs]
@@ -336,6 +375,8 @@ run_stage:
 
 ; edi = destination wins, esi = device (0 uses the uploaded residual, 1 the handoff).
 fill_device_windows:
+    mov     qword [rdi + WIN_SOURCE], 0
+    mov     qword [rdi + WIN_SIZE + WIN_SOURCE], 0
     mov     eax, [rsp + 8]
     mov     [rdi + WIN_B], eax
     mov     eax, [rsp + 12]

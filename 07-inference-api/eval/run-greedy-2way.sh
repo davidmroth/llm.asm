@@ -4,12 +4,16 @@
 # Scores the live Flash Next service, then a worker built from this tree,
 # and fails if the new worker loses any exact pass. Production is restored
 # on the way out. See QUALITY.md for the recorded runs and the other checks.
+#
+# The candidate build is layered prefill with specialist-upload overlap.
+# Override with ASM_EVAL_PREFILL and ASM_EVAL_OVERLAP.
 set -euo pipefail
 
 CONTAINER="${ASM_EVAL_CONTAINER:-dev-env}"
 GPU_HOST="${ASM_GPU_HOST:-ai.home.arpa}"
 SSH_USER="${ASM_SSH_USER:-bot}"
 SSH_KEY="${ASM_SSH_KEY:-/home/davidroth/.ssh/id_rsa}"
+KNOWN_HOSTS="${ASM_KNOWN_HOSTS:-/tmp/known_hosts}"
 MODEL="${ASM_EVAL_MODEL:-qwen3.8-flash-next}"
 PROD_PORT="${ASM_PROD_PORT:-8080}"
 CANDIDATE_PORT="${ASM_CANDIDATE_PORT:-18080}"
@@ -17,11 +21,24 @@ LOCK_PATH="${ASM_SERVICE_LOCK:-/home/bot/.local/llm-api/service.lock}"
 OUT_DIR="${ASM_EVAL_OUT_DIR:-/tmp/asm-eval-runs}"
 REMOTE_DIR="${ASM_QUALITY_DIR:-/tmp/asm-quality}"
 REMOTE_SRC="${ASM_QUALITY_SRC:-/tmp/asm-quality-src}"
-EVAL_REMOTE="/Users/davidroth/development/projects/asm/07-inference-api/eval"
+CANDIDATE_PREFILL="${ASM_EVAL_PREFILL:-layered}"
+CANDIDATE_OVERLAP="${ASM_EVAL_OVERLAP:-1}"
+EVAL_REMOTE="${ASM_EVAL_REMOTE:-/Users/davidroth/development/projects/asm/07-inference-api/eval}"
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EVAL_DIR="$REPO_ROOT/07-inference-api/eval"
-CANDIDATE_WORKER="$REMOTE_SRC/06a-qwen3.8-flash-next-cuda/build/flash-next-worker"
+candidate_build_dir() {
+  if [[ "$CANDIDATE_OVERLAP" == "1" && -n "$CANDIDATE_PREFILL" && "$CANDIDATE_PREFILL" != "stream" ]]; then
+    echo "build/${CANDIDATE_PREFILL}-overlap"
+  elif [[ "$CANDIDATE_OVERLAP" == "1" ]]; then
+    echo "build/overlap"
+  elif [[ -n "$CANDIDATE_PREFILL" ]]; then
+    echo "build/${CANDIDATE_PREFILL}"
+  else
+    echo "build"
+  fi
+}
+CANDIDATE_WORKER="$REMOTE_SRC/06a-qwen3.8-flash-next-cuda/$(candidate_build_dir)/flash-next-worker"
 WORK_DIR="$(mktemp -d)"
 SWAPPED=0
 
@@ -30,8 +47,34 @@ usage() {
   echo "Runs the 23-task greedy comparison. --preflight checks the host and exits." >&2
 }
 
+install_ssh() {
+  if [[ -z "${ASM_BOT_PASSWORD:-}" ]]; then
+    return 0
+  fi
+  docker exec -i "$CONTAINER" bash -s <<EOF
+set -euo pipefail
+cat > /tmp/asm-bot-ssh <<'WRAPPER'
+#!/bin/bash
+set -euo pipefail
+export SSHPASS="\$ASM_BOT_PASSWORD"
+exec sshpass -e ssh \\
+  -o StrictHostKeyChecking=yes \\
+  -o UserKnownHostsFile=${KNOWN_HOSTS} \\
+  -o PreferredAuthentications=password \\
+  -o PubkeyAuthentication=no \\
+  -o ConnectTimeout=20 \\
+  ${SSH_USER}@${GPU_HOST} "\$@"
+WRAPPER
+chmod 700 /tmp/asm-bot-ssh
+EOF
+}
+
 remote() {
-  docker exec "$CONTAINER" ssh \
+  if [[ -n "${ASM_BOT_PASSWORD:-}" ]]; then
+    docker exec -e ASM_BOT_PASSWORD -i "$CONTAINER" /tmp/asm-bot-ssh "$@"
+    return
+  fi
+  docker exec -i "$CONTAINER" ssh \
     -o BatchMode=yes -o ConnectTimeout=10 \
     -i "$SSH_KEY" "${SSH_USER}@${GPU_HOST}" "$@"
 }
@@ -48,9 +91,7 @@ newest_run() {
 
 install_host_ctl() {
   remote "mkdir -p '$REMOTE_DIR'"
-  docker exec -i "$CONTAINER" ssh \
-    -o BatchMode=yes -i "$SSH_KEY" "${SSH_USER}@${GPU_HOST}" \
-    "cat > '$REMOTE_DIR/host_ctl.py'" < "$EVAL_DIR/host_ctl.py"
+  remote "cat > '$REMOTE_DIR/host_ctl.py'" < "$EVAL_DIR/host_ctl.py"
 }
 
 capture_live_server() {
@@ -80,24 +121,27 @@ json.dump(spec, sys.stdout)
 
 upload_spec() {
   local name="$1"
-  docker exec -i "$CONTAINER" ssh \
-    -o BatchMode=yes -i "$SSH_KEY" "${SSH_USER}@${GPU_HOST}" \
-    "cat > '$REMOTE_DIR/${name}.json'" < "$WORK_DIR/${name}.json"
+  remote "cat > '$REMOTE_DIR/${name}.json'" < "$WORK_DIR/${name}.json"
 }
 
 build_candidate() {
   echo "building candidate worker from $REPO_ROOT"
   tar -C "$REPO_ROOT" -czf - --exclude build --exclude .git \
     06a-qwen3.8-flash-next-cuda shared \
-    | docker exec -i "$CONTAINER" ssh \
-      -o BatchMode=yes -i "$SSH_KEY" "${SSH_USER}@${GPU_HOST}" \
-      "rm -rf '$REMOTE_SRC' && mkdir -p '$REMOTE_SRC' && tar -xzf - -C '$REMOTE_SRC' && make -C '$REMOTE_SRC/06a-qwen3.8-flash-next-cuda' worker"
+    | remote "rm -rf '$REMOTE_SRC' && mkdir -p '$REMOTE_SRC' && tar -xzf - -C '$REMOTE_SRC' && make -C '$REMOTE_SRC/06a-qwen3.8-flash-next-cuda' PREFILL='${CANDIDATE_PREFILL}' OVERLAP='${CANDIDATE_OVERLAP}' worker"
 }
 
 start_locked() {
   local spec_name="$1"
   local log_name="$2"
-  remote bash -lc "setsid flock -F '$LOCK_PATH' python3 '$REMOTE_DIR/host_ctl.py' launch '$REMOTE_DIR/${spec_name}.json' </dev/null >/home/${SSH_USER}/${log_name} 2>&1 & echo started"
+  # One remote shell command. OpenSSH joins separate arguments and would
+  # otherwise run `setsid` with no program.
+  local cmd="setsid -- flock -F ${LOCK_PATH} python3 ${REMOTE_DIR}/host_ctl.py launch ${REMOTE_DIR}/${spec_name}.json </dev/null >/home/${SSH_USER}/${log_name} 2>&1 & echo started"
+  if [[ -n "${ASM_BOT_PASSWORD:-}" ]]; then
+    docker exec -e ASM_BOT_PASSWORD -i "$CONTAINER" /tmp/asm-bot-ssh "$cmd" </dev/null
+    return
+  fi
+  remote bash -lc "$cmd"
 }
 
 stop_lock_holder_if_candidate() {
@@ -206,6 +250,7 @@ main() {
     usage
     exit 64
   fi
+  install_ssh
   install_host_ctl
   capture_live_server
   local live_code

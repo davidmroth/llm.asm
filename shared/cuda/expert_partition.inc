@@ -1,4 +1,5 @@
 ; Partition view filled by the caller of expert_partition.
+%define PART_TILE_TOKENS 32     ; moe_bucket_tokens ABI
 %define PART_TASKS      0
 %define PART_KEYS       8
 %define PART_GPU        16

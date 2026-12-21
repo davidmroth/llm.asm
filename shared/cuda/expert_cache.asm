@@ -39,8 +39,11 @@ extern cuEventRecord
 extern cuEventSynchronize
 extern cuStreamWaitEvent
 extern prefill_yield_sync
+extern prefill_yield_event
 extern expert_cpu_init
-extern expert_cpu_idle
+extern expert_cpu_enabled
+extern expert_count_routes
+extern expert_rank_admit
 
 %define EXP_STAGE_RING      16
 %define EXP_SWAP_WAVES      2
@@ -55,7 +58,7 @@ extern expert_cpu_idle
 ;   +128    : host_slot_ids      (128 B, u32[32])
 ;   +4096   : host_pf_tasks_in   (65536 B)
 ;   +69632  : host_pf_tasks_wave (65536 B)
-;   +135168 : host_exp_stage     (EXP_STAGE_RING * exp_bundle_bytes)
+;   DMA_HDR_BYTES: host_exp_stage (EXP_STAGE_RING * exp_bundle_bytes)
 %include "expert_dma.inc"
 
 section .rodata
@@ -87,6 +90,8 @@ global g_exp_quota_armed
 global g_exp_layer_q
 global g_exp_local_layers
 global g_layer_cursor
+global g_exp_swap_base
+global g_exp_gpu_keep
 
 g_expert_cache_mode:        resd 1
 alignb 8
@@ -171,6 +176,13 @@ g_exp_prev_bank:            resb 1
 g_exp_bank_mask:            resb 1
 g_exp_miss_waves:           resb 1
 g_exp_overlap_pad:          resb 3
+; GPU-only prefill: keep this many busy experts per layer at the MRU end.
+g_exp_gpu_keep:             resd 1
+%ifdef STREAM_OVERLAP
+%include "expert_stream.inc"
+section .bss
+%endif
+alignb 8
 cache_end:
 %if ((cache_end - g_cache_stamp) % 8) != 0
 %error expert cache device block must swap as whole qwords
@@ -434,8 +446,8 @@ expert_cache_init:
     call    cuda_host_register
 
 .ret:
-    call    expert_cache_arm_layers
     call    expert_cpu_init
+    call    expert_cache_arm_layers
     add     rsp, 16
     pop     r15
     pop     r14
@@ -558,6 +570,29 @@ lru_move_to_head:
 .done:
     ret
 
+; Demote only after resolving the entire layer. The mapping remains valid
+; until eviction, so decode can promote a cold expert without a new upload.
+lru_demote:
+    cmp     edi, [rel g_lru_tail]
+    je      .done
+    ; Reuse the existing splice, then rotate the head to the tail.
+    call    lru_move_to_head
+    mov     rcx, [rel g_slot_nodes]
+    mov     eax, edi
+    shl     rax, 4
+    mov     edx, [rcx + rax + 8]
+    mov     [rel g_lru_head], edx
+    shl     rdx, 4
+    mov     dword [rcx + rdx + 4], -1
+    mov     edx, [rel g_lru_tail]
+    mov     [rcx + rax + 4], edx
+    mov     dword [rcx + rax + 8], -1
+    shl     rdx, 4
+    mov     [rcx + rdx + 8], edi
+    mov     [rel g_lru_tail], edi
+.done:
+    ret
+
 ; ----------------------------------------------------------------------------
 ; Helper: lru_acquire_victim(void) -> eax = unpinned victim slot
 ; Dense prefill scans all layers cyclically. Once full, recycle the previous
@@ -571,6 +606,10 @@ lru_acquire_victim:
 %ifdef MODEL_DUAL_GPU
     cmp     byte [rel g_dual_gpu], 0
     je      .scan
+    ; The GPU-only partition already isolates one-use misses. Replace the
+    ; least recent persistent slot instead of evicting the last hot layer.
+    cmp     dword [rel g_exp_gpu_keep], 0
+    jne     .scan
     cmp     qword [rel g_pf_cur_ld], 0
     je      .scan
     mov     r8, rax
@@ -967,6 +1006,15 @@ expert_stage_and_upload:
     mov     r15, [rel g_stream]
 
 .ring:
+%ifdef STREAM_OVERLAP
+    cmp     dword [rel g_exp_gpu_keep], 0
+    je      .plain_ring
+    cmp     qword [rel g_exp_upload_stream], 0
+    je      .plain_ring
+    call    stream_ring_slot
+    jmp     .stage_index
+.plain_ring:
+%endif
     cmp     r13d, EXP_STAGE_RING
     jb      .copy_stage
     mov     rdi, r15
@@ -974,8 +1022,10 @@ expert_stage_and_upload:
     xor     r13d, r13d
 
 .copy_stage:
+    mov     r10d, r13d
+.stage_index:
     mov     rax, [rel g_exp_bundle_bytes]
-    imul    rax, r13
+    imul    rax, r10
     add     rax, DMA_HDR_BYTES
     add     rax, [rel g_exp_dma_base]
     mov     r14, rax            ; pinned stage buffer
@@ -1217,11 +1267,12 @@ expert_finish_bulk:
 .ret:
     ret
 
-; Arm per-layer slots when this GPU can keep at least half of each layer.
-; A one-layer cache stays on the LRU: that cache is reused by every layer.
+; A calibrated CPU pool can take misses outside a half-layer quota.
+; Without it, keep the GPU cache useful independently of CPU throughput.
 expert_cache_arm_layers:
     mov     byte [rel g_exp_per_layer], 0
     mov     byte [rel g_exp_quota_armed], 0
+    mov     dword [rel g_exp_gpu_keep], 0
     cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
     jne     .out
     mov     eax, [rel g_cfg_nlayers]
@@ -1236,9 +1287,21 @@ expert_cache_arm_layers:
     cmp     eax, 64
     ja      .out
     mov     [rel g_exp_local_layers], eax
-    mov     ecx, eax
     mov     dword [rel g_exp_swap_base], 0
     mov     dword [rel g_exp_swap_n], 0
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      .cpu_policy
+    cmp     qword [rel g_expert_cache_budget_mb], 0
+    jne     .cpu_policy
+    sub     rsp, 8
+    call    expert_cpu_enabled
+    add     rsp, 8
+    test    eax, eax
+    jz      expert_cache_arm_gpu
+.cpu_policy:
+%endif
+    mov     ecx, [rel g_exp_local_layers]
     mov     rax, [rel g_local_slots]
     cmp     rax, EXP_SWAP_SLOTS + EXP_MIN_SLOTS
     jb      .divide_slots
@@ -1271,13 +1334,35 @@ expert_cache_arm_layers:
     cmp     dword [rel g_exp_swap_n], 0
     je      .out
     mov     eax, [rel g_exp_swap_base]
-    test    eax, eax
-    jz      .out
     dec     eax
     mov     [rel g_lru_tail], eax
     mov     rcx, [rel g_slot_nodes]
     shl     rax, 4
     mov     dword [rcx + rax + 8], -1
+.out:
+    ret
+
+; Allow enough space for one dense layer. With L layers, E experts and S
+; slots, (L-1)*K hot entries + E current entries must fit. No hard reservation:
+; sparse prompts and decode can still use every slot on the card.
+; A single-layer cache or a fully resident model needs no partition.
+expert_cache_arm_gpu:
+    mov     ecx, [rel g_exp_local_layers]
+    dec     ecx
+    jz      .out
+    mov     esi, [rel g_cfg_nexp]
+    cmp     esi, MODEL_MAX_EXPERTS
+    ja      .out
+    mov     eax, [rel g_local_slots]
+    sub     eax, esi
+    jbe     .out
+    xor     edx, edx
+    div     ecx
+    test    eax, eax
+    jz      .out
+    cmp     eax, esi
+    jae     .out
+    mov     [rel g_exp_gpu_keep], eax
 .out:
     ret
 
@@ -1502,6 +1587,16 @@ expert_cache_prefer_resident:
     inc     ecx
     jmp     .hits
 .misses:
+%ifdef STREAM_OVERLAP
+    cmp     dword [rel g_exp_gpu_keep], 0
+    je      .unsplit
+    cmp     dword [rel g_pf_B], EXP_LONG_PROMPT
+    jb      .unsplit
+    cmp     r15d, ebx
+    je      .unsplit
+    mov     [rel stream_resident_tiles], r15d
+.unsplit:
+%endif
     xor     ecx, ecx
 .miss_lp:
     cmp     ecx, ebx
@@ -1561,6 +1656,53 @@ expert_cache_prefer_resident:
     inc     r15d
     ret
 
+; The GPU-only wave fits the full layer. Rank it once, while the original
+; task ids are still available, without another device transfer or wait.
+expert_protect_hot:
+    push    rbx
+    push    r12
+    sub     rsp, MODEL_MAX_EXPERTS * 5 + 24
+    lea     r12, [rsp + 24 + MODEL_MAX_EXPERTS * 4]
+    mov     rdi, r12
+    mov     ecx, [rel g_cfg_nexp]
+    xor     eax, eax
+    rep     stosb
+    lea     rdi, [rsp + 24]
+    mov     esi, [rel g_cfg_nexp]
+    mov     rdx, [rel g_exp_dma_base]
+    add     rdx, DMA_OFF_PF_IN
+    mov     ecx, [rel g_pf_wave_total]
+    call    expert_count_routes
+    lea     rax, [rsp + 24]
+    mov     [rsp], rax
+    mov     [rsp + 8], r12
+    mov     eax, [rel g_cfg_nexp]
+    mov     [rsp + 16], eax
+    mov     eax, [rel g_exp_gpu_keep]
+    mov     [rsp + 20], eax
+    mov     rdi, rsp
+    call    expert_rank_admit
+    xor     ebx, ebx
+.expert:
+    cmp     dword [rsp + 24 + rbx * 4], 0
+    je      .next
+    cmp     byte [r12 + rbx], 0
+    jne     .next
+    mov     eax, [rel g_pf_cur_layer]
+    imul    eax, [rel g_cfg_nexp]
+    add     eax, ebx
+    mov     rdx, [rel g_exp_key_to_slot]
+    mov     edi, [rdx + rax * 4]
+    call    lru_demote
+.next:
+    inc     ebx
+    cmp     ebx, [rel g_cfg_nexp]
+    jb      .expert
+    add     rsp, MODEL_MAX_EXPERTS * 5 + 24
+    pop     r12
+    pop     rbx
+    ret
+
 ; ----------------------------------------------------------------------------
 ; uint32 expert_cache_begin_prefill(const LayerDesc *ld, uint32 layer_idx)
 ; Downloads moe_bucket_tokens output task table and initializes wave cursor.
@@ -1576,6 +1718,9 @@ expert_cache_begin_prefill:
     mov     [rel g_pf_cur_ld], rdi
     mov     [rel g_pf_cur_layer], esi
     mov     dword [rel g_pf_wave_cursor], 0
+%ifdef STREAM_OVERLAP
+    call    stream_reset_layer
+%endif
 
     mov     eax, [rel g_pf_B]
     imul    eax, [rel g_cfg_topk]
@@ -1640,6 +1785,46 @@ expert_cache_next_prefill_wave:
     cmp     ebx, [rel g_pf_wave_total]
     jae     .empty
 
+    mov     byte [rsp + 36], 0  ; bit 0 = miss_batch, bit 1 = resident_wave
+    mov     byte [rsp + 37], 0  ; bank (0 or 1)
+    mov     r12, [rel g_exp_dma_base]
+    lea     rax, [r12 + DMA_OFF_PF_IN]
+    mov     [rsp + 0], rax      ; tasks_in
+    lea     rax, [r12 + DMA_OFF_PF_WAVE]
+    mov     [rsp + 8], rax      ; tasks_wave
+
+%ifdef STREAM_OVERLAP
+    mov     eax, [rel stream_resident_tiles]
+    test    eax, eax
+    js      .normal
+    cmp     ebx, eax
+    jae     .miss_batch
+    ; Resident wave: runs on g_stream using bank 0 table with zero copy waits.
+    mov     byte [rsp + 36], 2
+    call    advance_cache_stamp
+    jmp     .tile_init
+.miss_batch:
+    ; Miss batch: alternates banks 1 <-> 0 so batch k+1 uploads on
+    ; g_exp_copy_stream while g_stream executes batch k (or resident wave).
+    test    ebx, ebx
+    jnz     .miss_bank
+    call    advance_cache_stamp
+.miss_bank:
+    mov     eax, [rel stream_miss_seq]
+    inc     eax
+    mov     [rel stream_miss_seq], eax
+    and     eax, STREAM_BANKS - 1
+    mov     [rsp + 37], al
+    mov     byte [rsp + 36], 1
+    mov     edi, eax
+    call    stream_begin_batch
+    cmp     byte [rsp + 37], 0
+    je      .tile_init
+    lea     rax, [r12 + DMA_OFF_PF_MISSES]
+    mov     [rsp + 8], rax
+    jmp     .tile_init
+.normal:
+%endif
     ; Wait for previous wave kernels before evicting cache slots or reusing host_pf_tasks_wave
     test    ebx, ebx
     jz      .start_wave
@@ -1648,11 +1833,7 @@ expert_cache_next_prefill_wave:
 
 .start_wave:
     call    advance_cache_stamp
-    mov     r12, [rel g_exp_dma_base]
-    lea     rax, [r12 + DMA_OFF_PF_IN]
-    mov     [rsp + 0], rax      ; tasks_in
-    lea     rax, [r12 + DMA_OFF_PF_WAVE]
-    mov     [rsp + 8], rax      ; tasks_wave
+.tile_init:
 
     xor     ebp, ebp            ; wave_tiles = 0
     xor     r13d, r13d          ; distinct_eids = 0
@@ -1676,8 +1857,17 @@ expert_cache_next_prefill_wave:
     cmp     edx, [rsp + 16]
     je      .emit_tile
 
+%ifdef STREAM_OVERLAP
+    test    byte [rsp + 36], 1
+    jz      .check_local_cap
+    cmp     r13d, STREAM_BANK_SLOTS
+    jae     .wave_ready
+    jmp     .cap_ok
+.check_local_cap:
+%endif
     cmp     r13d, [rel g_local_slots]
     jae     .wave_ready
+.cap_ok:
 
     mov     [rsp + 16], edx
     mov     [rsp + 24], r8d
@@ -1709,10 +1899,48 @@ expert_cache_next_prefill_wave:
 
     inc     ebp
     inc     ebx
+%ifdef STREAM_OVERLAP
+    test    byte [rsp + 36], 2
+    jz      .tile_lp
+    cmp     ebx, [rel stream_resident_tiles]
+    je      .resident_ready
+%endif
     jmp     .tile_lp
 
+%ifdef STREAM_OVERLAP
+.resident_ready:
+    mov     [rel stream_resident_count], r13d
+    mov     [rel stream_layer_distinct], r13d
+    mov     [rel g_pf_wave_cursor], ebx
+    jmp     .send_wave
+%endif
 .wave_ready:
     mov     [rel g_pf_wave_cursor], ebx
+%ifdef STREAM_OVERLAP
+    test    byte [rsp + 36], 1
+    jz      .rank
+    movzx   edi, byte [rsp + 37]
+    mov     esi, r14d
+    call    stream_finish_batch
+    add     [rel stream_layer_distinct], r13d
+    cmp     ebx, [rel g_pf_wave_total]
+    jb      .send_wave
+    mov     eax, [rel g_exp_gpu_keep]
+    test    eax, eax
+    jz      .send_wave
+    cmp     [rel stream_layer_distinct], eax
+    jbe     .send_wave
+    call    expert_protect_hot
+    jmp     .send_wave
+.rank:
+%endif
+    mov     eax, [rel g_exp_gpu_keep]
+    test    eax, eax
+    jz      .send_wave
+    cmp     r13d, eax
+    jbe     .send_wave
+    call    expert_protect_hot
+.send_wave:
     mov     rsi, [rsp + 8]
     mov     [rsi], ebp          ; wave task header count
 
@@ -1721,6 +1949,13 @@ expert_cache_next_prefill_wave:
     shl     rdx, 4
     mov     rcx, [rel g_stream]
     call    cuda_htod_async
+%ifdef STREAM_OVERLAP
+    cmp     byte [rsp + 36], 0
+    je      .no_tbl_ev
+    movzx   edi, byte [rsp + 37]
+    call    stream_record_table
+.no_tbl_ev:
+%endif
 
     mov     eax, ebp
     jmp     .ret

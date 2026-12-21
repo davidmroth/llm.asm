@@ -92,6 +92,58 @@ the candidate. The same three tasks missed on the candidate, each
 Cohorts on the candidate: incidents 4/5, variants 10/12, held-out 6/6.
 The gate passes. This binary is not the live service.
 
+### Paired Q4 editing check, 2026-12-21, layered prefill
+
+**Passed the no-regression check, not all 23 edits.** Comparison
+`run-20261221T060748Z-f0e59fb2` paired all 23 greedy trials: 23 ties,
+zero gains, zero losses and no held-out regressions. Exact, first-attempt
+and functional outcomes matched per task. Neither run had an HTTP error
+or timeout. Both individual scorecards report `failed` because each
+missed the same three exact edits.
+
+| Metric | Production `queued-579735a.VnbqaIJA` | Layered worker `0359eaed` (SHA-256 prefix) |
+|---|---:|---:|
+| Run ID | `run-20261221T055034Z-9158305a` | `run-20261221T055849Z-32ff21fe` |
+| Final exact | 20/23 | 20/23 |
+| First-attempt exact | 8/23 | 8/23 |
+| Functional | 21/23 | 21/23 |
+| Held-out exact | 6/6 | 6/6 |
+| Latency p50 / p95 | 16.88 s / 46.24 s | 16.93 s / 36.93 s |
+| Prompt / cached / generated tokens | 34,561 / 14,336 / 6,443 | 34,561 / 14,336 / 6,443 |
+
+`inc-02-indent-2to3` and `var-spaces-08` failed both checks;
+`var-generics-quotes-unicode` was functional but not exact. All three
+exhausted three attempts on each worker.
+
+The largest trial used 2,605 prompt tokens across all attempts. None
+could exercise two full 4,096-token chunks. This validates short editing
+behavior only; it does not resolve the differing outputs in the five-case
+prefill replay. The comparison used the same API, model, PLE and Pi
+checker on both workers. The original release was restored at 06:06:15 UTC
+with its binary hash and service lock verified, HTTP 200 and readiness on
+8080, and the temporary listener on 18080 closed. No deployment followed.
+
+
+### Paired Q4 editing check, 2026-12-21, layered overlap
+
+**Passed the no-regression check.** Comparison `run-20261221T092756Z-755b950a` paired 23 greedy trials: 23 ties, 0 wins, 0 losses. Gate failures: none. Wins: none. Losses: none.
+
+The live baseline was `layered-0359eaed` on port 8080. The candidate was the already-built layered-overlap worker (async specialist uploads, with each batch converting only its own rows) on port 18080.
+
+| Metric | Live `layered-0359eaed` | Layered overlap |
+|---|---:|---:|
+| Run ID | `run-20261221T085531Z-7b09f57b` | `run-20261221T091058Z-584cb37f` |
+| Final exact | 20/23 | 20/23 |
+| First-attempt exact | 8/23 | 8/23 |
+| Functional | 21/23 | 21/23 |
+| Held-out exact | 6/6 | 6/6 |
+| Latency p50 / p95 | 16.81 s / 31.22 s | 16.58 s / 38.47 s |
+| Prompt / cached / generated tokens | 34,561 / 14,336 / 6,443 | 34,561 / 14,336 / 6,443 |
+
+Candidate misses: `inc-02-indent-2to3`, `var-spaces-08`, `var-generics-quotes-unicode`. The largest recorded prompt was 2,605 tokens, so this run does not exercise the 8,192-token layered pairing. The original layered release was restored on port 8080 after the comparison. Port 18080 returned 000.
+
+That same tested worker (`sha256 a29886f3…`, checksum matched the scored binary) was later installed as `releases/overlap-a29886f3` and is the live launcher. The API and vision binaries are the copies from `layered-0359eaed`. Rollback is `run.previous`, which still starts `layered-0359eaed`. A short reply returned `pong`, and `/ready` and `/v1/models` returned 200. GitHub was not changed.
+
 ## CPU prefill parity and schedule
 
 ```sh
@@ -116,6 +168,137 @@ A second id-order pass over one layer reloads all 512 experts. Keeping the
 down projection in the same wave adds 125 loads (512 − 387). A 6,144-token
 prompt is one chunk at the 8,192 cap and two chunks (4,096 then 2,048) at
 the old 4,096 cap.
+
+### Q4 chat regression replay, 2026-12-21
+
+The service journal places request 1594 on December 19 at 17:xx UTC,
+after `a111613` added host-cached Q4. The previous Flash Next API only
+accepted resident Q2. Release `579735a` started December 20 at 23:37 UTC;
+its first logged completion was request 1841. Do not use 1594 as the
+before/after boundary for `579735a`.
+
+`test-cpu` also builds `shared/cuda/test_expert_cache.c` with a C compiler
+and pthreads. It links the actual NASM cache, partition and CPU workers.
+CUDA transfers use host memory, with one identifiable weight row per
+expert. The clock fixture selects either zero CPU capacity or a fast CPU.
+The 4,096-token fixture routes eight experts per token across 24 layers
+on one simulated card, with 512 experts per layer and 7,916 base slots.
+
+| Cache and replay schedule | Warm prompt uploads | First hot decode token uploads |
+|---|---:|---:|
+| `579735a`, two windows | 8,744 | 64 |
+| `579735a`, one window | 4,372 | 64 |
+| Candidate, two windows | 9,072 | 0 |
+| Candidate, one window | 4,536 | 0 |
+
+The reduction in prompt transfers comes from processing the chunk once.
+Ranking by use costs 164 extra transfers on the one-window fixture but
+preserves the experts used by the next token. These counts are not timing
+results. The separate peer completion case timed out on `579735a`.
+
+### Paired Q4 GPU check, 2026-12-21
+
+**Failed the speed check.** On two RTX 3090s, the installed `579735a`
+worker and then the candidate each ran the same invoice-validation chats
+once, in order, using Q4D3, `--dual-gpu` and a 524,288-token context.
+Each worker started fresh for the short chat and stayed up for the long
+history and follow-up. Each response used 96 greedy tokens. These are
+direct worker timings, not HTTP requests or averages.
+
+| Chat (input / reused tokens) | Worker | First token (s) | New input tok/s | Decode tok/s | Total (s) |
+|---|---|---:|---:|---:|---:|
+| Short (614 / 0) | `579735a` | 14.994 | 40.95 | 16.87 | 20.627 |
+| Short | Candidate | 13.029 | 47.12 | 17.78 | 18.373 |
+| Long (36,419 / 0) | `579735a` | 58.924 | 618.07 | 17.82 | 64.255 |
+| Long | Candidate | 48.059 | 757.80 | 21.45 | 52.489 |
+| Follow-up (37,026 / 36,352) | `579735a` | 4.870 | 138.41 | 27.76 | 8.292 |
+| Follow-up | Candidate | 7.128 | 94.55 | 23.53 | 11.165 |
+
+New input tok/s divides uncached tokens by time to first token, including
+tokenization and prefix handling. Decode measures the 95 intervals after
+the first token. The long chat finished 18.3% sooner, but the follow-up
+took 34.6% longer despite identical prefix reuse. Only the short response
+matched byte for byte (SHA-256). Different responses do not establish an
+accuracy loss, but the two longer runs did not decode identical text.
+
+The separate 4,096-token CLI check used `--serial-prefill -c 8192` on
+both GPUs. Both returned `248046` but neither warm pass exceeded the
+required 1,035.61 tok/s. The candidate reduced warm expert copies from
+3,728 to 3,539; that was insufficient to pass. The conditional 23-task
+edit comparison did not run. Production returned to `579735a` with the
+service lock held by the API and `/health` returning HTTP 200 on port 8080.
+
+### Three Q4 prefill experiments — 2026-12-21, 04:00 UTC
+
+**No score.** The first replay stopped before it saved a reference row.
+The client requested one more decode after the 96-token limit. Q4D3
+requires a zero grant at that boundary and sends no acknowledgement.
+The controller restored `queued-579735a.VnbqaIJA` at 04:02 UTC; the worker
+hash, service lock, readiness and HTTP 200 health check were verified.
+No experimental worker or editing comparison ran in this window.
+
+The corrected `prefill_replay.py` passed five consecutive requests through
+the assembly worker protocol with a simulated model, including 96 traced
+tokens per request and reuse of 36,352 and 79,872 tokens on the two
+follow-ups. This checks framing and checkpoint boundaries, not GPU speed
+or model accuracy.
+
+### Corrected Q4 prefill comparison — 2026-12-21, 04:44–05:05 UTC
+
+**No variant passed the output check.** All four workers finished all five
+cases on both RTX 3090s. The original `queued-579735a.VnbqaIJA` release
+restarted at 05:05:52 UTC. Its worker SHA-256, API lock ownership, readiness
+and HTTP 200 health check were verified before scoring. No deployment or
+conditional editing/long-context accuracy window followed.
+
+`prefill_replay.py` used Q4D3, `--dual-gpu`, 524,288 context and one pass
+per build in the order shown. Each worker stayed up across its five cases.
+Input hashes, prompt lengths and reused prefixes matched the live reference
+in all comparisons. Times run from the first prefill grant to the last
+prefill completion, excluding tokenization and generation. Rates below are
+**new prefill tokens/s**: `(prompt - reused - 1) / seconds`. The final
+prompt token is processed during decode.
+
+| Input / reused tokens | Live | Stream | Pipeline | Layered |
+|---|---:|---:|---:|---:|
+| 4,096 / 0 | 107.25 | 63.55 | 141.58 | 172.77 |
+| 36,419 / 0 | 467.17 | 384.60 | 336.89 | 469.00 |
+| 44,971 / 36,352 | 476.80 | 368.92 | 347.72 | 442.89 |
+| 80,003 / 0 | 822.29 | 806.89 | 865.55 | 954.14 |
+| 88,555 / 79,872 | 509.85 | 461.04 | 612.26 | 638.60 |
+| Total prefill seconds | 248.53 | 300.47 | 268.41 | 218.25 |
+| Exact 96-token replies vs live | — | 0/5 | 1/5 | 0/5 |
+
+Layered used 12.2% less total prefill time in this run. The 80K prompt
+took 83.85 instead of 97.29 seconds and its follow-up took 13.60 instead
+of 17.03 seconds. The smaller follow-up regressed from 18.07 to 19.46
+seconds. Pipeline matched only the 36,419-token reply. In table order, the
+first differing output positions (one-based) were `49, 2, 2, 5, 21` for
+stream, `40, match, 21, 5, 67` for pipeline, and `49, 10, 81, 5, 67` for
+layered. Differences do not prove worse answers, but preclude claiming
+unchanged outputs. Both paired builds used 2, 6, 3, 12, 3 prefill grants
+versus 2, 10, 4, 21, 4 for live and stream. The first case differed even
+without a pair. Repeat the live worker against itself before attributing
+the differences to scheduling.
+
+Separate synthetic CLI runs used `--serial-prefill -c 8192 --bench-prefill
+4096 -n 1`. Every run returned `248046`. Only pipeline and layered cleared
+1,035.61 tokens/s among the candidates, but this single-chunk serial check
+does **not** exercise either paired schedule.
+
+| Build | Cold fill (s) | Warm tokens/s | Warm transfers |
+|---|---:|---:|---:|
+| Baseline CLI | 17.477 | 618.59 | 3,546 |
+| Stream | 17.665 | 645.41 | 4,948 |
+| Pipeline | 45.892 | 1,255.85 | 3,636 |
+| Layered | 8.984 | 1,383.38 | 3,659 |
+| Baseline CLI with profiling, run last | 8.641 | 1,439.75 | 3,543 |
+
+The profiled baseline's two warm upload intervals totaled 1,133.42 ms
+versus 384.02 ms for expert math. On cold fill those totals were 6,971.33
+and 347.42 ms. These are stream intervals, including possible stalls.
+The baseline timing varied substantially across the two runs; the serial
+scores are not evidence of a causal speedup from either paired schedule.
 
 ## GPU token match and prefill speed
 

@@ -1,0 +1,466 @@
+/* Exercise the real host cache with CPU memory standing in for CUDA buffers.
+ * The model uses tiny weight rows but the Flash Next layer and routing shape. */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+enum {
+    LAYERS = 24, EXPERTS = 512, TOP_K = 8, SLOTS = 7916,
+    TOTAL_SLOTS = SLOTS + 32, HOT = (TOTAL_SLOTS - EXPERTS) / (LAYERS - 1),
+    WIDTH = 32, BUNDLE = 3 * WIDTH * WIDTH / 32 * 18,
+    HEADER = 256, HEADROOM = 256 * 1024 * 1024, PROMPT = 4096,
+    EXTRA_PAIRS = (PROMPT * TOP_K - HOT * 96 - (EXPERTS - HOT) * 8) / 2
+};
+typedef struct { uint32_t expert, start, end, reserved; } Tile;
+typedef struct { uint32_t count, padding[3]; Tile tiles[4095]; } Tasks;
+typedef struct { uint8_t padding[208]; uint64_t offset; } Layer;
+
+extern void expert_cache_init(void *);
+extern unsigned expert_cache_begin_prefill(const Layer *, unsigned);
+extern void expert_cache_prefer_resident(void);
+extern unsigned expert_cache_next_prefill_wave(void);
+extern uint32_t *expert_cache_prepare_decode(const Layer *, unsigned);
+extern uint64_t g_expert_cache_misses;
+extern uint64_t g_expert_cache_budget_mb;
+extern uint8_t *g_exp_dma_base;
+extern uint64_t g_exp_bundle_bytes;
+extern uint32_t pf_installed;
+extern void expert_cpu_submit(void);
+extern void expert_cpu_finish(void);
+
+/* Link the same model configuration and transfer ABI used by the worker. */
+uint32_t g_cfg_nlayers = 2 * LAYERS, g_cfg_nexp = EXPERTS, g_cfg_topk = TOP_K;
+uint32_t g_cfg_hidden = WIDTH, g_cfg_moe_inter = WIDTH, g_cfg_flags = 1, g_pf_B, g_pf_start_pos;
+uint8_t g_dual_gpu = 1;
+void *g_d_slab, *g_stream, *g_d_pf_h, *g_d_pf_ple_emb;
+void *g_d_pf_moe_sorted_w, *g_d_pf_moe_tok_idx, *g_d_pf_qkv, *g_d_pf_router, *g_d_pf_x;
+static Tasks tasks;
+static uint32_t routed[TOP_K];
+Tasks *g_d_pf_moe_tasks = &tasks;
+uint32_t *g_d_exp_ids = routed;
+static uint32_t *gate_weights;
+static uint64_t calibration_ns = 1000000;
+static unsigned copy_stream, event_count, joins, ring_waits, tbl_waits, split_launches;
+static unsigned copy_records, stream_syncs_in_layer;
+static unsigned events[20];
+static unsigned event_kind[20]; /* 0=unused/legacy, 1=copy_bank0, 2=copy_bank1, 3=tbl_bank0, 4=tbl_bank1 */
+static const void *resident_table;
+static unsigned planes;
+static const uint8_t *sources[16];
+static unsigned issued;
+static unsigned bank_in_flight[2];
+static unsigned bank_recorded[2];
+static unsigned bank_issued[2];
+static const void *bank_tbl_src[2];
+static unsigned bank_tbl_in_flight[2];
+static unsigned next_copy_ev;
+static unsigned next_tbl_ev;
+static unsigned stream_test_active;
+static unsigned prev_stream_syncs;
+
+/* Only the clock is simulated: run the actual calibration, not a test flag. */
+uint64_t __wrap_sys_clock_ns(void) {
+    static uint64_t now;
+    return now += calibration_ns;
+}
+
+uint64_t cuda_free_bytes(void) { return HEADROOM + SLOTS * BUNDLE; }
+void *cuda_alloc(size_t bytes) {
+    void *buffer = calloc(1, bytes);
+    assert(buffer);
+    if (!gate_weights) gate_weights = buffer;
+    return buffer;
+}
+void cuda_dtoh_async(void *dst, const void *src, size_t bytes, void *stream) {
+    (void)stream;
+    memcpy(dst, src, bytes);
+}
+static const uint8_t *ring_base;
+
+void cuda_htod_async(void *dst, const void *src, size_t bytes, void *stream) {
+    if (stream == &copy_stream) {
+        if (planes++ % 4 == 0) {
+            const uint8_t *p = src;
+            /* Derive the exact DMA ring slot from the host staging address. */
+            if (!ring_base) {
+                ring_base = g_exp_dma_base + 4096 + 65536 + 65536 + 65536;
+            }
+            assert(p >= ring_base);
+            unsigned slot = (unsigned)((size_t)(p - ring_base) / BUNDLE);
+            assert(slot < 16);
+            if (sources[slot]) {
+                fprintf(stderr, "ERROR: ring slot %u overwritten while in flight\n", slot);
+                abort();
+            }
+            sources[slot] = p;
+            unsigned bank = slot / 8;
+            bank_in_flight[bank] = 1;
+            ++bank_issued[bank];
+            ++issued;
+        }
+    }
+    if (dst == &tasks) {
+        if (stream_test_active) {
+            /* Task table buffer must alternate while the previous table is in flight. */
+            if (resident_table == src) {
+                fprintf(stderr, "ERROR: task table buffer reused while in flight\n");
+                abort();
+            }
+        }
+        resident_table = src;
+    }
+    cuda_dtoh_async(dst, src, bytes, stream);
+}
+void cuda_host_register(void) {}
+void cuda_stream_sync(void *stream) {
+    assert(stream != &copy_stream);
+    resident_table = NULL;
+    memset(sources, 0, sizeof(sources));
+    bank_in_flight[0] = bank_in_flight[1] = 0;
+    bank_recorded[0] = bank_recorded[1] = 0;
+    bank_issued[0] = bank_issued[1] = 0;
+    bank_tbl_in_flight[0] = bank_tbl_in_flight[1] = 0;
+    bank_tbl_src[0] = bank_tbl_src[1] = NULL;
+    issued = planes = 0;
+    ++stream_syncs_in_layer;
+}
+void swap_device(void) { abort(); }
+void cuda_host_alloc(void) { abort(); }
+void cuda_htod(void) { abort(); }
+void *cuda_stream_create(void) { return &copy_stream; }
+void cuda_check_or_die(int code) { assert(code == 0); }
+int cuEventCreate(unsigned **event, unsigned flags) {
+    assert(flags == 2 && event_count < 20);
+    unsigned idx = event_count++;
+    if (idx >= 4 && idx < 6) {
+        event_kind[idx] = 1 + (next_copy_ev++); /* 1=copy_b0, 2=copy_b1 */
+    } else if (idx >= 6 && idx < 8) {
+        event_kind[idx] = 3 + (next_tbl_ev++);  /* 3=tbl_b0, 4=tbl_b1 */
+    }
+    *event = &events[idx];
+    return 0;
+}
+int cuEventRecord(unsigned *event, void *stream) {
+    unsigned idx = (unsigned)(event - events);
+    unsigned kind = event_kind[idx];
+    if (kind == 1 || kind == 2) {
+        unsigned bank = kind - 1;
+        assert(stream == &copy_stream);
+        assert(planes == issued * 4);
+        assert(bank_issued[bank] > 0 && bank_issued[bank] <= 8);
+        *event = issued;
+        bank_recorded[bank] = 1;
+        ++copy_records;
+        return 0;
+    }
+    if (kind == 3 || kind == 4) {
+        unsigned bank = kind - 3;
+        assert(stream == g_stream);
+        bank_tbl_src[bank] = resident_table;
+        bank_tbl_in_flight[bank] = 1;
+        *event = 1;
+        return 0;
+    }
+    assert(stream == &copy_stream && planes == issued * 4);
+    *event = issued;
+    return 0;
+}
+int cuEventSynchronize(unsigned *event) {
+    unsigned idx = (unsigned)(event - events);
+    unsigned kind = event_kind[idx];
+    if (kind == 1 || kind == 2) {
+        unsigned bank = kind - 1;
+        assert(bank_recorded[bank]);
+        for (unsigned i = bank * 8; i < bank * 8 + 8; ++i) sources[i] = NULL;
+        bank_in_flight[bank] = 0;
+        bank_recorded[bank] = 0;
+        bank_issued[bank] = 0;
+        ++ring_waits;
+        if (!bank_in_flight[0] && !bank_in_flight[1]) {
+            issued = planes = 0;
+        }
+        return 0;
+    }
+    if (kind == 3 || kind == 4) {
+        unsigned bank = kind - 3;
+        assert(bank_tbl_in_flight[bank]);
+        bank_tbl_in_flight[bank] = 0;
+        if (resident_table == bank_tbl_src[bank]) resident_table = NULL;
+        ++tbl_waits;
+        return 0;
+    }
+    assert(issued >= 16 && *event == issued - 15);
+    sources[issued % 16] = NULL;
+    ++ring_waits;
+    return 0;
+}
+int cuStreamWaitEvent(void *stream, unsigned *event, unsigned flags) {
+    unsigned idx = (unsigned)(event - events);
+    unsigned kind = event_kind[idx];
+    assert(stream == g_stream && !flags && issued && *event == issued);
+    if (kind == 1 || kind == 2) {
+        unsigned bank = kind - 1;
+        assert(bank_recorded[bank]);
+        assert(bank_in_flight[bank]);
+        /* WaitEvent orders g_stream behind copy_ev[bank]; DMA sources stay
+         * reserved in sources[] until the CPU synchronizes copy_ev[bank]. */
+        ++joins;
+        return 0;
+    }
+    memset(sources, 0, sizeof(sources));
+    issued = planes = 0;
+    ++joins;
+    return 0;
+}
+
+static void init_model(void) {
+    uint8_t *model = calloc(1, HEADER + LAYERS * EXPERTS * BUNDLE);
+    assert(model);
+    /* Fields from model_format.inc: flags, expert slab offset, bundle bytes. */
+    memcpy(model + 108, &g_cfg_flags, 4);
+    memcpy(model + 216, &(uint64_t){HEADER}, 8);
+    memcpy(model + 232, &(uint64_t){BUNDLE}, 8);
+    for (uint32_t key = 0; key < LAYERS * EXPERTS; ++key)
+        memcpy(model + HEADER + key * BUNDLE, &key, 4);
+    expert_cache_init(model);
+}
+
+static uint32_t slot_key(uint32_t slot) {
+    assert(slot < TOTAL_SLOTS);
+    return gate_weights[slot * WIDTH * WIDTH / sizeof(uint32_t)];
+}
+
+/* Like moe_bucket_tokens, each tile carries the end of the entire group. */
+static void make_tiles(unsigned hot_start, unsigned windows) {
+    unsigned start = 0;
+    tasks.count = 0;
+    for (unsigned id = 0; id < EXPERTS; ++id) {
+        unsigned rank = (id + EXPERTS - hot_start) % EXPERTS;
+        unsigned count = rank < HOT ? 96 : (rank < HOT + EXTRA_PAIRS ? 10 : 8);
+        unsigned end = start + count / windows;
+        for (unsigned pos = start; pos < end; pos += 32)
+            tasks.tiles[tasks.count++] = (Tile){id, pos, end, 0};
+        start = end;
+    }
+    g_pf_B = PROMPT / windows;
+    assert(start == g_pf_B * TOP_K);
+}
+
+static void run_layer(unsigned layer) {
+    Layer desc = {.offset = layer * EXPERTS * BUNDLE};
+    unsigned count = tasks.count;
+    uint32_t expected[PROMPT * TOP_K];
+    memset(expected, 0xff, sizeof(expected));
+    for (unsigned i = 0; i < count; ++i)
+        expected[tasks.tiles[i].start] = layer * EXPERTS + tasks.tiles[i].expert;
+    assert(expert_cache_begin_prefill(&desc, layer) == count);
+    expert_cpu_submit();
+    expert_cache_prefer_resident();
+    unsigned tiles, processed = 0;
+    while ((tiles = expert_cache_next_prefill_wave())) {
+        assert(tiles == tasks.count && processed + tiles <= count);
+        if (processed) ++split_launches;
+        processed += tiles;
+        for (unsigned i = 0; i < tiles; ++i) {
+            Tile tile = tasks.tiles[i];
+            assert(tile.start < g_pf_B * TOP_K);
+            assert(slot_key(tile.expert) == expected[tile.start]);
+            expected[tile.start] = UINT32_MAX;
+        }
+    }
+    assert(processed == count);
+    if (!stream_test_active) {
+        /* Every pending DMA copy must be joined onto g_stream (not dangling). */
+        assert(!bank_in_flight[0] || bank_recorded[0]);
+        assert(!bank_in_flight[1] || bank_recorded[1]);
+    }
+    expert_cpu_finish();
+}
+
+static uint64_t read_prompt(unsigned hot_start, unsigned windows) {
+    uint64_t before = g_expert_cache_misses;
+    for (unsigned window = 0; window < windows; ++window) {
+        for (unsigned layer = 0; layer < LAYERS; ++layer) {
+            make_tiles(hot_start, windows);
+            run_layer(layer);
+        }
+    }
+    return g_expert_cache_misses - before;
+}
+
+static uint64_t generate_token(unsigned start) {
+    uint64_t before = g_expert_cache_misses;
+    for (unsigned i = 0; i < TOP_K; ++i) routed[i] = (start + i) % EXPERTS;
+    for (unsigned layer = 0; layer < LAYERS; ++layer) {
+        Layer desc = {.offset = layer * EXPERTS * BUNDLE};
+        uint32_t *slots = expert_cache_prepare_decode(&desc, layer);
+        for (unsigned i = 0; i < TOP_K; ++i)
+            assert(slot_key(slots[i]) == layer * EXPERTS + routed[i]);
+    }
+    return g_expert_cache_misses - before;
+}
+
+static void test_warm_prompt_keeps_hot_decode_experts(unsigned windows) {
+    unsigned hot_start = EXPERTS - HOT;
+    assert(read_prompt(hot_start, windows) >= LAYERS * EXPERTS);
+    uint64_t warm = read_prompt(hot_start, windows);
+    uint64_t decode = generate_token(hot_start);
+    printf("%u window(s), warm prompt uploads: %lu, hot decode uploads: %lu\n",
+           windows, warm, decode);
+    fflush(stdout);
+    assert(warm <= windows * LAYERS * (EXPERTS - HOT));
+    assert(decode == 0);
+}
+
+static void test_cold_decode_promotes_experts(void) {
+    read_prompt(EXPERTS - HOT, 1);
+    /* The last layer's cold entries are still valid until displaced. */
+    uint64_t misses = generate_token(0);
+    assert(misses >= (LAYERS - 1) * TOP_K && misses <= LAYERS * TOP_K);
+    assert(generate_token(0) == 0);
+}
+
+static void test_short_followup_keeps_its_experts(void) {
+    read_prompt(EXPERTS - HOT, 1);
+    for (unsigned layer = 0; layer < LAYERS; ++layer) {
+        g_pf_B = 32;
+        tasks.count = TOP_K;
+        for (unsigned i = 0; i < TOP_K; ++i)
+            tasks.tiles[i] = (Tile){i, 32 * i, 32 * (i + 1), 0};
+        run_layer(layer);
+    }
+    assert(generate_token(0) == 0);
+}
+
+static void test_hot_set_can_change(void) {
+    read_prompt(EXPERTS - HOT, 1);
+    read_prompt(0, 1);
+    assert(generate_token(HOT - TOP_K) == 0);
+}
+
+static void test_stream_dependencies(void) {
+    stream_test_active = 1;
+
+    /* Cold layer: 512 misses batched at 8 experts/bank => 64 joins, 64 copy
+     * event records (not 512 per-expert records), and NO mid-layer g_stream sync. */
+    make_tiles(0, 1);
+    prev_stream_syncs = stream_syncs_in_layer;
+    run_layer(0);
+    assert(joins == 64 && copy_records == 64 && split_launches == 63);
+    assert(stream_syncs_in_layer == prev_stream_syncs + 1); /* only begin_prefill */
+    assert(event_count == 8); /* 4 overlap events + 2 copy + 2 table */
+
+    /* Warm layer: all 512 resident => zero copy joins, zero split launches. */
+    make_tiles(0, 1);
+    unsigned prev_joins = joins, prev_records = copy_records, prev_splits = split_launches;
+    run_layer(0);
+    assert(joins == prev_joins && copy_records == prev_records && split_launches == prev_splits);
+
+    /* Mixed layer: hot experts resident + cold experts missing => resident wave
+     * runs first with zero copy wait, then misses overlap in 8-expert batches. */
+    read_prompt(0, 1);
+    make_tiles(0, 1);
+    prev_joins = joins;
+    prev_records = copy_records;
+    prev_splits = split_launches;
+    prev_stream_syncs = stream_syncs_in_layer;
+    run_layer(0);
+    unsigned expected_miss_batches = ((EXPERTS - HOT) + 7) / 8;
+    assert(joins == prev_joins + expected_miss_batches);
+    assert(copy_records == prev_records + expected_miss_batches);
+    assert(split_launches == prev_splits + expected_miss_batches);
+    assert(stream_syncs_in_layer == prev_stream_syncs + 1);
+    assert(event_count == 8);
+
+    stream_test_active = 0;
+    printf("stream overlap OK: cold_batches=64 mixed_batches=%u tbl_waits=%u ring_waits=%u\n",
+           expected_miss_batches, tbl_waits, ring_waits);
+}
+
+/* A 4096-token prompt must cross the long-prompt line and split into
+ * overlap batches. Each batch owns only its own rows; the pitch the down
+ * kernel uses is still the full sorted-row count. */
+static void test_long_prompt_quantizes_each_row_once(void) {
+    stream_test_active = 1;
+    make_tiles(0, 1);
+    assert(g_pf_B == PROMPT);
+    assert(g_pf_B >= 1000);
+    uint32_t full = g_pf_B * TOP_K;
+    uint32_t pitch = (full + 31u) & ~31u;
+    Layer desc = {.offset = 0};
+    unsigned count = tasks.count;
+    assert(expert_cache_begin_prefill(&desc, 0) == count);
+    expert_cpu_submit();
+    expert_cache_prefer_resident();
+    unsigned tiles, waves = 0;
+    uint32_t rows = 0, widest = 0;
+    while ((tiles = expert_cache_next_prefill_wave())) {
+        uint32_t wave_rows = 0;
+        for (unsigned i = 0; i < tiles; ++i) {
+            uint32_t pos = tasks.tiles[i].start;
+            uint32_t end = tasks.tiles[i].end;
+            uint32_t stop = pos + 32u;
+            if (end < stop) stop = end;
+            assert(stop > pos && stop <= full);
+            wave_rows += stop - pos;
+        }
+        uint32_t wave_pitch = (wave_rows + 31u) & ~31u;
+        assert(wave_pitch != pitch);
+        assert(wave_rows < full);
+        if (wave_rows > widest) widest = wave_rows;
+        rows += wave_rows;
+        waves++;
+    }
+    expert_cpu_finish();
+    stream_test_active = 0;
+    assert(waves > 1);
+    assert(rows == full);
+    assert(widest * 8u < full);
+    printf("long prompt quant: waves=%u rows=%u widest=%u full=%u pitch=%u\n",
+           waves, rows, widest, full, pitch);
+}
+
+static void test_peer_cpu_completion(void) {
+    /* A fast CPU calibration and a small fixed cache select the rare queue. */
+    calibration_ns = 64;
+    g_expert_cache_budget_mb = 1;
+    init_model();
+    pf_installed = 1;
+    Layer desc = {0};
+    uint32_t index = 0;
+    float weight = 1, input[WIDTH] = {0}, output[WIDTH] = {1};
+    g_d_pf_moe_tok_idx = g_d_pf_router = &index;
+    g_d_pf_moe_sorted_w = &weight;
+    g_d_pf_x = input;
+    g_d_pf_qkv = output;
+    g_cfg_topk = g_pf_B = tasks.count = 1;
+    tasks.tiles[0] = (Tile){0, 0, 1, 0};
+    assert(expert_cache_begin_prefill(&desc, 0) == 1);
+    expert_cpu_submit();
+    assert(!expert_cache_next_prefill_wave());
+    alarm(5); /* A completion credited to device zero leaves device one blocked. */
+    expert_cpu_finish();
+    alarm(0);
+    assert(output[0] == 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    if (!strcmp(argv[1], "peer")) {
+        test_peer_cpu_completion();
+        return 0;
+    }
+    init_model();
+    if (!strcmp(argv[1], "single")) test_warm_prompt_keeps_hot_decode_experts(1);
+    else if (!strcmp(argv[1], "split")) test_warm_prompt_keeps_hot_decode_experts(2);
+    else if (!strcmp(argv[1], "spills")) test_cold_decode_promotes_experts();
+    else if (!strcmp(argv[1], "short")) test_short_followup_keeps_its_experts();
+    else if (!strcmp(argv[1], "rerank")) test_hot_set_can_change();
+    else if (!strcmp(argv[1], "stream")) test_stream_dependencies();
+    else if (!strcmp(argv[1], "long")) test_long_prompt_quantizes_each_row_once();
+    else return 2;
+    return 0;
+}

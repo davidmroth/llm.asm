@@ -149,7 +149,9 @@ half_to_float:
 expert_silu:
     sub     rsp, 8
     movss   [rsp], xmm0
-    xorps   xmm0, [rel signbit]
+    ; The scalar mask is not an aligned 16-byte XORPS operand.
+    movss   xmm1, [rel signbit]
+    xorps   xmm0, xmm1
     movss   xmm1, [rel neg80]
     maxss   xmm0, xmm1
     movss   xmm1, [rel pos80]

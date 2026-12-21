@@ -324,6 +324,28 @@ run_vec_add:
     jmp     dispatch_kernel
 
 ; ----------------------------------------------------------------------------
+; Helper: run_quant_q8_wave(rdi=d_x, rsi=d_xq, rdx=d_xmeta, rcx=tasks,
+;          r8d=full_rows, r9d=nb, r10d=tile_count)
+; Quantize only the rows named by the wave task table. full_rows is the
+; pitch basis (round up to 32), not the number of rows this wave owns.
+; ----------------------------------------------------------------------------
+run_quant_q8_wave:
+    mov     [rel g_kargs + 0], rdi
+    mov     [rel g_kargs + 8], rsi
+    mov     [rel g_kargs + 16], rdx
+    mov     [rel g_kargs + 24], rcx
+    mov     [rel g_kargs + 32], r8d
+    mov     [rel g_kargs + 40], r9d
+    lea     esi, [r9 + 3]
+    shr     esi, 2
+    mov     edx, r10d
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 6
+    mov     rdi, [rel fn_quant_q8_wave]
+    jmp     dispatch_kernel
+
+; ----------------------------------------------------------------------------
 ; Helper: run_quant_q8_bm(rdi=d_x, rsi=d_xq, rdx=d_xmeta, ecx=B_rows, r8d=nb)
 ; Convert row-major input to block-major Q8_0 for batched prefill.
 ; ----------------------------------------------------------------------------

@@ -207,6 +207,7 @@ pub struct DashboardView {
     pub context_label: Option<String>,
     pub trends: [TrendCard; 4],
     pub gpu: SummaryCard,
+    pub gpus: Vec<SummaryCard>,
     pub queue: SummaryCard,
     pub cache: SummaryCard,
     pub service: SummaryCard,
@@ -279,7 +280,7 @@ pub fn build<'a>(
     stats: &Value,
     queue: &Value,
     history: &'a VecDeque<Value>,
-    gpu: &Value,
+    devices: &[Value],
     query: PageQuery,
 ) -> (DashboardView, Vec<&'a Value>) {
     const PAGE_SIZE: usize = 12;
@@ -297,6 +298,7 @@ pub fn build<'a>(
     let requests = build_requests(&samples, context_limit, indices);
     let rows = indices.iter().rev().map(|&i| &history[i]).collect();
     let context_label = context_limit.map(|c| format!("{}k ctx", c / 1024));
+    let gpus: Vec<_> = devices.iter().map(build_gpu_card).collect();
     (
         DashboardView {
             page,
@@ -307,7 +309,11 @@ pub fn build<'a>(
             context_limit,
             context_label,
             trends: build_trends(&samples, stats),
-            gpu: build_gpu_card(gpu),
+            gpu: gpus
+                .first()
+                .cloned()
+                .unwrap_or_else(|| build_gpu_card(&Value::Null)),
+            gpus,
             queue: build_queue_card(queue, stats),
             cache: build_cache_card(stats, &samples),
             service: build_service_card(stats),
@@ -601,7 +607,7 @@ fn build_gpu_card(gpu: &Value) -> SummaryCard {
             tone: Tone::Neutral,
             primary_pct: None,
             primary_display: "—".into(),
-            primary_label: "Compute utilization",
+            primary_label: "GPU active time",
             primary_raw: note.clone(),
             segments: None,
             metrics: vec![],
@@ -617,19 +623,28 @@ fn build_gpu_card(gpu: &Value) -> SummaryCard {
     SummaryCard {
         icon: "cpu",
         title: name.to_owned(),
-        badge: Some("Live GPU".into()),
+        badge: gpu["index"].as_u64().map(|index| format!("GPU {index}")),
         tone,
         primary_pct: load,
         primary_display: load.map_or_else(|| "—".into(), |p| fmt_pct(p, 0)),
-        primary_label: "Compute utilization",
+        primary_label: "GPU active time",
         primary_raw: load.map_or_else(
             || "Utilization unavailable".into(),
-            |p| format!("{p:.0}% SM active"),
+            |p| format!("A kernel ran for {p:.0}% of the sample interval. This is not percent of peak compute."),
         ),
         segments: None,
         metrics,
         empty_note: None,
     }
+}
+
+#[test]
+fn gpu_activity_is_labeled_by_physical_device_not_list_position() {
+    let card = build_gpu_card(&serde_json::json!({"index": 3, "name": "RTX", "load": 25}));
+    assert_eq!(card.badge.as_deref(), Some("GPU 3"));
+    assert_eq!(card.primary_display, "25%");
+    assert_eq!(card.primary_label, "GPU active time");
+    assert_eq!(card.metrics[0].display, "—");
 }
 
 fn build_gpu_metrics(gpu: &Value) -> Vec<BarMetric> {

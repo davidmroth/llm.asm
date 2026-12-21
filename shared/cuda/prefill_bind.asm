@@ -14,6 +14,7 @@ extern pthread_cond_wait
 extern pthread_cond_broadcast
 extern pthread_self
 extern cuda_stream_sync
+extern cuEventSynchronize
 %ifdef MODEL_DUAL_GPU
 extern swap_device
 %endif
@@ -53,6 +54,7 @@ global prefill_bind_leave
 global prefill_bind_drop
 global prefill_bind_take
 global prefill_yield_sync
+global prefill_yield_event
 global prefill_note_swap
 global prefill_window_publish
 global prefill_window_wait
@@ -162,6 +164,37 @@ prefill_yield_sync:
 .plain:
     mov     rdi, r12
     call    cuda_stream_sync
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; int prefill_yield_event(CUevent event)
+; Drops pf_mutex while waiting for a CUDA event so the peer GPU thread can
+; launch work concurrently during layered or pipelined prefill.
+prefill_yield_event:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     r12, rdi
+    cmp     byte [rel g_pf_pipeline], 0
+    je      .plain
+    call    pthread_self wrt ..plt
+    cmp     rax, [rel pf_owner]
+    jne     .plain
+    mov     ebx, [rel pf_installed]
+    call    prefill_bind_drop
+    mov     rdi, r12
+    call    cuEventSynchronize wrt ..plt
+    mov     [rsp], eax
+    mov     edi, ebx
+    call    prefill_bind_take
+    mov     eax, [rsp]
+    jmp     .out
+.plain:
+    mov     rdi, r12
+    call    cuEventSynchronize wrt ..plt
 .out:
     add     rsp, 8
     pop     r12

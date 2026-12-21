@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
@@ -546,10 +546,39 @@ pub trait Backend: Send + 'static {
     fn recover(&mut self) -> impl Future<Output = std::io::Result<()>> + Send;
 }
 
+/// Result of advancing one slot by a single continuous-batching iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchSlotOutcome {
+    Running,
+    NeedsCorrection,
+    Finished,
+    Cancelled,
+}
+
+/// Multi-slot backend interface for iteration-level continuous batching.
+pub trait BatchBackend: Send + 'static {
+    fn max_batch(&self) -> usize;
+    fn exited(&mut self) -> impl Future<Output = std::io::Error> + Send {
+        std::future::pending()
+    }
+    fn admit(
+        &mut self,
+        slot: usize,
+        job: &mut Job,
+    ) -> impl Future<Output = std::io::Result<()>> + Send;
+    fn step(
+        &mut self,
+        slots: &mut [(usize, &mut Job)],
+    ) -> impl Future<Output = std::io::Result<Vec<(usize, BatchSlotOutcome)>>> + Send;
+    fn drop_slot(&mut self, slot: usize) -> impl Future<Output = std::io::Result<()>> + Send;
+    fn recover(&mut self) -> impl Future<Output = std::io::Result<()>> + Send;
+}
+
 #[derive(Clone)]
 struct Entry {
     id: u64,
     queued: Instant,
+    queued_at_s: u64,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -581,6 +610,8 @@ struct State {
     bytes: usize,
     #[serde(skip)]
     active: Option<Entry>,
+    #[serde(skip)]
+    active_slots: Vec<Entry>,
     next: u64,
     finished: u64,
     succeeded: u64,
@@ -616,10 +647,12 @@ pub struct Queue {
     pub ready: AtomicBool,
     capacity: usize,
     memory: usize,
+    max_batch: usize,
 }
 
 pub struct Ticket {
     pub id: u64,
+    pub queued_at_s: u64,
     pub rx: mpsc::Receiver<Event>,
     queue: Arc<Queue>,
 }
@@ -634,6 +667,15 @@ impl Queue {
     pub fn open(
         capacity: usize,
         memory: usize,
+        path: &std::path::Path,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::open_with_max_batch(capacity, memory, 1, path)
+    }
+
+    pub fn open_with_max_batch(
+        capacity: usize,
+        memory: usize,
+        max_batch: usize,
         path: &std::path::Path,
     ) -> std::io::Result<Arc<Self>> {
         use rusqlite::OptionalExtension;
@@ -655,18 +697,23 @@ impl Queue {
             .transpose()?
             .unwrap_or_default();
         state.db = Some(db);
-        let queue = Self::new(capacity, memory);
+        let queue = Self::with_max_batch(capacity, memory, max_batch);
         *queue.state.lock().unwrap() = state;
         Ok(queue)
     }
 
     pub fn new(capacity: usize, memory: usize) -> Arc<Self> {
+        Self::with_max_batch(capacity, memory, 1)
+    }
+
+    pub fn with_max_batch(capacity: usize, memory: usize, max_batch: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
             wake: Notify::new(),
             ready: AtomicBool::new(true),
             capacity,
             memory,
+            max_batch: max_batch.max(1),
         })
     }
 
@@ -709,9 +756,14 @@ impl Queue {
         s.next += 1;
         let id = s.next;
         let (tx, rx) = mpsc::channel(256);
+        let queued_at_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let entry = Entry {
             id,
             queued: Instant::now(),
+            queued_at_s,
             cancelled: Arc::default(),
         };
         let budget = thinking.map_or(0, |effort| effort.reasoning_budget(limit));
@@ -750,6 +802,7 @@ impl Queue {
         self.wake.notify_one();
         Some(Ticket {
             id,
+            queued_at_s,
             rx,
             queue: self.clone(),
         })
@@ -765,6 +818,10 @@ impl Queue {
             if a.cancelled.swap(true, Ordering::Relaxed) {
                 return false;
             }
+        } else if let Some(a) = s.active_slots.iter().find(|a| a.id == id) {
+            if a.cancelled.swap(true, Ordering::Relaxed) {
+                return false;
+            }
         } else {
             return false;
         }
@@ -775,7 +832,12 @@ impl Queue {
 
     pub fn status(&self, id: u64) -> Option<serde_json::Value> {
         let s = self.state.lock().unwrap();
-        if let Some(a) = s.active.as_ref().filter(|a| a.id == id) {
+        if let Some(a) = s
+            .active
+            .as_ref()
+            .filter(|a| a.id == id)
+            .or_else(|| s.active_slots.iter().find(|a| a.id == id))
+        {
             return Some(
                 serde_json::json!({"id":id, "status":if a.cancelled.load(Ordering::Relaxed) {"cancelling"} else {"running"}}),
             );
@@ -802,8 +864,10 @@ impl Queue {
 
     pub fn stats(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap();
+        let active_count = s.active_slots.len() + usize::from(s.active.is_some());
         serde_json::json!({
-            "pending":s.pending.len(), "queued_bytes":s.bytes, "busy":s.active.is_some(),
+            "pending":s.pending.len(), "queued_bytes":s.bytes, "busy":active_count > 0,
+            "active_count":active_count, "max_batch":self.max_batch,
             "oldest_wait_seconds":s.pending.front().map_or(0, |j| j.entry.queued.elapsed().as_secs()),
             "finished":s.finished, "succeeded_total":s.succeeded,
             "interrupted_total":s.interrupted, "cancelled":s.cancelled, "worker_restarts":s.restarts,
@@ -820,8 +884,15 @@ impl Queue {
 
     pub fn snapshot(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap();
+        let mut active_ids: Vec<u64> = s.active_slots.iter().map(|a| a.id).collect();
+        if let Some(a) = &s.active {
+            active_ids.insert(0, a.id);
+        }
         serde_json::json!({
-            "active":s.active.as_ref().map(|a|a.id),
+            "active":active_ids.first().copied(),
+            "active_count":active_ids.len(),
+            "active_ids":active_ids,
+            "max_batch":self.max_batch,
             "pending":s.pending.len(),
             "capacity":self.capacity,
             "ids":s.pending.iter().map(|j|j.entry.id).collect::<Vec<_>>(),
@@ -839,6 +910,84 @@ impl Queue {
         Some(job)
     }
 
+    fn take_for_slot(&self) -> Option<Job> {
+        let mut s = self.state.lock().unwrap();
+        let job = s.pending.pop_front()?;
+        s.bytes -= job.queued_bytes;
+        s.active_slots.push(job.entry.clone());
+        Some(job)
+    }
+
+    fn record_completion(&self, job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
+        let t = &job.telemetry;
+        {
+            let mut s = self.state.lock().unwrap();
+            if single {
+                s.active = None;
+            } else {
+                s.active_slots.retain(|a| a.id != job.entry.id);
+            }
+            for report in &job.anchor_reports {
+                s.comparison.get_or_insert_default().record(report);
+            }
+            s.finished += 1;
+            s.queue_ms += queue_ms;
+            s.worker_ms += worker_ms;
+            s.prefill_us += t.prefill_us;
+            s.decode_us += t.decode_us;
+            s.prompt += u64::from(t.prompt);
+            s.generated += u64::from(t.generated);
+            s.cached += u64::from(t.cached);
+            s.extra_prefill += u64::from(t.prefill.saturating_sub(t.prompt.saturating_sub(t.cached)));
+            s.hits += u64::from(t.cached > 0);
+            s.errors += u64::from(result.is_err() || t.failed);
+            s.calls += t.calls;
+            s.tool_batches += u64::from(t.calls > 0);
+            s.tool_errors += u64::from(t.tool_error);
+            if s.history.len() == 1_000 {
+                s.history.pop_front();
+            }
+            let status = if result.is_err() || t.failed {
+                "error"
+            } else if t.complete {
+                s.succeeded += 1;
+                "ok"
+            } else if job.cancelled() {
+                "cancelled"
+            } else {
+                s.interrupted += 1;
+                "interrupted"
+            };
+            s.history.push_back(serde_json::json!({
+                "reasoning":t.effort.map(|effort| serde_json::json!({
+                    "effort":effort,"budget":t.budget,"tokens":t.reasoning_tokens,
+                    "output_tokens":t.output_tokens,"thinking_ms":t.thinking_time.as_millis(),
+                    "first_answer_ms":t.answer_ms,"exhausted":t.exhausted
+                })),
+                "conversation_id":job.conversation_id,
+                "queued_at_s":job.entry.queued_at_s,
+                "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
+                "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
+                "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
+            }));
+            s.corrections += u64::from(job.is_correction());
+            if let Some(ms) = t.first_ms {
+                s.first_ms += ms;
+                s.first_count += 1;
+            }
+            s.save();
+        }
+        eprintln!(
+            "request={} queue_ms={queue_ms} worker_ms={worker_ms} first_output_ms={:?} prompt={} cached={} generated={} calls={}",
+            job.entry.id, t.first_ms, t.prompt, t.cached, t.generated, t.calls
+        );
+        if result.is_err() {
+            let _ = job.tx.try_send(Event::Error(502, "inference worker failed"));
+        } else if job.cancelled() {
+            let _ = job.tx.try_send(Event::Error(409, "request cancelled"));
+        }
+    }
+
     async fn restart(&self, backend: &mut impl Backend, error: std::io::Error) {
         self.ready.store(false, Ordering::Relaxed);
         eprintln!("worker error: {error}");
@@ -850,6 +999,68 @@ impl Queue {
         s.restarts += 1;
         s.save();
         self.ready.store(true, Ordering::Relaxed);
+    }
+
+    async fn restart_batch(&self, backend: &mut impl BatchBackend, error: std::io::Error) {
+        self.ready.store(false, Ordering::Relaxed);
+        eprintln!("batch worker error: {error}");
+        while let Err(e) = backend.recover().await {
+            eprintln!("batch worker restart failed: {e}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.restarts += 1;
+        s.save();
+        self.ready.store(true, Ordering::Relaxed);
+    }
+
+    /// Free a slot this scheduler still owns.
+    ///
+    /// `SlotEmpty` means the slot is already free, so a later acquire cannot
+    /// observe it as busy. Any other release failure leaves the allocator
+    /// unusable until the caller rebuilds it after the worker restarts.
+    fn release_owned_slot(
+        allocator: &mut crate::batch::SlotAllocator,
+        slot: usize,
+    ) -> std::io::Result<()> {
+        match allocator.release(slot) {
+            Ok(()) => Ok(()),
+            Err(crate::batch::BatchError::SlotEmpty(_)) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn retire_batch_slot(
+        &self,
+        slot: usize,
+        job: Job,
+        started: Instant,
+        queue_ms: u64,
+        allocator: &mut crate::batch::SlotAllocator,
+        result: &std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let released = Self::release_owned_slot(allocator, slot);
+        let worker_ms = started.elapsed().as_millis() as u64;
+        self.record_completion(job, result, queue_ms, worker_ms, false);
+        released
+    }
+
+    fn fail_all_active_slots(
+        &self,
+        active: &mut Vec<ActiveBatchSlot>,
+        allocator: &mut crate::batch::SlotAllocator,
+        message: &'static str,
+    ) {
+        for entry in active.drain(..) {
+            let _ = self.retire_batch_slot(
+                entry.slot,
+                entry.job,
+                entry.started,
+                entry.queue_ms,
+                allocator,
+                &Err(std::io::Error::other(message)),
+            );
+        }
     }
 
     pub async fn run(self: Arc<Self>, mut backend: impl Backend) {
@@ -868,72 +1079,534 @@ impl Queue {
             }
             let queue_ms = start.duration_since(job.entry.queued).as_millis() as u64;
             let worker_ms = start.elapsed().as_millis() as u64;
-            let t = &job.telemetry;
-            {
-                let mut s = self.state.lock().unwrap();
-                s.active = None;
-                for report in &job.anchor_reports {
-                    s.comparison.get_or_insert_default().record(report);
-                }
-                s.finished += 1;
-                s.queue_ms += queue_ms;
-                s.worker_ms += worker_ms;
-                s.prefill_us += t.prefill_us;
-                s.decode_us += t.decode_us;
-                s.prompt += u64::from(t.prompt);
-                s.generated += u64::from(t.generated);
-                s.cached += u64::from(t.cached);
-                s.extra_prefill += u64::from(t.prefill.saturating_sub(t.prompt.saturating_sub(t.cached)));
-                s.hits += u64::from(t.cached > 0);
-                s.errors += u64::from(result.is_err() || t.failed);
-                s.calls += t.calls;
-                s.tool_batches += u64::from(t.calls > 0);
-                s.tool_errors += u64::from(t.tool_error);
-                if s.history.len() == 1_000 {
-                    s.history.pop_front();
-                }
-                let status = if result.is_err() || t.failed {
-                    "error"
-                } else if t.complete {
-                    s.succeeded += 1;
-                    "ok"
-                } else if job.cancelled() {
-                    "cancelled"
-                } else {
-                    s.interrupted += 1;
-                    "interrupted"
-                };
-                s.history.push_back(serde_json::json!({
-                    "reasoning":t.effort.map(|effort| serde_json::json!({
-                        "effort":effort,"budget":t.budget,"tokens":t.reasoning_tokens,
-                        "output_tokens":t.output_tokens,"thinking_ms":t.thinking_time.as_millis(),
-                        "first_answer_ms":t.answer_ms,"exhausted":t.exhausted
-                    })),
-                    "conversation_id":job.conversation_id,
-                    "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
-                    "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
-                    "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
-                }));
-                s.corrections += u64::from(job.is_correction());
-                if let Some(ms) = t.first_ms {
-                    s.first_ms += ms;
-                    s.first_count += 1;
-                }
-                s.save();
-            }
-            eprintln!(
-                "request={} queue_ms={queue_ms} worker_ms={worker_ms} first_output_ms={:?} prompt={} cached={} generated={} calls={}",
-                job.entry.id, t.first_ms, t.prompt, t.cached, t.generated, t.calls
-            );
-            if let Err(e) = result {
-                let _ = job
-                    .tx
-                    .try_send(Event::Error(502, "inference worker failed"));
-                drop(job);
+            let failed = result.is_err();
+            self.record_completion(job, &result, queue_ms, worker_ms, true);
+            if failed && let Err(e) = result {
                 self.restart(&mut backend, e).await;
-            } else if job.cancelled() {
-                let _ = job.tx.try_send(Event::Error(409, "request cancelled"));
             }
         }
+    }
+
+    /// Iteration-level continuous batching loop.
+    ///
+    /// Every iteration prunes cancelled slots, admits pending requests into all
+    /// free slots up to `min(self.max_batch, backend.max_batch())`, advances all
+    /// active slots together in one `step`, and immediately frees completed or
+    /// cancelled slots so waiting requests do not stall behind long replies.
+    pub async fn run_batched(self: Arc<Self>, mut backend: impl BatchBackend) {
+        let effective_max = self.max_batch.min(backend.max_batch()).max(1);
+        let fresh_allocator = || {
+            crate::batch::SlotAllocator::new(effective_max)
+                .expect("effective batch size is bounded")
+        };
+        let mut allocator = fresh_allocator();
+        let mut active: Vec<ActiveBatchSlot> = Vec::with_capacity(effective_max);
+
+        loop {
+            // 1. Prune cancelled slots before stepping so GPU work is not wasted.
+            // A failed GPU drop keeps the slot occupied until the worker restarts.
+            let mut drop_error: Option<std::io::Error> = None;
+            let mut idx = 0;
+            while idx < active.len() {
+                if active[idx].job.cancelled() {
+                    let slot = active[idx].slot;
+                    if let Err(err) = backend.drop_slot(slot).await {
+                        drop_error = Some(err);
+                        break;
+                    }
+                    let entry = active.swap_remove(idx);
+                    if let Err(err) = self.retire_batch_slot(
+                        entry.slot,
+                        entry.job,
+                        entry.started,
+                        entry.queue_ms,
+                        &mut allocator,
+                        &Ok(()),
+                    ) {
+                        drop_error = Some(err);
+                        break;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            if let Some(err) = drop_error {
+                self.fail_all_active_slots(&mut active, &mut allocator, "batch worker restarting");
+                self.restart_batch(&mut backend, err).await;
+                allocator = fresh_allocator();
+                continue;
+            }
+
+            // 2. Admit pending requests into all free slots on this iteration.
+            let mut admit_error: Option<std::io::Error> = None;
+            while let Some(slot) = allocator.acquire() {
+                let Some(mut job) = self.take_for_slot() else {
+                    if let Err(err) = Self::release_owned_slot(&mut allocator, slot) {
+                        admit_error = Some(err);
+                    }
+                    break;
+                };
+                let started = Instant::now();
+                let queue_ms = started.duration_since(job.entry.queued).as_millis() as u64;
+                if job.cancelled() {
+                    if let Err(err) =
+                        self.retire_batch_slot(slot, job, started, queue_ms, &mut allocator, &Ok(()))
+                    {
+                        admit_error = Some(err);
+                        break;
+                    }
+                    continue;
+                }
+                match backend.admit(slot, &mut job).await {
+                    Ok(()) => active.push(ActiveBatchSlot {
+                        slot,
+                        job,
+                        started,
+                        queue_ms,
+                    }),
+                    Err(err) => {
+                        let copy = std::io::Error::new(err.kind(), err.to_string());
+                        let _ = self.retire_batch_slot(
+                            slot,
+                            job,
+                            started,
+                            queue_ms,
+                            &mut allocator,
+                            &Err(copy),
+                        );
+                        admit_error = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = admit_error {
+                self.fail_all_active_slots(&mut active, &mut allocator, "batch worker restarting");
+                self.restart_batch(&mut backend, err).await;
+                allocator = fresh_allocator();
+                continue;
+            }
+
+            // 3. Idle wait.
+            if active.is_empty() {
+                tokio::select! {
+                    error = backend.exited() => self.restart_batch(&mut backend, error).await,
+                    _ = self.wake.notified() => {}
+                }
+                continue;
+            }
+
+            // 4. Advance all active slots together in one step.
+            let step_result = {
+                let mut refs: Vec<(usize, &mut Job)> =
+                    active.iter_mut().map(|s| (s.slot, &mut s.job)).collect();
+                backend.step(&mut refs).await
+            };
+
+            let outcomes = match step_result {
+                Ok(outcomes) => outcomes,
+                Err(err) => {
+                    self.fail_all_active_slots(&mut active, &mut allocator, "batch step failed");
+                    self.restart_batch(&mut backend, err).await;
+                    allocator = fresh_allocator();
+                    continue;
+                }
+            };
+
+            // 5. Retire finished/cancelled slots and re-admit correction passes.
+            let mut fatal: Option<std::io::Error> = None;
+            for (slot, outcome) in outcomes {
+                let Some(pos) = active.iter().position(|entry| entry.slot == slot) else {
+                    continue;
+                };
+                match outcome {
+                    BatchSlotOutcome::Running => {}
+                    BatchSlotOutcome::NeedsCorrection => {
+                        if let Err(err) = backend.drop_slot(slot).await {
+                            fatal = Some(err);
+                            break;
+                        }
+                        if active[pos].job.cancelled() {
+                            let entry = active.swap_remove(pos);
+                            if let Err(err) = self.retire_batch_slot(
+                                slot,
+                                entry.job,
+                                entry.started,
+                                entry.queue_ms,
+                                &mut allocator,
+                                &Ok(()),
+                            ) {
+                                fatal = Some(err);
+                                break;
+                            }
+                        } else if let Err(err) = backend.admit(slot, &mut active[pos].job).await {
+                            fatal = Some(err);
+                            break;
+                        }
+                    }
+                    BatchSlotOutcome::Finished | BatchSlotOutcome::Cancelled => {
+                        if let Err(err) = backend.drop_slot(slot).await {
+                            // The step already finished this reply. Keep the slot
+                            // occupied so the next admit cannot reuse a GPU slot
+                            // the worker failed to clear. The restart below
+                            // rebuilds the allocator only after recovery.
+                            fatal = Some(err);
+                            break;
+                        }
+                        let entry = active.swap_remove(pos);
+                        if let Err(err) = self.retire_batch_slot(
+                            slot,
+                            entry.job,
+                            entry.started,
+                            entry.queue_ms,
+                            &mut allocator,
+                            &Ok(()),
+                        ) {
+                            fatal = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = fatal {
+                self.fail_all_active_slots(&mut active, &mut allocator, "batch worker restarting");
+                self.restart_batch(&mut backend, err).await;
+                allocator = fresh_allocator();
+            }
+        }
+    }
+}
+
+struct ActiveBatchSlot {
+    slot: usize,
+    job: Job,
+    started: Instant,
+    queue_ms: u64,
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct ScriptedBatch {
+        max_batch: usize,
+        admits: Arc<Mutex<Vec<(usize, u64)>>>,
+        steps: Arc<Mutex<Vec<Vec<(usize, u64)>>>>,
+        drops: Arc<Mutex<Vec<usize>>>,
+        remaining: Vec<u32>,
+        corrupt_once: Vec<bool>,
+        fail_on_step: Option<usize>,
+        fail_drop: Option<usize>,
+        step_index: usize,
+        recovers: Arc<AtomicUsize>,
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        cancel_after_step: Option<(usize, Arc<Queue>, u64)>,
+        gate: Option<Arc<Notify>>,
+    }
+
+    impl ScriptedBatch {
+        fn new(max_batch: usize) -> Self {
+            Self {
+                max_batch,
+                admits: Arc::default(),
+                steps: Arc::default(),
+                drops: Arc::default(),
+                remaining: vec![0; max_batch],
+                corrupt_once: vec![false; max_batch],
+                fail_on_step: None,
+                fail_drop: None,
+                step_index: 0,
+                recovers: Arc::default(),
+                trace: Arc::default(),
+                cancel_after_step: None,
+                gate: None,
+            }
+        }
+    }
+
+    impl BatchBackend for ScriptedBatch {
+        fn max_batch(&self) -> usize {
+            self.max_batch
+        }
+
+        async fn admit(&mut self, slot: usize, job: &mut Job) -> std::io::Result<()> {
+            self.trace.lock().unwrap().push("admit");
+            self.admits.lock().unwrap().push((slot, job.entry.id));
+            self.remaining[slot] = job.limit;
+            if job.input == b"corrupt" && !self.corrupt_once[slot] {
+                self.corrupt_once[slot] = true;
+                self.remaining[slot] = 1;
+            }
+            Ok(())
+        }
+
+        async fn step(
+            &mut self,
+            slots: &mut [(usize, &mut Job)],
+        ) -> std::io::Result<Vec<(usize, BatchSlotOutcome)>> {
+            self.step_index += 1;
+            if self.fail_on_step == Some(self.step_index) {
+                return Err(std::io::Error::other("simulated gpu fault"));
+            }
+            let ids: Vec<(usize, u64)> = slots.iter().map(|(s, j)| (*s, j.entry.id)).collect();
+            self.steps.lock().unwrap().push(ids);
+
+            if let Some(gate) = &self.gate {
+                gate.notify_waiters();
+                tokio::task::yield_now().await;
+            }
+
+            let mut outcomes = Vec::with_capacity(slots.len());
+            for (slot, job) in slots.iter_mut() {
+                if job.cancelled() {
+                    outcomes.push((*slot, BatchSlotOutcome::Cancelled));
+                    continue;
+                }
+                let rem = &mut self.remaining[*slot];
+                if *rem > 0 {
+                    *rem -= 1;
+                    let _ = job.emit(Event::Text(format!("t{}", job.entry.id))).await;
+                }
+                if *rem == 0 {
+                    if job.input == b"corrupt" && self.corrupt_once[*slot] {
+                        job.input = b"fixed".to_vec();
+                        outcomes.push((*slot, BatchSlotOutcome::NeedsCorrection));
+                    } else {
+                        let _ = job
+                            .emit(Event::Done {
+                                cached: 0,
+                                prompt: 2,
+                                generated: job.limit,
+                                length: false,
+                                timings: serde_json::json!({}),
+                            })
+                            .await;
+                        outcomes.push((*slot, BatchSlotOutcome::Finished));
+                    }
+                } else {
+                    outcomes.push((*slot, BatchSlotOutcome::Running));
+                }
+            }
+
+            if let Some((target_step, q, target_id)) = self.cancel_after_step.take() {
+                if target_step == self.step_index {
+                    q.cancel(target_id);
+                } else {
+                    self.cancel_after_step = Some((target_step, q, target_id));
+                }
+            }
+            Ok(outcomes)
+        }
+
+        async fn drop_slot(&mut self, slot: usize) -> std::io::Result<()> {
+            if self.fail_drop == Some(slot) {
+                self.fail_drop = None;
+                self.trace.lock().unwrap().push("drop-fail");
+                return Err(std::io::Error::other("slot cleanup failed"));
+            }
+            self.trace.lock().unwrap().push("drop");
+            self.drops.lock().unwrap().push(slot);
+            self.remaining[slot] = 0;
+            Ok(())
+        }
+
+        async fn recover(&mut self) -> std::io::Result<()> {
+            self.trace.lock().unwrap().push("recover");
+            self.recovers.fetch_add(1, Ordering::Relaxed);
+            self.remaining.fill(0);
+            Ok(())
+        }
+    }
+
+    async fn drain(mut ticket: Ticket) -> (Vec<String>, bool, Option<u16>) {
+        let mut texts = Vec::new();
+        let mut done = false;
+        let mut err = None;
+        while let Some(ev) = ticket.rx.recv().await {
+            match ev {
+                Event::Text(t) => texts.push(t),
+                Event::Done { .. } => {
+                    done = true;
+                    break;
+                }
+                Event::Error(code, _) => {
+                    err = Some(code);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (texts, done, err)
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_slots_interleave_steps() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let backend = ScriptedBatch::new(2);
+        let steps = backend.steps.clone();
+        let t1 = queue.submit(b"a".to_vec(), 2).unwrap();
+        let t2 = queue.submit(b"b".to_vec(), 2).unwrap();
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        let (r1, r2) = tokio::join!(drain(t1), drain(t2));
+        task.abort();
+
+        assert!(r1.1 && r2.1);
+        assert_eq!(r1.0, vec!["t1", "t1"]);
+        assert_eq!(r2.0, vec!["t2", "t2"]);
+        let recorded = steps.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "two 2-token jobs must finish in 2 steps");
+        assert_eq!(recorded[0], vec![(0, 1), (1, 2)]);
+        assert_eq!(recorded[1], vec![(0, 1), (1, 2)]);
+        let stats = queue.stats();
+        assert_eq!(stats["finished"], 2);
+        assert_eq!(stats["succeeded_total"], 2);
+        assert_eq!(stats["max_batch"], 2);
+    }
+
+    #[tokio::test]
+    async fn test_iteration_level_admission_reuses_completed_slot() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let backend = ScriptedBatch::new(2);
+        let steps = backend.steps.clone();
+        let t1 = queue.submit(b"short".to_vec(), 1).unwrap();
+        let t2 = queue.submit(b"long".to_vec(), 3).unwrap();
+        let t3 = queue.submit(b"next".to_vec(), 2).unwrap();
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        let (r1, r2, r3) = tokio::join!(drain(t1), drain(t2), drain(t3));
+        task.abort();
+
+        assert!(r1.1 && r2.1 && r3.1);
+        let recorded = steps.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].contains(&(0, 1)) && recorded[0].contains(&(1, 2)));
+        assert!(
+            recorded[1].contains(&(0, 3)) && recorded[1].contains(&(1, 2)),
+            "job 3 must enter slot 0 immediately after job 1 completes"
+        );
+        assert!(recorded[2].contains(&(0, 3)) && recorded[2].contains(&(1, 2)));
+    }
+
+    #[tokio::test]
+    async fn test_cancelling_one_slot_isolates_peer_slot() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let mut backend = ScriptedBatch::new(2);
+        let drops = backend.drops.clone();
+        let t1 = queue.submit(b"cancel-me".to_vec(), 4).unwrap();
+        let t2 = queue.submit(b"keep-me".to_vec(), 3).unwrap();
+        backend.cancel_after_step = Some((1, queue.clone(), t1.id));
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        let (r1, r2) = tokio::join!(drain(t1), drain(t2));
+        task.abort();
+
+        assert!(!r1.1);
+        assert_eq!(r1.2, Some(409));
+        assert!(r2.1);
+        assert_eq!(r2.0, vec!["t2", "t2", "t2"]);
+        assert!(drops.lock().unwrap().contains(&0));
+        let hist = queue.history();
+        assert_eq!(hist.len(), 2);
+        assert!(hist.iter().any(|h| h["id"] == 1 && h["status"] == "cancelled"));
+        assert!(hist.iter().any(|h| h["id"] == 2 && h["status"] == "ok"));
+    }
+
+    #[tokio::test]
+    async fn test_correction_pass_readmits_slot_without_blocking_peer() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let backend = ScriptedBatch::new(2);
+        let admits = backend.admits.clone();
+        let t1 = queue.submit(b"corrupt".to_vec(), 1).unwrap();
+        let t2 = queue.submit(b"normal".to_vec(), 2).unwrap();
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        let (r1, r2) = tokio::join!(drain(t1), drain(t2));
+        task.abort();
+
+        assert!(r1.1 && r2.1);
+        let admitted = admits.lock().unwrap();
+        let job1_admits = admitted.iter().filter(|(_, id)| *id == 1).count();
+        assert_eq!(job1_admits, 2, "correction pass must re-admit slot 0 once");
+        assert_eq!(r2.0, vec!["t2", "t2"]);
+    }
+
+    #[tokio::test]
+    async fn test_fatal_step_error_fails_active_slots_and_recovers() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let mut backend = ScriptedBatch::new(2);
+        backend.fail_on_step = Some(1);
+        let recovers = backend.recovers.clone();
+        let t1 = queue.submit(b"a".to_vec(), 2).unwrap();
+        let t2 = queue.submit(b"b".to_vec(), 2).unwrap();
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        let (r1, r2) = tokio::join!(drain(t1), drain(t2));
+        assert_eq!(r1.2, Some(502));
+        assert_eq!(r2.2, Some(502));
+
+        let t3 = queue.submit(b"after-recover".to_vec(), 1).unwrap();
+        let r3 = drain(t3).await;
+        task.abort();
+
+        assert!(r3.1, "queue must recover and serve new requests after fatal error");
+        assert_eq!(recovers.load(Ordering::Relaxed), 1);
+        assert_eq!(queue.stats()["worker_restarts"], 1);
+        assert_eq!(queue.stats()["failed_total"], 2);
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_tracks_active_slots() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let mut backend = ScriptedBatch::new(2);
+        let gate = Arc::new(Notify::new());
+        backend.gate = Some(gate.clone());
+        let t1 = queue.submit(b"a".to_vec(), 1).unwrap();
+        let t2 = queue.submit(b"b".to_vec(), 1).unwrap();
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        gate.notified().await;
+        let snap = queue.snapshot();
+        assert_eq!(snap["max_batch"], 2);
+        assert_eq!(snap["active_count"], 2);
+        assert_eq!(queue.stats()["busy"], true);
+        assert_eq!(queue.status(t1.id).unwrap()["status"], "running");
+        assert_eq!(queue.status(t2.id).unwrap()["status"], "running");
+
+        let _ = tokio::join!(drain(t1), drain(t2));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_failed_slot_cleanup_restarts_before_reuse() {
+        let queue = Queue::with_max_batch(8, 1024, 2);
+        let mut backend = ScriptedBatch::new(2);
+        backend.fail_drop = Some(0);
+        let trace = backend.trace.clone();
+        let recovers = backend.recovers.clone();
+        let short = queue.submit(b"short".to_vec(), 1).unwrap();
+        let peer = queue.submit(b"peer".to_vec(), 4).unwrap();
+        let task = tokio::spawn(queue.clone().run_batched(backend));
+
+        let peer_result = drain(peer).await;
+        assert_eq!(peer_result.2, Some(502));
+        assert_eq!(recovers.load(Ordering::Relaxed), 1);
+
+        let events = trace.lock().unwrap().clone();
+        let failed = events.iter().position(|event| *event == "drop-fail").unwrap();
+        let recovered = events.iter().position(|event| *event == "recover").unwrap();
+        assert!(recovered > failed);
+        assert!(
+            !events[failed + 1..recovered].contains(&"admit"),
+            "a failed cleanup must not admit another request onto that slot"
+        );
+
+        let next = queue.submit(b"after".to_vec(), 1).unwrap();
+        let next_result = drain(next).await;
+        task.abort();
+        let _ = drain(short).await;
+        assert!(next_result.1, "the rebuilt allocator must serve a request after recovery");
     }
 }

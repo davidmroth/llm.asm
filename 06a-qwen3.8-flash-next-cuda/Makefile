@@ -8,6 +8,32 @@ KERNELS     := $(SHARED_CUDA)/kernels
 AFLAGS      := -f elf64 -I$(SHARED)/ -I$(SHARED_CUDA)/ -I./
 LDFLAGS     := -dynamic-linker /lib64/ld-linux-x86-64.so.2 -z noexecstack -s --gc-sections
 
+# Keep experimental objects out of release builds, including incremental builds.
+OVERLAP     ?= 0
+ifneq ($(PREFILL),)
+ifneq ($(words $(PREFILL)),1)
+$(error Select a single PREFILL experiment)
+endif
+ifeq ($(filter stream pipeline layered,$(PREFILL)),)
+$(error PREFILL must be stream, pipeline or layered)
+endif
+BUILD := build/$(PREFILL)
+AFLAGS += -DPREFILL_$(PREFILL)
+ifeq ($(PREFILL),stream)
+OVERLAP := 1
+else
+AFLAGS += -DPREFILL_PAIR
+endif
+endif
+ifeq ($(OVERLAP),1)
+ifeq ($(PREFILL),)
+BUILD := build/overlap
+else ifneq ($(PREFILL),stream)
+BUILD := build/$(PREFILL)-overlap
+endif
+AFLAGS += -DSTREAM_OVERLAP
+endif
+
 ENGINE_PTX := \
 	$(KERNELS)/gemv_q4_0.ptx \
 	$(KERNELS)/gemm_q4_0_tc.ptx \
@@ -89,7 +115,7 @@ $(BUILD)/worker_memory_manager.o: AFLAGS += -DQWEN4_WORKER
 $(BUILD)/worker_memory_manager.o: $(SHARED_CUDA)/memory_manager.asm $(SHARED_CUDA)/vision_positions.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_dma.inc q2_gguf.inc $(ENGINE_HDRS) | $(BUILD)
+$(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_dma.inc $(SHARED_CUDA)/expert_stream.inc q2_gguf.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/expert_gem.o: $(SHARED_CUDA)/expert_gem.asm | $(BUILD)
@@ -107,7 +133,7 @@ $(BUILD)/prefill_bind.o: $(SHARED_CUDA)/prefill_bind.asm $(ENGINE_HDRS) | $(BUIL
 $(BUILD)/prefill_split.o: $(SHARED_CUDA)/prefill_split.asm | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/prefill_pipeline.o: $(SHARED_CUDA)/prefill_pipeline.asm $(ENGINE_HDRS) | $(BUILD)
+$(BUILD)/prefill_pipeline.o: $(SHARED_CUDA)/prefill_pipeline.asm $(SHARED_CUDA)/prefill_pair.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/prefill_dump.o: $(SHARED_CUDA)/prefill_dump.asm $(SHARED)/constants.inc | $(BUILD)
@@ -140,8 +166,31 @@ $(BUILD)/test_prefill_cpu.o: $(SHARED_CUDA)/test_prefill_cpu.asm $(SHARED_CUDA)/
 $(BUILD)/test_prefill_cpu: $(BUILD)/test_prefill_cpu.o $(BUILD)/expert_gem.o $(BUILD)/expert_partition.o $(BUILD)/prefill_split.o
 	$(LD) -z noexecstack $^ -o $@
 
-test-cpu: $(BUILD)/test_prefill_cpu
-	python3 $(SHARED_CUDA)/test_prefill_cpu.py $<
+$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/syscalls.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_clock_ns $^ -pthread -o $@
+
+ifneq ($(filter pipeline layered,$(PREFILL)),)
+$(BUILD)/test_prefill_pair: $(SHARED_CUDA)/test_prefill_pair.c $(BUILD)/prefill_pipeline.o $(BUILD)/prefill_split.o $(BUILD)/prefill_bind.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack $^ -pthread -o $@
+
+test-cpu: $(BUILD)/test_prefill_pair
+endif
+
+test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_expert_cache
+	python3 $(SHARED_CUDA)/test_prefill_cpu.py $(BUILD)/test_prefill_cpu
+	$(BUILD)/test_expert_cache single
+	$(BUILD)/test_expert_cache split
+	$(BUILD)/test_expert_cache spills
+	$(BUILD)/test_expert_cache short
+	$(BUILD)/test_expert_cache rerank
+	$(BUILD)/test_expert_cache peer
+ifeq ($(OVERLAP),1)
+	$(BUILD)/test_expert_cache stream
+	$(BUILD)/test_expert_cache long
+endif
+ifneq ($(filter pipeline layered,$(PREFILL)),)
+	$(BUILD)/test_prefill_pair $(PREFILL)
+endif
 
 $(VISION_TARGET): $(BUILD)/syscalls.o $(BUILD)/cuda_driver.o $(BUILD)/vision.o
 	$(LD) $(LDFLAGS) $^ -lcuda -o $@

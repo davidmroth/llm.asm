@@ -867,14 +867,18 @@ pf_run_moe_and_shared:
     mov     r9d, 10
     call    dispatch_kernel
 
+    ; This wave wrote a subset of the sorted rows. Convert those rows only.
+    ; The full prompt length stays the pitch so down reads the same slots.
     mov     rdi, [rel g_d_pf_moe_act]
     mov     rsi, [rel g_d_pf_moe_xq]
     mov     rdx, [rel g_d_pf_moe_xmeta]
-    mov     ecx, [rel g_pf_B]
-    imul    ecx, [rel g_cfg_topk]
-    mov     r8d, [rel g_cfg_moe_inter]
-    shr     r8d, 5
-    call    run_quant_q8_bm
+    mov     rcx, [rel g_d_pf_moe_tasks]
+    mov     r8d, [rel g_pf_B]
+    imul    r8d, [rel g_cfg_topk]
+    mov     r9d, [rel g_cfg_moe_inter]
+    shr     r9d, 5
+    mov     r10d, ebx
+    call    run_quant_q8_wave
     call    .launch_pf_dn_wave
     mark    expert_math
     jmp     .pf_fused_wave
@@ -1025,7 +1029,17 @@ qwen4_prefill_chunk:
     call    sys_clock_ns
     mov     [rel pf_start], rax
 .stage_input:
+    mov     rdi, [rsp]
+    call    prefill_stage_inputs
+    jmp     prefill_start_layers
 
+; Stage in chronological order: the PLE lookup advances the token history.
+; The caller installs B, start, and both destination pointers.
+global prefill_stage_inputs
+prefill_stage_inputs:
+    push    rbx
+    sub     rsp, 32
+    mov     [rsp], rdi
     ; 1. Stage host FP32 embeddings + PLE embeddings for b = 0..B-1
     xor     ebx, ebx            ; b = 0
 .stage_lp:
@@ -1091,6 +1105,11 @@ qwen4_prefill_chunk:
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     mark upload
+    add     rsp, 32
+    pop     rbx
+    ret
+
+prefill_start_layers:
 %ifdef MODEL_DUAL_GPU
     extern prefill_run_windows
     extern prefill_dump_residual
@@ -1103,6 +1122,11 @@ qwen4_prefill_chunk:
     cmp     byte [rel g_dual_gpu], 0
     je      .serial_layers
     cmp     byte [rel g_pf_force_serial], 0
+    jne     .serial_layers
+    ; Splitting a host-backed chunk makes both windows upload the same
+    ; overflow experts. Let the full chunk share one upload and one ranking.
+    extern g_exp_gpu_keep
+    cmp     dword [rel g_exp_gpu_keep], 0
     jne     .serial_layers
     cmp     dword [rel g_pf_B], 64
     jb      .serial_layers

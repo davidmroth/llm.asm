@@ -121,6 +121,117 @@ QR_DONE:
 }
 
 // ----------------------------------------------------------------------------
+// quantize_q8_0_wave
+//    Same per-row Q8 layout as quantize_q8_0_blockmajor, but only the rows
+//    belonging to this wave's tasks. Pitch stays round_up(full_rows, 32) so
+//    moe_down_grouped_tc still finds token `pos` at block * pitch + pos.
+//    Each task owns [pos, min(end, pos + 32)), matching the 32-token tile.
+//    gridDim = (ceil(nb / warps), tile_count), blockDim = (32, warps)
+// ----------------------------------------------------------------------------
+.visible .entry quantize_q8_0_wave(
+    .param .u64 p_x,
+    .param .u64 p_xq,
+    .param .u64 p_xmeta,
+    .param .u64 p_tasks,
+    .param .u32 p_rows,
+    .param .u32 p_nb
+)
+{
+    .reg .pred %p<4>;
+    .reg .u32  %lane, %blk, %tok, %rows, %nb, %pitch, %pos, %end, %limit, %ntiles, %tile, %eid, %rsv, %packed_lane;
+    .reg .s32  %q, %qsum, %qtmp;
+    .reg .u64  %px, %pxq, %pxm, %ptasks, %blk_idx, %off64, %addr;
+    .reg .f32  %xf, %amax, %tmp, %sx, %inv_sx, %ax, %qsumf, %xbias;
+
+    ld.param.u64 %px,     [p_x];
+    ld.param.u64 %pxq,    [p_xq];
+    ld.param.u64 %pxm,    [p_xmeta];
+    ld.param.u64 %ptasks, [p_tasks];
+    ld.param.u32 %rows,   [p_rows];
+    ld.param.u32 %nb,     [p_nb];
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %qtmp, %ntid.y;
+    mov.u32 %q, %tid.y;
+    mov.u32 %blk, %ctaid.x;
+    mad.lo.u32 %blk, %blk, %qtmp, %q;
+    setp.ge.u32 %p0, %blk, %nb;
+    @%p0 bra QW_DONE;
+
+    ld.global.u32 %ntiles, [%ptasks];
+    mov.u32 %tile, %ctaid.y;
+    setp.ge.u32 %p0, %tile, %ntiles;
+    @%p0 bra QW_DONE;
+    mad.wide.u32 %addr, %tile, 16, %ptasks;
+    ld.global.v4.u32 {%eid, %pos, %end, %rsv}, [%addr+16];
+    add.u32 %limit, %pos, 32;
+    add.u32 %pitch, %rows, 31;
+    and.b32 %pitch, %pitch, 0xffffffe0;
+    mov.u32 %tok, %pos;
+
+QW_TOK:
+    setp.ge.u32 %p0, %tok, %end;
+    @%p0 bra QW_DONE;
+    setp.ge.u32 %p0, %tok, %limit;
+    @%p0 bra QW_DONE;
+    setp.ge.u32 %p0, %tok, %rows;
+    @%p0 bra QW_DONE;
+
+    mul.wide.u32 %blk_idx, %tok, %nb;
+    cvt.u64.u32 %off64, %blk;
+    add.u64 %blk_idx, %blk_idx, %off64;
+    shl.b64 %off64, %blk_idx, 5;
+    cvt.u64.u32 %addr, %lane;
+    add.u64 %off64, %off64, %addr;
+    shl.b64 %addr, %off64, 2;
+    add.u64 %addr, %px, %addr;
+    ld.global.f32 %xf, [%addr];
+
+    abs.f32 %amax, %xf;
+    mov.b32 %qtmp, %amax;
+    redux.sync.max.u32 %qtmp, %qtmp, 0xffffffff;
+    mov.b32 %amax, %qtmp;
+
+    div.rn.f32 %sx, %amax, 0f42FE0000;
+    setp.gt.f32 %p1, %amax, 0f00000000;
+    div.rn.f32 %inv_sx, 0f42FE0000, %amax;
+    selp.f32 %inv_sx, %inv_sx, 0f00000000, %p1;
+
+    mul.rn.f32 %ax, %xf, %inv_sx;
+    cvt.rni.s32.f32 %q, %ax;
+
+    mul.wide.u32 %blk_idx, %blk, %pitch;
+    cvt.u64.u32 %off64, %tok;
+    add.u64 %blk_idx, %blk_idx, %off64;
+    shl.b64 %off64, %blk_idx, 5;
+    shr.u32 %packed_lane, %lane, 1;
+    bfi.b32 %packed_lane, %lane, %packed_lane, 2, 1;
+    lop3.b32 %packed_lane, 24, %lane, %packed_lane, 0xca;
+    cvt.u64.u32 %addr, %packed_lane;
+    add.u64 %off64, %off64, %addr;
+    add.u64 %addr, %pxq, %off64;
+    st.global.s8 [%addr], %q;
+
+    redux.sync.add.s32 %qsum, %q, 0xffffffff;
+    setp.ne.u32 %p2, %lane, 0;
+    @%p2 bra QW_NEXT;
+
+    cvt.rn.f32.s32 %qsumf, %qsum;
+    mul.rn.f32 %xbias, %qsumf, %sx;
+    mul.rn.f32 %xbias, %xbias, 0fC1000000;
+    shl.b64 %off64, %blk_idx, 3;
+    add.u64 %addr, %pxm, %off64;
+    st.global.v2.f32 [%addr], {%sx, %xbias};
+
+QW_NEXT:
+    add.u32 %tok, %tok, 1;
+    bra QW_TOK;
+
+QW_DONE:
+    ret;
+}
+
+// ----------------------------------------------------------------------------
 // 2. gemm_q4_0_tc
 //    Computes Y[B, M] = X[B, K] * W_q4[M, K]^T via INT8 Tensor Cores (m16n8k32)
 //    Stages 4 K-blocks (K=128) per warp via asynchronous copies,

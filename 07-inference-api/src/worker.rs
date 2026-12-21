@@ -500,6 +500,88 @@ impl Backend for Mock {
     }
 }
 
+/// Multi-slot mock backend implementing iteration-level continuous batching
+/// for tests and `--mock` deployments with `MAX_BATCH_SIZE > 1`.
+pub struct MockBatch {
+    delay: Duration,
+    max_batch: usize,
+    cursors: Vec<u32>,
+}
+
+impl MockBatch {
+    pub fn new(delay: Duration, max_batch: usize) -> Self {
+        Self {
+            delay,
+            max_batch: max_batch.max(1),
+            cursors: vec![0; max_batch.max(1)],
+        }
+    }
+}
+
+impl crate::scheduler::BatchBackend for MockBatch {
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    async fn admit(&mut self, slot: usize, _job: &mut Job) -> io::Result<()> {
+        self.cursors[slot] = 0;
+        Ok(())
+    }
+
+    async fn step(
+        &mut self,
+        slots: &mut [(usize, &mut Job)],
+    ) -> io::Result<Vec<(usize, crate::scheduler::BatchSlotOutcome)>> {
+        use crate::scheduler::BatchSlotOutcome;
+        let words = ["Mock", " response"];
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        let mut outcomes = Vec::with_capacity(slots.len());
+        for (slot, job) in slots.iter_mut() {
+            if job.cancelled() {
+                outcomes.push((*slot, BatchSlotOutcome::Cancelled));
+                continue;
+            }
+            let target = job.limit.min(words.len() as u32);
+            let idx = self.cursors[*slot];
+            if idx < target {
+                if !job.emit(Event::Text(words[idx as usize].to_string())).await {
+                    outcomes.push((*slot, BatchSlotOutcome::Cancelled));
+                    continue;
+                }
+                self.cursors[*slot] = idx + 1;
+            }
+            if self.cursors[*slot] >= target {
+                job.emit(Event::Done {
+                    timings: Default::default(),
+                    cached: 0,
+                    prompt: 1,
+                    generated: self.cursors[*slot],
+                    length: self.cursors[*slot] == job.limit,
+                })
+                .await;
+                outcomes.push((*slot, BatchSlotOutcome::Finished));
+            } else {
+                outcomes.push((*slot, BatchSlotOutcome::Running));
+            }
+        }
+        Ok(outcomes)
+    }
+
+    async fn drop_slot(&mut self, slot: usize) -> io::Result<()> {
+        if let Some(cursor) = self.cursors.get_mut(slot) {
+            *cursor = 0;
+        }
+        Ok(())
+    }
+
+    async fn recover(&mut self) -> io::Result<()> {
+        self.cursors.fill(0);
+        Ok(())
+    }
+}
+
 #[test]
 fn limit_word_flags_encode_cache_vision_preserve_prefix_and_trace() {
     assert_eq!(encode_limit_word(128, true, false, false, false), 128);

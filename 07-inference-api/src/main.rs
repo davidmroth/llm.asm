@@ -1,4 +1,5 @@
 mod anchors;
+mod batch;
 mod dashboard;
 mod disk;
 mod model;
@@ -26,7 +27,7 @@ use std::{
     convert::Infallible,
     env, io,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[derive(Clone)]
@@ -370,10 +371,7 @@ async fn generate<const CHAT: bool>(
     let completion = Completion {
         id,
         model: selected,
-        created: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
+        created: ticket.queued_at_s,
         chat: CHAT,
         include_usage,
     };
@@ -443,7 +441,7 @@ async fn openapi() -> Json<Value> {
     )
 }
 
-fn routes(app: App) -> Router {
+fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
     Router::new()
         .route("/openapi.json", get(openapi))
         .route("/health", get(|| async { StatusCode::OK }))
@@ -456,7 +454,10 @@ fn routes(app: App) -> Router {
         .route("/queue/{id}", get(status).delete(cancel))
         .route("/metrics", get(metrics))
         .route("/dashboard", get(dashboard::page))
-        .route("/dashboard/data", get(dashboard::data))
+        .route(
+            "/dashboard/data",
+            get(dashboard::data).layer(axum::Extension(dashboard)),
+        )
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(app)
 }
@@ -481,9 +482,11 @@ async fn main() -> io::Result<()> {
         "dashboard.sqlite"
     };
     let db = env::var_os("DASHBOARD_DB").unwrap_or_else(|| default_db.into());
-    let queue = Queue::open(
+    let batch = batch::BatchConfig::from_env().map_err(io::Error::other)?;
+    let queue = Queue::open_with_max_batch(
         setting("QUEUE_CAPACITY", 256)?,
         setting("QUEUE_BYTES", 4 * 1024 * 1024 * 1024)?,
+        batch.max_batch,
         std::path::Path::new(&db),
     )?;
     let port =
@@ -507,18 +510,37 @@ async fn main() -> io::Result<()> {
         }
     };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    let (model, adapter): (&str, &'static dyn model::Adapter) = match args.as_slice() {
+    let (model, adapter, runtime): (&str, &'static dyn model::Adapter, _) = match args.as_slice() {
         [arg] if arg == "--mock" => {
             let delay = Duration::from_millis(setting("MOCK_DELAY_MS", 10)? as u64);
-            tokio::spawn(queue.clone().run(worker::Mock(delay)));
-            ("mock", &model::PlainText)
+            if batch.max_batch > 1 {
+                tokio::spawn(
+                    queue
+                        .clone()
+                        .run_batched(worker::MockBatch::new(delay, batch.max_batch)),
+                );
+            } else {
+                tokio::spawn(queue.clone().run(worker::Mock(delay)));
+            }
+            ("mock", &model::PlainText, dashboard::Runtime::default())
         }
-        [_, _, _] => {
+        [worker, _, _] => {
+            if batch.max_batch > 1 {
+                return Err(io::Error::other(
+                    "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
+                ));
+            }
+            let runtime = dashboard::Runtime::for_worker(worker.as_ref(), 1);
             let backend = worker::Worker::start(args, qwen::Qwen).await?;
             tokio::spawn(queue.clone().run(backend));
-            (qwen::MODEL, &qwen::Qwen)
+            (qwen::MODEL, &qwen::Qwen, runtime)
         }
         [worker, model, ple, flag, gguf] if flag == "--q2-gguf" || flag == "--q2-gguf-512k" => {
+            if batch.max_batch > 1 {
+                return Err(io::Error::other(
+                    "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
+                ));
+            }
             let profile = if flag == "--q2-gguf" {
                 &qwen::Profile::FlashNext
             } else {
@@ -527,13 +549,26 @@ async fn main() -> io::Result<()> {
             let files = vec![worker.clone(), model.clone(), ple.clone(), gguf.clone()];
             let backend = worker::Worker::start(files, *profile).await?;
             tokio::spawn(queue.clone().run(backend));
-            ("qwen3.8-flash-next", profile)
+            (
+                "qwen3.8-flash-next",
+                profile,
+                dashboard::Runtime::for_worker(worker.as_ref(), 2),
+            )
         }
         [worker, model, ple, flag] if flag == "--dual-gpu" => {
+            if batch.max_batch > 1 {
+                return Err(io::Error::other(
+                    "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
+                ));
+            }
             let files = vec![worker.clone(), model.clone(), ple.clone()];
             let backend = worker::Worker::start(files, qwen::Profile::FlashNextQ4).await?;
             tokio::spawn(queue.clone().run(backend));
-            ("qwen3.8-flash-next", &qwen::Profile::FlashNextQ4)
+            (
+                "qwen3.8-flash-next",
+                &qwen::Profile::FlashNextQ4,
+                dashboard::Runtime::for_worker(worker.as_ref(), 2),
+            )
         }
         _ => {
             return Err(io::Error::other(
@@ -545,11 +580,14 @@ async fn main() -> io::Result<()> {
     let counters = queue.clone();
     axum::serve(
         listener,
-        routes(App {
-            queue,
-            model,
-            adapter,
-        })
+        routes(
+            App {
+                queue,
+                model,
+                adapter,
+            },
+            runtime,
+        )
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let counters = counters.clone();

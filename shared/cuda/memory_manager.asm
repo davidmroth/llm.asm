@@ -1298,6 +1298,11 @@ qwen4_init:
     ; 6. Create non-blocking stream, init expert cache & capture graphs
     call    cuda_stream_create
     mov     [rel g_stream], rax
+%ifdef PREFILL_PAIR
+    extern prefill_pair_reserve
+    xor     edi, edi
+    call    prefill_pair_reserve
+%endif
     mov     rdi, [rel g_model_base]
     call    expert_cache_init
 %ifdef MODEL_DUAL_GPU
@@ -1433,6 +1438,10 @@ init_peer_prefill:
     add     ecx, 8
     cmp     ecx, pf_alias_end - pf_scratch_begin
     jb      .rebase
+%ifdef PREFILL_layered
+    mov     edi, 1
+    call    prefill_pair_reserve
+%endif
     pop     rbx
     ret
 swap_peer_prefill:

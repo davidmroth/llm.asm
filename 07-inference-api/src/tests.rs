@@ -181,6 +181,29 @@ async fn model_discovery_reports_adapter_capabilities() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dashboard_preserves_the_request_queue_time_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    let queue = Queue::open(1, 256, &db).unwrap();
+    let mut ticket = queue.submit(b"test".to_vec(), 2).unwrap();
+    let queued_at_s = ticket.queued_at_s;
+    assert!(queued_at_s > 0);
+    let worker = tokio::spawn(queue.run(worker::Mock(Duration::ZERO)));
+    while ticket.rx.recv().await.is_some() {}
+    drop(ticket);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+
+    let app = App {
+        queue: Queue::open(1, 256, &db).unwrap(),
+        model: "mock",
+        adapter: &model::PlainText,
+    };
+    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
+    assert_eq!(snapshot["history"][0]["queued_at_s"], queued_at_s);
+}
+
+#[tokio::test(start_paused = true)]
 async fn dashboard_bounds_history_and_excludes_content() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dashboard.sqlite");
@@ -199,7 +222,12 @@ async fn dashboard_bounds_history_and_excludes_content() {
         model: "mock",
         adapter: &model::PlainText,
     };
-    let Json(snapshot) = dashboard::data(State(app.clone()), axum::extract::Query::default()).await;
+    let Json(snapshot) =
+        dashboard::data(State(app.clone()), Default::default(), Default::default()).await;
+    assert!(snapshot["engine"].is_null());
+    assert!(snapshot["gpu"].is_null());
+    assert_eq!(snapshot["gpus"], json!([]));
+    assert_eq!(snapshot["view"]["gpu"]["badge"], "Offline");
     assert_eq!(queue.submit(vec![], 2).unwrap().id, 1_002);
     let rows = snapshot["history"].as_array().unwrap();
     assert_eq!(rows.len(), 12);
@@ -210,7 +238,7 @@ async fn dashboard_bounds_history_and_excludes_content() {
     assert_eq!(snapshot["view"]["filter_counts"]["all"], 1_000);
     assert_eq!(snapshot["view"]["pages"], 84);
     let query = axum::extract::Query::try_from_uri(&"/?page=999".parse().unwrap()).unwrap();
-    let Json(last) = dashboard::data(State(app), query).await;
+    let Json(last) = dashboard::data(State(app), query, Default::default()).await;
     assert_eq!(last["view"]["page"], 84);
     assert_eq!(last["view"]["requests"].as_array().unwrap().len(), 4);
     assert_eq!(last["history"][0]["id"], 2);
@@ -265,11 +293,11 @@ async fn dashboard_view_computes_percentages_deltas_and_classifications() {
         adapter: &qwen::Qwen,
     };
     let query = axum::extract::Query::try_from_uri(&"/?filter=cold".parse().unwrap()).unwrap();
-    let Json(cold) = dashboard::data(State(app.clone()), query).await;
+    let Json(cold) = dashboard::data(State(app.clone()), query, Default::default()).await;
     assert_eq!(cold["view"]["requests"].as_array().unwrap().len(), 1);
     assert_eq!(cold["history"][0]["id"], 1);
     assert_eq!(cold["view"]["filter_counts"]["hits"], 2);
-    let Json(snapshot) = dashboard::data(State(app), axum::extract::Query::default()).await;
+    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
     let view = &snapshot["view"];
     assert_eq!(view["context_label"], "512k ctx");
     assert_eq!(view["banner"]["icon"], "ok");
@@ -962,7 +990,8 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
         let request=serde_json::from_value(json!({"model":"test","conversation_id":"chat-42","messages":[{"role":"user","content":"lookup abc"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"stream":stream,"max_tokens":20})).unwrap();
         let response = generate::<true>(State(app.clone()), Ok(Json(request))).await;
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let Json(snapshot) = dashboard::data(State(app), axum::extract::Query::default()).await;
+        let Json(snapshot) =
+            dashboard::data(State(app), Default::default(), Default::default()).await;
         assert_eq!(
             snapshot["view"]["requests"][0]["conversation_id"],
             "chat-42"

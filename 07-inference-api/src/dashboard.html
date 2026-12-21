@@ -91,6 +91,9 @@ a:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 .chip { background: var(--surface-alt); color: var(--dim); border: 1px solid var(--edge); }
+.chip[hidden] { display: none; }
+#engine-chip { white-space: normal; flex-wrap: wrap; }
+#engine-chip code { color: var(--ink); font-size: inherit; }
 [data-tone="healthy"], [data-sentiment="positive"] {
   --tone: var(--mint);
   --tone-bg: var(--mint-bg);
@@ -286,7 +289,10 @@ tbody tr.req-row:hover { background: rgba(126, 182, 255, 0.05); }
   .pending-placeholder { animation: none; }
 }
 .chev { display: inline-block; width: 13px; color: var(--muted); font-size: 11px; }
-.conversation { color: var(--ink); }
+.conversation-link { margin-top: 8px; min-height: 32px; font-weight: 600; }
+@media (pointer: coarse) {
+  .conversation-link { min-height: 44px; }
+}
 .copy-id { margin-left: 6px; padding: 2px 5px; font-size: 11px; }
 .cell-bar { display: inline-flex; align-items: center; gap: 7px; }
 .cell-bar .mini-meter { width: 56px; height: 7px; }
@@ -322,6 +328,21 @@ tr.detail-row td {
 }
 #empty[hidden] { display: none; }
 footer { margin-top: 18px; }
+@media (min-width: 1280px) {
+  #summaries.dual { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  #summaries.dual article { padding-inline: 13px; }
+  #summaries.dual article > .row-between { flex-direction: column; align-items: flex-start; gap: 8px; }
+  #summaries.dual .card-head-left { min-height: 41px; }
+  #summaries.dual .mini-meter { width: 36px; }
+}
+@media (min-width: 860px) and (max-width: 1279px) {
+  #summaries.dual { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  #summaries.dual article { grid-column: span 2; }
+  #summaries.dual article:nth-child(-n+2) { grid-column: span 3; }
+}
+@media (min-width: 561px) and (max-width: 859px) {
+  #summaries.dual article:last-child { grid-column: span 2; }
+}
 @media (max-width: 1060px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) {
   main { padding: 14px 14px 36px; }
@@ -337,6 +358,7 @@ footer { margin-top: 18px; }
       <strong id="brand-title">llm.asm</strong>
       <span class="chip" id="model-chip">Connecting…</span>
       <span class="chip" id="ctx-chip" hidden></span>
+      <span class="chip" id="engine-chip" hidden></span>
     </div>
     <div class="pill" role="status" id="status" data-tone="neutral"></div>
   </header>
@@ -845,32 +867,82 @@ footer { margin-top: 18px; }
     return td;
   }
 
+  const requestDateTime = new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'long'
+  });
+
+  function createQueuedTime(seconds) {
+    if (!Number.isSafeInteger(seconds) || seconds <= 0) return 'Not recorded';
+    const date = new Date(seconds * 1000);
+    if (!Number.isFinite(date.getTime())) return 'Not recorded';
+    const time = make('time', '', requestDateTime.format(date));
+    time.dateTime = date.toISOString();
+    return time;
+  }
+
+  function createConversationLink(id) {
+    const link = make('a', 'inline-icon conversation-link', 'Open conversation');
+    const url = new URL('https://mobilecode.efficientitpros.com/');
+    url.searchParams.set('c', id);
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.append(icon('external', true));
+    return link;
+  }
+
   function createDetailRow(req) {
     const tr = make('tr', 'detail-row');
     const td = make('td');
     td.colSpan = 8;
     const grid = make('div', 'detail-grid');
-    const r = req.reasoning;
-    if (r) {
-      const answer = r.first_answer_ms == null ? '—' : `${r.first_answer_ms.toLocaleString()} ms`;
-      grid.append(make('span', 'reasoning', `Thinking (${r.effort}): ${r.tokens.toLocaleString()} of ${r.budget.toLocaleString()} budget tokens · ${r.thinking_ms.toLocaleString()} ms · ${r.output_tokens.toLocaleString()} non-thinking tokens · First answer or tool call: ${answer}`));
-    }
-    for (const [icoName, label, text] of [
+    for (const [icoName, label, value] of [
+      ['timer', 'Queued', createQueuedTime(req.queued_at_s)],
       ['layers', 'Tokens', req.raw.tokens],
       ['timer', 'Timings', req.raw.timings],
       ['gauge', 'Throughput', req.raw.throughput]
     ]) {
       const item = make('span', 'inline-icon');
-      item.append(
-        icon(icoName, true),
-        make('strong', '', `${label}:`),
-        document.createTextNode(text)
-      );
+      item.append(icon(icoName, true), make('strong', '', `${label}:`), value);
       grid.append(item);
     }
+    const r = req.reasoning;
+    if (r) {
+      const answer = r.first_answer_ms == null ? '—' : `${r.first_answer_ms.toLocaleString()} ms`;
+      grid.append(make('span', 'reasoning', `Thinking (${r.effort}): ${r.tokens.toLocaleString()} of ${r.budget.toLocaleString()} budget tokens · ${r.thinking_ms.toLocaleString()} ms · ${r.output_tokens.toLocaleString()} non-thinking tokens · First answer or tool call: ${answer}`));
+    }
     td.append(grid);
+    if (req.conversation_id) td.append(createConversationLink(req.conversation_id));
     tr.append(td);
     return tr;
+  }
+
+  function createRequestIdCell(req, open) {
+    const cell = make('td');
+    cell.append(make('span', 'chev', open ? '▾' : '▸'));
+    const id = req.conversation_id;
+    if (!id) {
+      cell.append(make('strong', '', `#${req.id}`));
+      return cell;
+    }
+    const chars = Array.from(id);
+    const label = chars.length > 13 ? `${chars.slice(0, 8).join('')}…${chars.slice(-4).join('')}` : id;
+    const identifier = make('span', '', label);
+    identifier.title = `${id} (request #${req.id})`;
+    const copy = make('button', 'copy-id', 'Copy');
+    copy.title = 'Copy conversation ID';
+    copy.onclick = async e => {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(id);
+        copy.textContent = 'Copied';
+      } catch {
+        window.prompt('Clipboard unavailable. Copy conversation ID:', id);
+      }
+    };
+    cell.append(identifier, copy);
+    return cell;
   }
 
   function createRequestRows(req) {
@@ -891,40 +963,13 @@ footer { margin-top: 18px; }
         toggle();
       }
     };
-    const idTd = make('td');
-    idTd.append(make('span', 'chev', open ? '▾' : '▸'));
-    const id = req.conversation_id;
-    if (id) {
-      const chars = Array.from(id);
-      const label = chars.length > 13 ? `${chars.slice(0, 8).join('')}…${chars.slice(-4).join('')}` : id;
-      const link = make('a', 'conversation', label);
-      link.href = `https://mobilecode.efficientitpros.com/?c=${encodeURIComponent(id)}`;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.title = `${id} (request #${req.id})`;
-      link.onclick = e => e.stopPropagation();
-      const copy = make('button', 'copy-id', 'Copy');
-      copy.title = 'Copy conversation ID';
-      copy.onclick = async e => {
-        e.stopPropagation();
-        try {
-          await navigator.clipboard.writeText(id);
-          copy.textContent = 'Copied';
-        } catch {
-          window.prompt('Clipboard unavailable. Copy conversation ID:', id);
-        }
-      };
-      idTd.append(link, copy);
-    } else {
-      idTd.append(make('strong', '', `#${req.id}`));
-    }
     const statusTd = make('td');
     const pill = make('span', 'pill');
     pill.dataset.tone = req.outcome.tone;
     pill.append(icon(req.outcome.icon, true), document.createTextNode(req.outcome.label));
     statusTd.append(pill);
     tr.append(
-      idTd,
+      createRequestIdCell(req, open),
       statusTd,
       createReuseCell(req),
       createContextCell(req),
@@ -971,13 +1016,16 @@ footer { margin-top: 18px; }
     const {filter: activeFilter, requests: visible, filter_counts: counts} = view;
     const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
     const start = (view.page - 1) * view.page_size;
-    const reasoning = new Map(latestSnapshot.history.map(row => [row.id, row.reasoning]));
+    const historyById = new Map(latestSnapshot.history.map(row => [row.id, row]));
     const activeId = latestSnapshot.queue.active;
     const pending = activeFilter === 'all' && view.page === 1 && activeId != null
       && !visible.some(req => req.id === activeId);
     el('rows').replaceChildren(
       ...(pending ? [createPendingRow(activeId)] : []),
-      ...visible.flatMap(req => createRequestRows({...req, reasoning: reasoning.get(req.id)}))
+      ...visible.flatMap(req => {
+        const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
+        return createRequestRows({...req, reasoning, queued_at_s});
+      })
     );
     el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
@@ -1094,10 +1142,28 @@ footer { margin-top: 18px; }
     }));
   }
 
+  function renderEngine(engine) {
+    const chip = el('engine-chip');
+    chip.hidden = !engine;
+    if (!engine) return;
+    const commit = engine.release?.commit;
+    const id = commit || engine.sha256;
+    chip.replaceChildren(commit ? 'Engine commit' : 'Engine SHA-256', make('code', '', id.slice(0, 12)));
+    chip.title = `${commit ? `Commit ${commit}\n` : ''}Worker SHA-256 ${engine.sha256}`;
+    if (engine.release) {
+      const utc = new Date(engine.release.deployed_at_s * 1000).toISOString();
+      const date = make('time', '', `· ${utc.slice(0, 10)} UTC`);
+      date.dateTime = utc;
+      chip.title += `\nDeployed ${utc}`;
+      chip.append(date);
+    }
+  }
+
   function render(snapshot) {
     latestSnapshot = snapshot;
     const { model, view } = snapshot;
     el('model-chip').replaceChildren(icon('model', true), document.createTextNode(model));
+    renderEngine(snapshot.engine);
     const ctxChip = el('ctx-chip');
     ctxChip.hidden = !view.context_label;
     if (view.context_label) {
@@ -1106,9 +1172,10 @@ footer { margin-top: 18px; }
     renderBanner(view.banner);
     syncControlButtons();
     el('trends').replaceChildren(...view.trends.map(buildTrendCard));
-    el('summaries').replaceChildren(
-      ...[view.gpu, view.queue, view.cache, view.service].map(buildSummaryCard)
-    );
+    const cards = view.gpus?.length ? view.gpus : [view.gpu];
+    const summaries = el('summaries');
+    summaries.classList.toggle('dual', cards.length === 2);
+    summaries.replaceChildren(...[...cards, view.queue, view.cache, view.service].map(buildSummaryCard));
     if (!el('cache-panel').hidden) renderAnchors(snapshot.anchors);
     renderRequests(view);
   }

@@ -74,6 +74,7 @@ kn_gemv_dp4a:       db "gemv_q4_0_dp4a", 0
 
 ; gemm_q4_0_tc.ptx
 kn_quant_q8_bm:     db "quantize_q8_0_blockmajor", 0
+kn_quant_q8_wave:   db "quantize_q8_0_wave", 0
 kn_gemm_q4_tc:      db "gemm_q4_0_tc", 0
 kn_hc_up_mix_b:     db "hc_up_mix_q4", 0
 kn_gemm_q4_narrow:  db "gemm_q4_0_narrow", 0
@@ -179,6 +180,7 @@ fn_gqa_splitk:      resq 1
 fn_gqa_reduce:      resq 1
 
 fn_quant_q8_bm:     resq 1
+fn_quant_q8_wave:   resq 1
 fn_gemm_q4_tc:      resq 1
 fn_hc_up_mix_b:     resq 1
 fn_gemm_q4_narrow:  resq 1
@@ -390,6 +392,7 @@ engine_load_kernels:
     mov     [rel g_mod_tc], rax
     mov     r15, rax
     LOAD_MOD_FN kn_quant_q8_bm,   fn_quant_q8_bm
+    LOAD_MOD_FN kn_quant_q8_wave, fn_quant_q8_wave
     LOAD_MOD_FN kn_gemm_q4_tc,    fn_gemm_q4_tc
     LOAD_MOD_FN kn_hc_up_mix_b,   fn_hc_up_mix_b
     LOAD_MOD_FN kn_gemm_q4_narrow, fn_gemm_q4_narrow
