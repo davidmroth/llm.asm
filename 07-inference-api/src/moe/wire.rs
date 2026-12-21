@@ -55,6 +55,28 @@ fn decode_card(record: &[u8]) -> Card {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn measured_trailer() -> Vec<u8> {
+    let records: [[u64; 10]; 4] = [
+        [4, 4, 20, 3, 2, 1000, 700, 10, 40960, 2],
+        [3, 4, 22, 3, 2, 1000, 800, 20, 81920, 1],
+        [0, 1, 2, 8, 8, 1000, 900, 5, 20480, 0],
+        [0, 1, 1, 8, 4, 1000, 600, 5, 20480, 0],
+    ];
+    let mut bytes = b"MOE1".to_vec();
+    bytes.extend(98624_u32.to_le_bytes());
+    bytes.extend(records.into_iter().flatten().flat_map(u64::to_le_bytes));
+    for index in 0..KEYS {
+        let count: u32 = match index {
+            0..1000 => 2,
+            12288..13288 => 2,
+            _ => 0,
+        };
+        bytes.extend(count.to_le_bytes());
+    }
+    bytes
+}
+
 fn valid(cards: &[Card; 4], histogram: &[u64]) -> bool {
     let bounded = cards.iter().all(|card| {
         card.cached_picks <= card.picks

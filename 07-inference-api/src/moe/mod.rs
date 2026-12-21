@@ -1,7 +1,11 @@
 mod heat;
+pub(crate) mod journal;
 #[cfg(test)]
 mod tests;
 mod wire;
+
+#[cfg(test)]
+pub(crate) use wire::measured_trailer;
 
 use axum::{
     Json,
@@ -9,8 +13,8 @@ use axum::{
     http::header,
     response::{Html, IntoResponse},
 };
-use heat::{Coverage, Sessions};
-use serde::Serialize;
+use heat::{AccountError, Coverage, SessionRecord, Sessions};
+use serde::{Deserialize, Serialize};
 
 pub(crate) use wire::{CAPABILITY, read_pass};
 
@@ -25,7 +29,7 @@ pub(crate) async fn data(State(app): State<crate::App>) -> impl IntoResponse {
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Card {
     // Estimated drive stall, staging CPU, DMA, routed math, peer wait (ns).
     stages: [u64; 5],
@@ -80,7 +84,7 @@ impl Reply {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     request: u64,
     reading: [Card; 2],
@@ -122,4 +126,26 @@ impl Reports {
             heat: self.sessions.observe(conversation, &pass.histogram),
         });
     }
+
+    pub(crate) fn document(&self) -> Document {
+        Document {
+            latest: self.latest.clone(),
+            sessions: self.sessions.records(),
+        }
+    }
+
+    pub(super) fn from_document(document: Document) -> Result<Self, AccountError> {
+        Ok(Self {
+            sessions: Sessions::restore(document.sessions)?,
+            latest: document.latest,
+        })
+    }
+}
+
+/// Durable view of the account. Specialist counts stay sparse so this row
+/// does not rewrite the whole catalog on every reply.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Document {
+    latest: Option<Snapshot>,
+    sessions: Vec<SessionRecord>,
 }

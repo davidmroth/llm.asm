@@ -180,6 +180,89 @@ async fn model_discovery_reports_adapter_capabilities() {
     }
 }
 
+struct MeasuredReply;
+
+impl scheduler::Backend for MeasuredReply {
+    async fn recover(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        let bytes = moe::measured_trailer();
+        job.moe
+            .include(moe::read_pass(&mut bytes.as_slice()).await?);
+        job.emit(Event::Text("pong".into())).await;
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 0,
+            prompt: 19,
+            generated: 1,
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+}
+
+async fn finish_measured(queue: &Arc<Queue>, conversation: Option<&str>) {
+    let worker = tokio::spawn(queue.clone().run(MeasuredReply));
+    let mut ticket = queue
+        .enqueue(
+            model::Prepared {
+                sampling: None,
+                images: vec![],
+                thinking: None,
+                input: b"ping".to_vec(),
+                limit: 2,
+                tools: vec![],
+            },
+            &model::PlainText,
+            conversation.map(str::to_owned),
+        )
+        .unwrap();
+    while ticket.rx.recv().await.is_some() {}
+    drop(ticket);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn model_page_shows_the_saved_reply_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    let queue = Queue::open(1, 256, &db).unwrap();
+    finish_measured(&queue, Some("chat")).await;
+    drop(queue);
+
+    let queue = Queue::open(1, 256, &db).unwrap();
+    let view = serde_json::to_value(queue.latest_moe()).unwrap();
+    assert_eq!(view["request"], 1);
+    assert_eq!(view["largest"], 2);
+    assert_eq!(view["total_ns"], 100);
+    assert_eq!(view["reading"][0]["stages"], json!([4, 4, 20, 3, 2]));
+    assert_eq!(view["reading"][1]["stages"], json!([3, 4, 22, 3, 2]));
+    assert_eq!(view["writing"][0]["stages"], json!([0, 1, 2, 8, 8]));
+    assert_eq!(view["writing"][1]["stages"], json!([0, 1, 1, 8, 4]));
+    assert_eq!(view["heat"]["replies"], 1);
+
+    let worker = tokio::spawn(queue.clone().run(worker::Mock(Duration::ZERO)));
+    let mut ticket = queue.submit(b"next".to_vec(), 2).unwrap();
+    while ticket.rx.recv().await.is_some() {}
+    drop(ticket);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    drop(queue);
+
+    let queue = Queue::open(1, 256, &db).unwrap();
+    assert!(queue.latest_moe().is_none());
+    finish_measured(&queue, Some("chat")).await;
+    drop(queue);
+    let queue = Queue::open(1, 256, &db).unwrap();
+    let view = serde_json::to_value(queue.latest_moe()).unwrap();
+    assert_eq!(view["heat"]["replies"], 2);
+    assert_eq!(view["reading"][0]["stages"][2], 20);
+}
+
 #[tokio::test(start_paused = true)]
 async fn dashboard_preserves_the_request_queue_time_across_restarts() {
     let dir = tempfile::tempdir().unwrap();

@@ -3,7 +3,7 @@ async (page) => {
   const timeout = 3000;
   const visible = locator => locator.waitFor({state: 'visible', timeout});
   const requireState = (condition, message) => { if (!condition) throw new Error(message); };
-  const origin = new URL(page.url()).origin;
+  const origin = await page.evaluate(() => location.origin);
   const fits = async width => {
     await page.setViewportSize({width, height: 900});
     requireState(
@@ -38,7 +38,9 @@ async (page) => {
       await page.getByRole('region', {name: 'Key performance trends'}).count() === 0,
       'Health cards are still on the request page'
     );
-    for (const width of [1280, 390]) await fits(width);
+    for (const width of [1280, 390, 320]) await fits(width);
+    await visible(page.getByRole('combobox', {name: 'Filter requests'}));
+    await visible(page.getByRole('button', {name: 'Next', exact: true}));
     await follow('Inference health');
     await page.waitForURL(`${origin}/dashboard`, {timeout});
     requireState(await page.getByRole('table').count() === 0, 'The table came back with the health page');

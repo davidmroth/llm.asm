@@ -17,7 +17,7 @@
   --surface-alt: #152132;
   --ink: #eef4fc;
   --dim: #95a6bd;
-  --muted: #667890;
+  --muted: #899bb2;
   --edge: #223042;
   --track: #1b2838;
   --mint: #5ce4bc;
@@ -39,28 +39,20 @@ body {
   font-variant-numeric: tabular-nums;
 }
 main { max-width: 1340px; margin: auto; padding: 20px 3.5vw 48px; }
-header, footer, .toolbar, .row-between, .filter-bar {
+footer, .toolbar, .row-between, .filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
 }
-header { padding-bottom: 16px; border-bottom: 1px solid var(--edge); }
-.brand, .inline-icon, .controls, .filter-group, .window-group {
+.inline-icon, .controls, .filter-group, .window-group {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.brand strong {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font: 700 18px ui-monospace, monospace;
-  letter-spacing: -0.5px;
-}
-.brand strong svg, a { color: var(--mint); text-decoration: none; }
+a { color: var(--mint); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .ico {
   width: 15px;
@@ -97,8 +89,6 @@ a:hover { text-decoration: underline; }
 }
 .chip { background: var(--surface-alt); color: var(--dim); border: 1px solid var(--edge); }
 .chip[hidden] { display: none; }
-#engine-chip { white-space: normal; flex-wrap: wrap; }
-#engine-chip code { color: var(--ink); font-size: inherit; }
 [data-tone="healthy"], [data-sentiment="positive"] {
   --tone: var(--mint);
   --tone-bg: var(--mint-bg);
@@ -134,10 +124,13 @@ button {
   color: var(--dim);
   padding: 6px 11px;
   border-radius: 8px;
-  font: 600 12.5px/1.2 inherit;
+  font: 550 13px/1.2 system-ui, sans-serif;
+  min-height: 34px;
   cursor: pointer;
 }
-button:hover { border-color: #496280; color: var(--ink); }
+button:hover:not(:disabled) { border-color: #496280; color: var(--ink); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 button[aria-pressed="true"] {
   background: var(--blue-bg);
   border-color: var(--blue);
@@ -165,22 +158,10 @@ article {
 }
 html[data-page="health"] .requests-only,
 html[data-page="requests"] .health-only { display: none !important; }
-a.button-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 44px;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: var(--blue-bg);
-  border: 1px solid var(--blue);
-  color: var(--blue);
-  font: 600 13px/1.2 inherit;
-  text-decoration: none;
-}
-a.button-link:hover { color: var(--ink); text-decoration: none; }
 #anchors { margin-bottom: 14px; }
-#cache-panel article, nav { margin-bottom: 14px; }
+#cache-panel article, main > nav { margin-bottom: 14px; }
+#poll-state { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); font-size: 13px; }
+#mobile-filter, .page-symbol { display: none; }
 #learning { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); gap: 14px; }
 #inventory summary { cursor: pointer; font-weight: 600; }
 #cache-panel .row-between { flex-wrap: wrap; }
@@ -366,8 +347,89 @@ footer { margin-top: 18px; }
 }
 @media (max-width: 1060px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 720px) {
-  .toolbar { flex-direction: column; align-items: stretch; }
-  .controls { width: 100%; }
+  .toolbar { flex-direction: column; align-items: stretch; margin: 14px 0; gap: 8px; }
+  h1 { font-size: 25px; }
+  .controls { gap: 6px; }
+  .controls button, main > nav button, .window-group button, .copy-id {
+    min-height: 44px;
+    justify-content: center;
+    padding-inline: 9px;
+  }
+  #poll-state { margin-right: auto; }
+  .poll-time, #filters, .page-label, #requests-panel .legend { display: none; }
+  main > nav { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  #requests-panel article { padding: 0; border: 0; background: none; }
+  #requests-panel .filter-bar { padding: 0; border: none; background: none; margin: 10px 0; gap: 8px; }
+  #mobile-filter {
+    display: block;
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    padding: 0 10px;
+    height: 44px;
+    font: inherit;
+    flex: 1;
+  }
+  .window-group { flex: 1; justify-content: space-between; gap: 4px; white-space: nowrap; }
+  .window-group button { min-width: 44px; }
+  .page-symbol { display: inline; font-size: 21px; }
+  #requests-panel .scroll { overflow: visible; }
+  #requests-panel table, #rows { display: block; white-space: normal; }
+  #requests-panel thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #rows tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+    margin-top: 8px;
+    padding: 6px 12px;
+    min-height: 56px;
+  }
+  #rows td { border: 0; min-width: 0; padding: 0; overflow-wrap: anywhere; }
+  #rows td[data-label] { display: none; }
+  #rows tr[aria-expanded="true"] { border-radius: 12px 12px 0 0; border-bottom: none; }
+  #rows tr[aria-expanded="true"] td[data-label] {
+    display: block;
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--edge);
+    margin-top: 8px;
+    padding-top: 8px;
+    text-align: left;
+  }
+  #rows td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  #rows .detail-row { margin: 0; border-radius: 0 0 12px 12px; padding-block: 12px; }
+  #rows .detail-row td { grid-column: 1 / -1; background: none; }
+  #rows .detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); }
+  #rows .req-row:has(.copy-id) { position: relative; }
+  #rows .req-row:has(.copy-id) td:nth-child(2) { padding-right: 52px; }
+  #rows .copy-id {
+    position: absolute;
+    right: 6px;
+    top: 6px;
+    min-width: 44px;
+    background: transparent;
+    border: none;
+    color: var(--blue);
+    font-size: 12px;
+  }
+  #rows .req-row td:first-child { min-height: 44px; display: flex; align-items: center; }
+  #rows .req-row td:nth-child(2) { align-self: start; padding-top: 10px; }
+  #rows .split-wrap, #rows .cell-bar, #rows .out-wrap { flex-wrap: wrap; min-width: 0; }
+  #rows .conversation-link { min-height: 44px; }
+  .chev { color: var(--mint); }
+}
+@media (max-width: 480px) {
+  #mobile-filter, .window-group { flex-basis: 100%; }
+}
+@media (max-width: 370px) {
+  .controls button { padding-inline: 7px; }
+  #poll-state svg, #rows .pill svg { display: none; }
+  #rows tr { padding-inline: 8px; }
+  #rows .req-row td:first-child { font-size: 13px; }
+  #rows .copy-id { margin-left: 0; padding-inline: 4px; }
 }
 @media (max-width: 560px) {
   main { padding: 14px 14px 36px; }
@@ -380,34 +442,32 @@ footer { margin-top: 18px; }
 </head>
 <body>
 <main>
-  <header>
-    <div class="brand">
-      <strong id="brand-title">llm.asm</strong>
-      <span class="chip" id="model-chip">Connecting…</span>
-      <span class="chip" id="ctx-chip" hidden></span>
-      <span class="chip" id="engine-chip" hidden></span>
-    </div>
-    <details class="site-menu">
-      <summary role="button" aria-controls="page-links">Menu</summary>
-      <nav id="page-links" aria-label="Pages">
+  <header class="site-header">
+    <strong>llm.asm</strong>
+    <div class="pill" role="status" id="status" data-tone="neutral"></div>
+    <div class="site-panel" id="page-links">
+      <nav aria-label="Pages">
         <a href="/dashboard">Inference health</a>
         <a href="/requests">Recent requests <span class="count" id="requests-count"></span></a>
         <a href="/model">Inside the model</a>
         <a href="/metrics">Raw metrics</a>
       </nav>
-    </details>
-    <div class="pill" role="status" id="status" data-tone="neutral"></div>
+      <div class="engine-info">
+        <span id="model-chip">Connecting…</span>
+        <span id="ctx-chip" hidden></span>
+        <span id="engine-chip" hidden></span>
+      </div>
+    </div>
   </header>
 
   <div class="toolbar">
     <div>
       <h1 class="health-only">Inference health</h1>
       <h1 class="requests-only">Recent requests</h1>
-      <p class="subtitle health-only" id="health-subtitle">Percentages for utilization &amp; cache · actual time to first token</p>
-      <p class="subtitle requests-only">Last 1,000 finished requests · click a row for the exact breakdown</p>
+      <p class="subtitle health-only" id="health-subtitle" hidden>Cache simulation · 524,288 tokens per strategy · six-hour lifetime</p>
     </div>
     <div class="controls">
-      <span class="chip" id="poll-state"></span>
+      <span id="poll-state"></span>
       <button type="button" id="toggle-raw" aria-pressed="false"></button>
       <button type="button" id="pause" aria-pressed="false"></button>
     </div>
@@ -463,7 +523,7 @@ footer { margin-top: 18px; }
   <section id="requests-panel" class="requests-only" aria-label="Recent requests">
   <article>
     <div class="row-between">
-      <small id="filter-status">Click any row to inspect exact token and millisecond breakdown</small>
+      <small id="filter-status">Loading requests…</small>
       <div class="legend" aria-label="Time split legend">
         <span><i style="background:var(--amber)"></i>Queue</span>
         <span><i style="background:var(--blue)"></i>Prefill</span>
@@ -473,6 +533,7 @@ footer { margin-top: 18px; }
 
     <div class="filter-bar" role="toolbar" aria-label="Filter and window options">
       <div class="filter-group" id="filters"></div>
+      <select id="mobile-filter" aria-label="Filter requests"></select>
       <div class="window-group" id="window-options"></div>
     </div>
 
@@ -509,7 +570,6 @@ footer { margin-top: 18px; }
   };
 
   const ICON_PATHS = {
-    brand: ['M4 4h6v6H4z', 'M14 4h6v6h-6z', 'M4 14h6v6H4z', 'M14 14h6v6h-6z'],
     model: [
       'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z',
       'M3.27 6.96 12 12.01l8.73-5.05',
@@ -616,7 +676,6 @@ footer { margin-top: 18px; }
   }
 
   function initStaticChrome() {
-    el('brand-title').replaceChildren(icon('brand'), document.createTextNode('llm.asm'));
     el('metrics-link').replaceChildren(
       document.createTextNode('Raw metrics'),
       icon('external', true)
@@ -638,7 +697,7 @@ footer { margin-top: 18px; }
     rawBtn.setAttribute('aria-pressed', String(showRaw));
     rawBtn.replaceChildren(
       icon('eye', true),
-      document.createTextNode(`Raw details: ${showRaw ? 'On' : 'Off'}`)
+      document.createTextNode('Raw details')
     );
     const pauseBtn = el('pause');
     pauseBtn.setAttribute('aria-pressed', String(paused));
@@ -650,7 +709,8 @@ footer { margin-top: 18px; }
     const suffix = lastUpdated ? ` · ${lastUpdated}` : '';
     pollChip.replaceChildren(
       icon(paused ? 'pause' : 'timer', true),
-      document.createTextNode(paused ? `Polling paused${suffix}` : `Every 2s${suffix}`)
+      document.createTextNode(paused ? 'Paused' : 'Every 2s'),
+      make('span', 'poll-time', suffix)
     );
   }
 
@@ -767,7 +827,16 @@ footer { margin-top: 18px; }
     return box;
   }
 
+  const mobileFilter = el('mobile-filter');
+  for (const filter of FILTERS) mobileFilter.add(new Option(filter.label, filter.key));
+  mobileFilter.onchange = () => poll(1, mobileFilter.value);
+
   function renderFilterBar({filter: activeFilter, filter_counts: counts, page, pages}) {
+    FILTERS.forEach(({label, key}, index) => {
+      const count = (counts[key] ?? 0).toLocaleString();
+      mobileFilter.options[index].text = `${label} (${count})`;
+    });
+    mobileFilter.value = activeFilter;
     el('filters').replaceChildren(
       ...FILTERS.map(f => {
         const btn = make('button');
@@ -782,17 +851,19 @@ footer { margin-top: 18px; }
         return btn;
       })
     );
-    const nav = (label, target) => {
-      const button = make('button', '', label);
+    const nav = (label, symbol, target) => {
+      const button = make('button');
+      button.setAttribute('aria-label', label);
+      button.append(make('span', 'page-label', label), make('span', 'page-symbol', symbol));
       button.type = 'button';
       button.disabled = target === page || target < 1 || target > pages;
       button.onclick = () => poll(target, activeFilter);
       return button;
     };
     el('window-options').replaceChildren(
-      nav('Latest', 1), nav('Previous', page - 1),
+      nav('Latest', '«', 1), nav('Previous', '‹', page - 1),
       make('span', '', `${page} / ${pages}`),
-      nav('Next', page + 1), nav('Oldest', pages)
+      nav('Next', '›', page + 1), nav('Oldest', '»', pages)
     );
   }
 
@@ -1013,6 +1084,9 @@ footer { margin-top: 18px; }
       createGenCell(req),
       createOutputCell(req)
     );
+    Array.from(tr.cells).forEach((cell, index) => {
+      if (index >= 2) cell.dataset.label = COLUMNS[index].label;
+    });
     return open ? [tr, createDetailRow(req)] : [tr];
   }
 
@@ -1027,6 +1101,7 @@ footer { margin-top: 18px; }
     tr.append(idTd, statusTd);
     for (let i = 2; i < COLUMNS.length; i++) {
       const td = make('td');
+      td.dataset.label = COLUMNS[i].label;
       const placeholder = make('span', 'pending-placeholder');
       placeholder.setAttribute('aria-hidden', 'true');
       td.append(placeholder);
@@ -1048,6 +1123,7 @@ footer { margin-top: 18px; }
 
   function renderRequestsEntry(view) {
     const counts = view.filter_counts;
+    el('requests-count').toggleAttribute('data-issues', counts.issues > 0);
     el('requests-count').textContent = counts.all === 0
       ? ''
       : counts.issues > 0
@@ -1073,7 +1149,7 @@ footer { margin-top: 18px; }
     );
     el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
-      : `${visible.length ? `${start + 1}-${start + visible.length}` : 0} of ${counts[activeFilter]} (${active.label.toLowerCase()}) · click row for raw values`;
+      : `${visible.length ? `${start + 1}–${start + visible.length}` : 0} of ${counts[activeFilter].toLocaleString()} · Select a request for details`;
     const empty = el('empty');
     empty.hidden = pending || visible.length > 0;
     if (!empty.hidden) {
@@ -1099,9 +1175,7 @@ footer { margin-top: 18px; }
     el('cache-panel').hidden = !cache;
     el('overview-tab').setAttribute('aria-pressed', String(!cache));
     el('cache-tab').setAttribute('aria-pressed', String(cache));
-    el('health-subtitle').textContent = cache
-      ? 'Shadow simulation · 524,288 token slots per strategy · six-hour lifetime'
-      : 'Percentages for utilization & cache · actual time to first token';
+    el('health-subtitle').hidden = !cache;
     if (cache && latestSnapshot) renderAnchors(latestSnapshot.anchors);
   }
   el('overview-tab').onclick = () => selectView(false);
@@ -1192,7 +1266,7 @@ footer { margin-top: 18px; }
     if (!engine) return;
     const commit = engine.release?.commit;
     const id = commit || engine.sha256;
-    chip.replaceChildren(commit ? 'Engine commit' : 'Engine SHA-256', make('code', '', id.slice(0, 12)));
+    chip.replaceChildren(commit ? 'Engine' : 'SHA-256', make('code', '', id.slice(0, 12)));
     chip.title = `${commit ? `Commit ${commit}\n` : ''}Worker SHA-256 ${engine.sha256}`;
     if (engine.release) {
       const utc = new Date(engine.release.deployed_at_s * 1000).toISOString();
@@ -1215,14 +1289,14 @@ footer { margin-top: 18px; }
     }
     renderBanner(view.banner);
     syncControlButtons();
+    renderRequestsEntry(view);
+    if (requestsPage) return renderRequests(view);
     el('trends').replaceChildren(...view.trends.map(buildTrendCard));
     const cards = view.gpus?.length ? view.gpus : [view.gpu];
     const summaries = el('summaries');
     summaries.classList.toggle('dual', cards.length === 2);
     summaries.replaceChildren(...[...cards, view.queue, view.cache, view.service].map(buildSummaryCard));
     if (!el('cache-panel').hidden) renderAnchors(snapshot.anchors);
-    renderRequestsEntry(view);
-    renderRequests(view);
   }
 
   async function poll(page = latestSnapshot?.view.page ?? 1, filter = latestSnapshot?.view.filter ?? 'all') {
@@ -1243,6 +1317,7 @@ footer { margin-top: 18px; }
       render(snapshot);
     } catch (err) {
       if (id !== requestId) return;
+      mobileFilter.value = latestSnapshot?.view.filter ?? 'all';
       el('filter-status').textContent = 'Could not refresh requests';
       const pill = el('status');
       pill.dataset.tone = 'warning';

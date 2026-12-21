@@ -1,5 +1,5 @@
-use serde::Serialize;
-use std::collections::VecDeque;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 
 pub(super) const KEYS: usize = 48 * 512;
 // Limit retained route counters to 12 MiB, independent of queue traffic.
@@ -13,7 +13,7 @@ struct Histogram {
     counts: Vec<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Coverage {
     pub conversation: bool,
     pub replies: u64,
@@ -23,7 +23,7 @@ pub(super) struct Coverage {
     pub groups: [Group; 3],
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Group {
     pub percent: usize,
     pub specialists: usize,
@@ -54,7 +54,120 @@ impl Sessions {
         }
         coverage
     }
+
+    pub(super) fn records(&self) -> Vec<SessionRecord> {
+        self.0
+            .iter()
+            .map(|(id, heat)| SessionRecord {
+                id: id.clone(),
+                replies: heat.replies,
+                picks: nonzero_picks(&heat.counts),
+            })
+            .collect()
+    }
+
+    pub(super) fn restore(records: Vec<SessionRecord>) -> Result<Self, AccountError> {
+        if records.len() > MAX_SESSIONS {
+            return Err(AccountError::TooManySessions(records.len()));
+        }
+        let mut seen = HashSet::new();
+        let mut sessions = VecDeque::new();
+        for record in records {
+            if !seen.insert(record.id.clone()) {
+                return Err(AccountError::DuplicateSession(record.id));
+            }
+            if record.replies == 0 {
+                return Err(AccountError::SessionWithoutReplies(record.id));
+            }
+            let counts = counts_from_picks(&record)?;
+            sessions.push_back((
+                record.id,
+                Histogram {
+                    replies: record.replies,
+                    counts,
+                },
+            ));
+        }
+        Ok(Self(sessions))
+    }
 }
+
+fn nonzero_picks(counts: &[u64]) -> Vec<(u32, u64)> {
+    counts
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .map(|(index, count)| (index as u32, *count))
+        .collect()
+}
+
+fn counts_from_picks(record: &SessionRecord) -> Result<Vec<u64>, AccountError> {
+    let mut counts = vec![0; KEYS];
+    for &(index, count) in &record.picks {
+        let index = index as usize;
+        if index >= KEYS {
+            return Err(AccountError::SpecialistOutOfRange {
+                session: record.id.clone(),
+                index,
+            });
+        }
+        if count == 0 {
+            return Err(AccountError::EmptyPick {
+                session: record.id.clone(),
+                index,
+            });
+        }
+        if counts[index] != 0 {
+            return Err(AccountError::DuplicateSpecialist {
+                session: record.id.clone(),
+                index,
+            });
+        }
+        counts[index] = count;
+    }
+    Ok(counts)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionRecord {
+    pub id: String,
+    pub replies: u64,
+    pub picks: Vec<(u32, u64)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AccountError {
+    TooManySessions(usize),
+    DuplicateSession(String),
+    SpecialistOutOfRange { session: String, index: usize },
+    DuplicateSpecialist { session: String, index: usize },
+    EmptyPick { session: String, index: usize },
+    SessionWithoutReplies(String),
+}
+
+impl std::fmt::Display for AccountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManySessions(count) => {
+                write!(f, "model account has {count} sessions; limit is {MAX_SESSIONS}")
+            }
+            Self::DuplicateSession(id) => write!(f, "session {id} is listed more than once"),
+            Self::SpecialistOutOfRange { session, index } => write!(
+                f,
+                "session {session} names specialist {index}, outside the catalog of {KEYS}"
+            ),
+            Self::DuplicateSpecialist { session, index } => {
+                write!(f, "session {session} lists specialist {index} more than once")
+            }
+            Self::EmptyPick { session, index } => {
+                write!(f, "session {session} lists specialist {index} with no picks")
+            }
+            Self::SessionWithoutReplies(id) => write!(f, "session {id} has no replies"),
+        }
+    }
+}
+
+impl std::error::Error for AccountError {}
 
 impl Histogram {
     fn coverage(&self, conversation: bool) -> Coverage {

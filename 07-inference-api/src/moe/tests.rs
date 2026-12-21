@@ -1,26 +1,8 @@
-use super::{Reply, Reports, heat::KEYS, read_pass};
+use super::{Reply, Reports, heat::AccountError, heat::KEYS, read_pass};
 use std::io::ErrorKind;
 
-// Independent worker fixture, ordered as read 0/1, write 0/1.
 fn trailer() -> Vec<u8> {
-    let records: [[u64; 10]; 4] = [
-        [4, 4, 20, 3, 2, 1000, 700, 10, 40960, 2],
-        [3, 4, 22, 3, 2, 1000, 800, 20, 81920, 1],
-        [0, 1, 2, 8, 8, 1000, 900, 5, 20480, 0],
-        [0, 1, 1, 8, 4, 1000, 600, 5, 20480, 0],
-    ];
-    let mut bytes = b"MOE1".to_vec();
-    bytes.extend(98624_u32.to_le_bytes());
-    bytes.extend(records.into_iter().flatten().flat_map(u64::to_le_bytes));
-    for index in 0..KEYS {
-        let count: u32 = match index {
-            0..1000 => 2,
-            12288..13288 => 2,
-            _ => 0,
-        };
-        bytes.extend(count.to_le_bytes());
-    }
-    bytes
+    super::measured_trailer()
 }
 
 async fn measured() -> Reply {
@@ -123,6 +105,96 @@ async fn rejects_unknown_size_before_allocating() {
         .unwrap();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "invalid MOE1 size");
+}
+
+#[tokio::test]
+async fn reloaded_account_keeps_both_cards_and_continues_the_session() {
+    let mut reports = Reports::default();
+    reports.publish(5, Some("chat"), measured().await);
+    let mut restored = Reports::from_document(reports.document()).unwrap();
+    let view = restored.latest.clone().unwrap();
+    assert_eq!(view.request, 5);
+    assert_eq!(view.combined.stages, [7, 10, 45, 22, 16]);
+    assert_eq!(view.total_ns, 100);
+    assert_eq!(view.largest, Some(2));
+    assert_eq!(view.reading[0].stages, [4, 4, 20, 3, 2]);
+    assert_eq!(view.reading[1].stages, [3, 4, 22, 3, 2]);
+    assert_eq!(view.writing[0].cached_picks, 900);
+    assert_eq!(view.heat.replies, 1);
+    assert_eq!(view.heat.picks, 4000);
+    restored.publish(6, Some("chat"), measured().await);
+    let next = restored.latest.unwrap();
+    assert_eq!(next.heat.replies, 2);
+    assert_eq!(next.heat.picks, 8000);
+}
+
+#[tokio::test]
+async fn saved_account_reloads_and_a_cleared_reply_stays_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dashboard.sqlite");
+    let mut reports = Reports::default();
+    reports.publish(5, Some("chat"), measured().await);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        super::journal::ensure(&db).unwrap();
+        super::journal::save(&db, &reports.document()).unwrap();
+    }
+    let loaded = {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        super::journal::load(&db).unwrap()
+    };
+    assert_eq!(loaded.latest.as_ref().unwrap().request, 5);
+
+    let mut cleared = loaded;
+    let mut reply = Reply::default();
+    reply.include(read_pass(&mut &b"MOE1\0\0\0\0"[..]).await.unwrap());
+    cleared.publish(6, Some("chat"), reply);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        super::journal::save(&db, &cleared.document()).unwrap();
+    }
+    let mut reloaded = {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        super::journal::load(&db).unwrap()
+    };
+    assert!(reloaded.latest.is_none());
+    reloaded.publish(7, Some("chat"), measured().await);
+    assert_eq!(reloaded.latest.unwrap().heat.replies, 2);
+}
+
+#[tokio::test]
+async fn specialist_outside_the_catalog_is_rejected() {
+    let mut reports = Reports::default();
+    reports.publish(5, Some("chat"), measured().await);
+    let mut document = reports.document();
+    document.sessions[0].picks.push((KEYS as u32, 1));
+    let Err(error) = Reports::from_document(document) else {
+        panic!("specialist outside the catalog was accepted");
+    };
+    assert_eq!(
+        error,
+        AccountError::SpecialistOutOfRange {
+            session: "chat".into(),
+            index: KEYS,
+        }
+    );
+}
+
+#[tokio::test]
+async fn corrupt_model_account_refuses_to_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dashboard.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    super::journal::ensure(&db).unwrap();
+    db.execute(
+        "INSERT INTO model_account (id, document) VALUES (1, ?1)",
+        ["{"],
+    )
+    .unwrap();
+    let Err(error) = super::journal::load(&db) else {
+        panic!("corrupt model account was accepted");
+    };
+    assert!(error.to_string().contains("model account could not be read"));
 }
 
 #[tokio::test]

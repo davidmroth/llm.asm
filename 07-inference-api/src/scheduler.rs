@@ -698,9 +698,12 @@ impl Queue {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
+        crate::moe::journal::ensure(&db)?;
+        let reports = crate::moe::journal::load(&db)?;
         state.db = Some(db);
         let queue = Self::with_max_batch(capacity, memory, max_batch);
         *queue.state.lock().unwrap() = state;
+        *queue.reports.lock().unwrap() = reports;
         Ok(queue)
     }
 
@@ -926,6 +929,17 @@ impl Queue {
         self.reports.lock().unwrap().latest.clone()
     }
 
+    fn persist_model_account(&self) {
+        let document = self.reports.lock().unwrap().document();
+        let state = self.state.lock().unwrap();
+        let Some(db) = state.db.as_ref() else {
+            return;
+        };
+        if let Err(err) = crate::moe::journal::save(db, &document) {
+            eprintln!("model account persistence failed: {err}");
+        }
+    }
+
     fn record_completion(&self, mut job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
         let t = &job.telemetry;
         if result.is_ok() && t.complete && !t.failed {
@@ -934,6 +948,7 @@ impl Queue {
                 job.conversation_id.as_deref(),
                 std::mem::take(&mut job.moe),
             );
+            self.persist_model_account();
         }
         {
             let mut s = self.state.lock().unwrap();

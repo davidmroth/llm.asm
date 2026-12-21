@@ -11,17 +11,16 @@
 </head>
 <body>
   <main>
-    <header>
+    <header class="site-header">
       <strong>llm.asm</strong>
-      <details class="site-menu">
-        <summary role="button" aria-controls="page-links">Menu</summary>
-        <nav id="page-links" aria-label="Pages">
+      <div class="site-panel" id="page-links">
+        <nav aria-label="Pages">
           <a href="/dashboard">Inference health</a>
-          <a href="/requests">Recent requests <span class="count" id="requests-count"></span></a>
+          <a href="/requests">Recent requests</a>
           <a href="/model">Inside the model</a>
           <a href="/metrics">Raw metrics</a>
         </nav>
-      </details>
+      </div>
     </header>
     <div class="row">
       <h1>Inside the model</h1>
@@ -32,16 +31,16 @@
     </div>
     <section id="empty" hidden>
       <h2>Waiting for a measured reply</h2>
-      <p>Send a prompt to a measurement-enabled Flash Next Q4 worker. The breakdown appears when the reply finishes.</p>
+      <p>Send a prompt. The breakdown will appear here when the reply finishes.</p>
     </section>
     <div id="report" hidden>
       <section aria-label="Latest reply" class="overview">
         <div class="headline">
           <strong id="largest"></strong>
-          <div><span>Largest share of measured time</span><h2 id="stage"></h2></div>
+          <div><span>Largest share</span><h2 id="stage"></h2></div>
         </div>
         <div id="distribution"></div>
-        <p>Both cards · reading and writing combined. Work can overlap, so these shares describe measured activity, not elapsed reply time.</p>
+        <p>Reading and writing on both cards. Work can overlap, so these shares show activity, not elapsed time.</p>
       </section>
       <div class="row">
         <h2>Time by card</h2>
