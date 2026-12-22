@@ -7,6 +7,8 @@ section .bss
 alignb 8
 pair_residual: resq 2
 pair_ple:      resq 1
+pair_span:     resd 1
+pair_rest:     resd 1
 
 section .text
 global prefill_pair_reserve
@@ -52,9 +54,40 @@ prefill_pair_reserve:
 .out:
     ret
 
+; eax = 1 when the pair scratch exists and profiling is off.
+pair_buffers:
+    cmp     byte [rel pf_profile], 0
+    jne     .no
+    cmp     qword [rel pair_residual], 0
+    je      .no
+%ifdef PREFILL_layered
+    cmp     qword [rel pair_residual + 8], 0
+    je      .no
+%endif
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
+    ret
+
+; eax = 1 when two full chunks can share the long-read schedule.
+pair_ready:
+    call    pair_buffers
+    test    eax, eax
+    jz      .skip
+    cmp     dword [rel g_exp_gpu_keep], 0
+    je      .skip
+    mov     eax, 1
+    ret
+.skip:
+    xor     eax, eax
+    ret
+
 ; (tokens, start, available before checkpoint) -> consumed tokens.
-; Never split a short tail or cross an anchor. All fallback decisions,
-; including thread creation, precede any change to the model's history.
+; Two full chunks keep the long-read schedule. One full chunk splits into
+; two halves at a DeltaNet boundary that fits the handoff slots. A short
+; tail stays serial. Never split across an anchor. Fallback decisions
+; precede any history change.
 engine_prefill_group:
     push    rbx
     push    r12
@@ -64,26 +97,57 @@ engine_prefill_group:
     mov     r13d, esi
     cmp     edx, ebx
     cmovb   ebx, edx
-    lea     eax, [rbx*2]
-    cmp     edx, eax
-    jb      .single
     test    ebx, ebx
     jz      .out
-    cmp     byte [rel pf_profile], 0
-    jne     .single
-    cmp     dword [rel g_exp_gpu_keep], 0
-    je      .single
-    cmp     qword [rel pair_residual], 0
-    je      .single
-%ifdef PREFILL_layered
-    cmp     qword [rel pair_residual + 8], 0
-    je      .single
-%endif
+    lea     eax, [rbx*2]
+    cmp     edx, eax
+    jb      .maybe_half
+    call    pair_ready
+    test    eax, eax
+    jz      .single
+    mov     dword [rel pair_span], 0
+    mov     dword [rel pair_rest], 0
+    mov     rdi, r12
+    mov     esi, r13d
     call    run_windows
     test    eax, eax
     jz      .single
     add     ebx, ebx
     jmp     .out
+.maybe_half:
+    cmp     ebx, 64
+    jb      .single
+    sub     rsp, 16
+    mov     edi, ebx
+    mov     esi, r13d
+    mov     rdx, rsp
+    mov     rcx, [rel g_pf_capacity]
+    shr     rcx, 1
+    call    prefill_split_chunk
+    test    eax, eax
+    jz      .no_half
+    mov     eax, [rsp]
+    mov     ecx, [rsp + 8]
+    add     rsp, 16
+    mov     [rel pair_span], eax
+    mov     [rel pair_rest], ecx
+    call    pair_buffers
+    test    eax, eax
+    jz      .clear_single
+    mov     rdi, r12
+    mov     esi, r13d
+    call    run_windows
+    mov     dword [rel pair_span], 0
+    mov     dword [rel pair_rest], 0
+    test    eax, eax
+    jz      .single
+    jmp     .out
+.clear_single:
+    mov     dword [rel pair_span], 0
+    mov     dword [rel pair_rest], 0
+    jmp     .single
+.no_half:
+    add     rsp, 16
 .single:
     mov     rdi, r12
     mov     esi, r13d
@@ -96,34 +160,57 @@ engine_prefill_group:
     pop     rbx
     ret
 
-; rdi = four contiguous Window descriptors, rsi = tokens, edx = start.
-; Each device has independent scratch. The peer reads PLE via existing UVA
-; and copies the corresponding residual into local memory after publication.
+; rdi = device 0 windows, rsi = tokens, edx = start.
+; A single chunk gives card 1 the handoff snapshot. Two full chunks keep
+; the live residual. PLE stays on card 0 and is read through UVA.
 fill_chunk_pair:
+    mov     eax, [rel pair_span]
+    test    eax, eax
+    jnz     .span
     mov     eax, [rel g_pf_capacity]
+.span:
     mov     rcx, [rel saved_h0]
     mov     r8, [rel saved_ple0]
-    mov     r9, [rel saved_h1]
+    mov     r10, rsi
+    mov     r11, [rel saved_h1]
+    cmp     dword [rel pair_rest], 0
+    je      .first
+    mov     r11, [rel handoff]
+.first:
     call    .fill
     add     rdi, WIN_SIZE
     lea     rsi, [rsi + rax*4]
     add     edx, eax
+    mov     ecx, [rel pair_rest]
+    test    ecx, ecx
+    jz      .second_len
+    mov     eax, ecx
+.second_len:
     mov     rcx, [rel pair_residual]
     mov     r8, [rel pair_ple]
+    mov     r10, rsi
+    mov     r11, [rel saved_h1]
 %ifdef PREFILL_layered
-    mov     r9, [rel pair_residual + 8]
+    mov     r11, [rel pair_residual + 8]
 %endif
+    cmp     dword [rel pair_rest], 0
+    je      .fill
+    mov     r11, [rel handoff + 8]
 .fill:
     mov     [rdi + WIN_B], eax
     mov     [rdi + WIN_START], edx
-    mov     [rdi + WIN_SOURCE], rsi
+    mov     [rdi + WIN_SOURCE], r10
     mov     [rdi + WIN_H], rcx
     mov     [rdi + WIN_PLE], r8
     mov     [rdi + 2*WIN_SIZE + WIN_B], eax
     mov     [rdi + 2*WIN_SIZE + WIN_START], edx
-    mov     [rdi + 2*WIN_SIZE + WIN_SOURCE], rcx
-    mov     [rdi + 2*WIN_SIZE + WIN_H], r9
+    mov     [rdi + 2*WIN_SIZE + WIN_H], r11
     mov     [rdi + 2*WIN_SIZE + WIN_PLE], r8
+    mov     qword [rdi + 2*WIN_SIZE + WIN_SOURCE], 0
+    cmp     dword [rel pair_rest], 0
+    jne     .filled
+    mov     [rdi + 2*WIN_SIZE + WIN_SOURCE], rcx
+.filled:
     ret
 
 ; Only the first layer on each device consumes the chunk's input.

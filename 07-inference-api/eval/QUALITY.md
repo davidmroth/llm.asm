@@ -9,6 +9,16 @@ The greedy script restores the live service before it exits. While the
 candidate half runs, port 8080 is down and the new worker listens on port
 18080. Expect about half an hour for both halves.
 
+The split timing script is the speed check for the two-half schedule.
+It reads the same 4,096-token prompt once with the half schedule off,
+then once with it on. A new record requires token 248046 on both passes
+and a split warm speed above 1,035.61 tok/s.
+
+```sh
+07-inference-api/eval/run-split-timing.sh
+07-inference-api/eval/run-split-timing.sh --check-logs UNSPLIT SPLIT
+```
+
 ## 23-task greedy edit benchmark
 
 ```sh
@@ -143,6 +153,24 @@ The live baseline was `layered-0359eaed` on port 8080. The candidate was the alr
 Candidate misses: `inc-02-indent-2to3`, `var-spaces-08`, `var-generics-quotes-unicode`. The largest recorded prompt was 2,605 tokens, so this run does not exercise the 8,192-token layered pairing. The original layered release was restored on port 8080 after the comparison. Port 18080 returned 000.
 
 That same tested worker (`sha256 a29886f3…`, checksum matched the scored binary) was later installed as `releases/overlap-a29886f3` and is the live launcher. The API and vision binaries are the copies from `layered-0359eaed`. Rollback is `run.previous`, which still starts `layered-0359eaed`. A short reply returned `pong`, and `/ready` and `/v1/models` returned 200. GitHub was not changed.
+
+### Paired Q4 editing check, 2026-12-21, two-half overlap
+
+**Passed the no-regression check.** Comparison `run-20261222T025015Z-2fe81bb9` paired 23 greedy trials: 1 win, 0 losses, 22 ties. Gate failures: none. The win is `inc-01-indent-6to7`, which timed out on the live worker and was exact on the candidate.
+
+The live baseline was release `eea79cbd` on port 8080. The candidate was the layered-overlap worker built from this tree, including the two-half schedule, on port 18080.
+
+| Metric | Live `eea79cbd` | Two-half candidate |
+|---|---:|---:|
+| Run ID | `run-20261222T023250Z-12a266e2` | `run-20261222T024210Z-d5e49e57` |
+| Final exact | 19/23 | 20/23 |
+| First-attempt exact | 8/23 | 8/23 |
+| Functional | 20/23 | 21/23 |
+| Held-out exact | 6/6 | 6/6 |
+| Latency p50 / p95 | 16.64 s / 62.83 s | 18.33 s / 36.75 s |
+| Prompt / cached / generated tokens | 33,202 / 13,824 / 6,211 | 34,561 / 14,336 / 6,443 |
+
+Candidate misses: `inc-02-indent-2to3`, `var-spaces-08`, `var-generics-quotes-unicode`. The live misses were those three plus the `inc-01-indent-6to7` timeout. The original release was restored on port 8080 after the comparison. Health, models, and ready returned 200. Port 18080 returned 000. Nothing was deployed.
 
 ## CPU prefill parity and schedule
 
@@ -299,6 +327,56 @@ versus 384.02 ms for expert math. On cold fill those totals were 6,971.33
 and 347.42 ms. These are stream intervals, including possible stalls.
 The baseline timing varied substantially across the two runs; the serial
 scores are not evidence of a causal speedup from either paired schedule.
+
+## Two-half timing check
+
+```sh
+07-inference-api/eval/run-split-timing.sh
+```
+
+The unsplit pass is the control. The split pass is the candidate. Cold
+fill is printed separately from the warm tok/s. The check fails if either
+pass returns a token other than 248046, if the split pass did not run
+both cards, or if the split warm speed is not above 1,035.61 tok/s.
+
+### Recorded timing run, 2026-12-22, two-half overlap
+
+**No score.** `run-split-timing.sh` built the layered-overlap worker and
+paused release `eea79cbd`. The unsplit control returned token 248046 on
+both the cold and warm passes. Cold fill was 106,730 ms. Warm speed was
+269.81 tok/s with 3,587 specialist copies. The split pass started and
+then the GPU host dropped off the network. After reboot, `/tmp` logs
+were gone, so no split token or warm speed was saved. The restore
+attempt logged `cuInit` result 999. The host then did a clean shutdown
+at 22:05:04 CST. `nct5525d-watchdog.service` reboots the machine after
+three failed GPU probes, and CUDA init was already failing. Production
+came back on release `eea79cbd`. Health, models, and ready returned 200.
+Port 18080 returned 000. Nothing was deployed.
+
+### Recorded timing retry, 2026-12-22, two-half overlap
+
+**New record.** The retry kept logs in `/home/bot/asm-split-timing-logs`.
+Both passes returned token 248046. The split pass ran both cards.
+
+| Pass | Cold fill | Warm speed | Copies |
+|---|---:|---:|---:|
+| Unsplit control | 105,470 ms | 791.88 tok/s | 3,607 |
+| Two-half split | 8,497 ms | 1,152.38 tok/s | 3,629 |
+| Previous record | — | 1,035.61 tok/s | — |
+
+The split warm speed is above 1,035.61 tok/s. Production was restored on
+release `eea79cbd`. Health, models, and ready returned 200. Port 18080
+returned 000. Nothing was deployed.
+
+### Deployed two-half worker, 2026-12-22
+
+The tested two-half worker is now serving port 8080 as
+`releases/twohalf-7f2de065`. The rebuilt GPU binary matched the timing
+binary (`sha256 5050faec…`). The installed worker is `sha256 7f2de065…`.
+The API and vision binaries are the copies from `eea79cbd`. Rollback is
+`run.previous`, which still starts `eea79cbd`. Health, models, and ready
+returned 200. A short reply returned `pong`. Port 18080 returned 000.
+GitHub was not changed.
 
 ## GPU token match and prefill speed
 

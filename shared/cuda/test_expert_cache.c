@@ -19,9 +19,12 @@ typedef struct { uint32_t count, padding[3]; Tile tiles[4095]; } Tasks;
 typedef struct { uint8_t padding[208]; uint64_t offset; } Layer;
 
 extern void expert_cache_init(void *);
+extern void expert_cache_begin_layer_pair(unsigned device);
+extern void expert_cache_end_layer_pair(void);
 extern unsigned expert_cache_begin_prefill(const Layer *, unsigned);
 extern void expert_cache_prefer_resident(void);
 extern unsigned expert_cache_next_prefill_wave(void);
+extern void expert_cache_arm_overlap(void);
 extern uint32_t *expert_cache_prepare_decode(const Layer *, unsigned);
 extern uint64_t g_expert_cache_misses;
 extern uint64_t g_expert_cache_budget_mb;
@@ -30,6 +33,9 @@ extern uint64_t g_exp_bundle_bytes;
 extern uint32_t pf_installed;
 extern void expert_cpu_submit(void);
 extern void expert_cpu_finish(void);
+extern int expert_cpu_enabled(void);
+extern uint32_t g_pf_wave_total;
+extern void *g_exp_tbl_event;
 
 /* Link the same model configuration and transfer ABI used by the worker. */
 uint32_t g_cfg_nlayers = 2 * LAYERS, g_cfg_nexp = EXPERTS, g_cfg_topk = TOP_K;
@@ -59,6 +65,7 @@ static unsigned bank_tbl_in_flight[2];
 static unsigned next_copy_ev;
 static unsigned next_tbl_ev;
 static unsigned stream_test_active;
+static unsigned overlap_test_active;
 static unsigned prev_stream_syncs;
 
 /* Only the clock is simulated: run the actual calibration, not a test flag. */
@@ -116,7 +123,14 @@ void cuda_htod_async(void *dst, const void *src, size_t bytes, void *stream) {
 }
 void cuda_host_register(void) {}
 void cuda_stream_sync(void *stream) {
-    assert(stream != &copy_stream);
+    /* The miss-overlap path waits for the copy stream before filling a bank.
+     * That wait does not retire the compute stream's task-table copy. */
+    if (stream == &copy_stream) {
+        memset(sources, 0, sizeof(sources));
+        bank_in_flight[0] = bank_in_flight[1] = 0;
+        issued = planes = 0;
+        return;
+    }
     resident_table = NULL;
     memset(sources, 0, sizeof(sources));
     bank_in_flight[0] = bank_in_flight[1] = 0;
@@ -150,6 +164,10 @@ int cuEventCreate(unsigned **event, unsigned flags) {
 int cuEventRecord(unsigned *event, void *stream) {
     unsigned idx = (unsigned)(event - events);
     unsigned kind = event_kind[idx];
+    if (overlap_test_active) {
+        *event = 1;
+        return 0;
+    }
     if (kind == 1 || kind == 2) {
         unsigned bank = kind - 1;
         assert(stream == &copy_stream);
@@ -175,6 +193,10 @@ int cuEventRecord(unsigned *event, void *stream) {
 int cuEventSynchronize(unsigned *event) {
     unsigned idx = (unsigned)(event - events);
     unsigned kind = event_kind[idx];
+    if (overlap_test_active) {
+        if (event == g_exp_tbl_event) resident_table = NULL;
+        return 0;
+    }
     if (kind == 1 || kind == 2) {
         unsigned bank = kind - 1;
         assert(bank_recorded[bank]);
@@ -204,6 +226,7 @@ int cuEventSynchronize(unsigned *event) {
 int cuStreamWaitEvent(void *stream, unsigned *event, unsigned flags) {
     unsigned idx = (unsigned)(event - events);
     unsigned kind = event_kind[idx];
+    if (overlap_test_active) return 0;
     assert(stream == g_stream && !flags && issued && *event == issued);
     if (kind == 1 || kind == 2) {
         unsigned bank = kind - 1;
@@ -307,6 +330,47 @@ static uint64_t generate_token(unsigned start) {
     return g_expert_cache_misses - before;
 }
 
+/* Both halves use 256 busy experts. Each also uses a different 128, so
+ * separate rankings retain more than one layer's share of the cache. */
+static void make_complementary_tiles(unsigned half) {
+    unsigned start = 0;
+    tasks.count = 0;
+    g_pf_B = PROMPT / 2 - half;
+    for (unsigned id = 0; id < EXPERTS; ++id) {
+        if (id >= 256 && (id - 256) / 128 != half) continue;
+        unsigned picks = id < 256 ? 56 : 16;
+        if (half && id == EXPERTS - 1) picks -= TOP_K;
+        unsigned end = start + picks;
+        for (unsigned pos = start; pos < end; pos += 32)
+            tasks.tiles[tasks.count++] = (Tile){id, pos, end, 0};
+        start = end;
+    }
+    assert(start == g_pf_B * TOP_K);
+}
+
+static uint64_t read_complementary_halves(void) {
+    uint64_t before = g_expert_cache_misses;
+    for (unsigned layer = 0; layer < LAYERS; ++layer) {
+        expert_cache_begin_layer_pair(pf_installed);
+        for (unsigned half = 0; half < 2; ++half) {
+            make_complementary_tiles(half);
+            run_layer(layer);
+        }
+        expert_cache_end_layer_pair();
+    }
+    return g_expert_cache_misses - before;
+}
+
+static void test_two_halves_share_one_layer_budget(void) {
+    assert(read_complementary_halves() == LAYERS * EXPERTS);
+    uint64_t warm = read_complementary_halves();
+    printf("complementary halves: %lu warm uploads, budget %u\n",
+           warm, LAYERS * (EXPERTS - HOT));
+    fflush(stdout);
+    assert(warm <= LAYERS * (EXPERTS - HOT));
+    assert(generate_token(HOT - TOP_K) == 0);
+}
+
 static void test_warm_prompt_keeps_hot_decode_experts(unsigned windows) {
     unsigned hot_start = EXPERTS - HOT;
     assert(read_prompt(hot_start, windows) >= LAYERS * EXPERTS);
@@ -384,6 +448,47 @@ static void test_stream_dependencies(void) {
            expected_miss_batches, tbl_waits, ring_waits);
 }
 
+/* A long prompt with CPU misses keeps seated experts on one wave, then
+ * copies the rest. The next wave must not rewrite the host task table
+ * while the previous table copy is still in flight. */
+static void test_overlap_keeps_the_live_task_table(void) {
+    enum { ROWS = PROMPT * TOP_K };
+    static uint32_t tok[ROWS], flat[ROWS];
+    static float weight[ROWS], input[PROMPT * WIDTH], output[PROMPT * WIDTH];
+    calibration_ns = 64;
+    init_model();
+    for (unsigned i = 0; i < ROWS; ++i) {
+        tok[i] = i / TOP_K;
+        flat[i] = i;
+        weight[i] = 1;
+    }
+    g_d_pf_moe_tok_idx = tok;
+    g_d_pf_router = flat;
+    g_d_pf_moe_sorted_w = weight;
+    g_d_pf_x = input;
+    g_d_pf_qkv = output;
+    stream_test_active = 1;
+    overlap_test_active = 1;
+    make_tiles(EXPERTS - HOT, 1);
+    Layer desc = {.offset = 0};
+    unsigned count = tasks.count;
+    assert(g_pf_B >= 1000);
+    assert(expert_cache_begin_prefill(&desc, 0) == count);
+    expert_cpu_submit();
+    expert_cache_arm_overlap();
+    expert_cache_prefer_resident();
+    unsigned tiles, waves = 0, rows = 0;
+    while ((tiles = expert_cache_next_prefill_wave())) {
+        waves++;
+        rows += tiles;
+    }
+    expert_cpu_finish();
+    stream_test_active = 0;
+    overlap_test_active = 0;
+    assert(waves > 1);
+    printf("overlap task table: waves=%u tiles=%u\n", waves, rows);
+}
+
 /* A 4096-token prompt must cross the long-prompt line and split into
  * overlap batches. Each batch owns only its own rows; the pitch the down
  * kernel uses is still the full sorted-row count. */
@@ -457,9 +562,14 @@ int main(int argc, char **argv) {
         test_peer_cpu_completion();
         return 0;
     }
+    if (!strcmp(argv[1], "overlap")) {
+        test_overlap_keeps_the_live_task_table();
+        return 0;
+    }
     init_model();
     if (!strcmp(argv[1], "single")) test_warm_prompt_keeps_hot_decode_experts(1);
     else if (!strcmp(argv[1], "split")) test_warm_prompt_keeps_hot_decode_experts(2);
+    else if (!strcmp(argv[1], "halves")) test_two_halves_share_one_layer_budget();
     else if (!strcmp(argv[1], "spills")) test_cold_decode_promotes_experts();
     else if (!strcmp(argv[1], "short")) test_short_followup_keeps_its_experts();
     else if (!strcmp(argv[1], "rerank")) test_hot_set_can_change();

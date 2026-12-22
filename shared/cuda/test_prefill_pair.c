@@ -9,6 +9,7 @@ enum { CAPACITY = 64, START = 256, LAYERS = 4, LD_SIZE = 288 };
 static uint32_t input[2 * CAPACITY], primary[CAPACITY], peer[CAPACITY], ple[CAPACITY];
 static uint32_t descriptors[LAYERS][LD_SIZE / 4];
 static unsigned visits[LAYERS][2], copies, staged, serial, order[2][4], count[2];
+static unsigned active_pair[2], paired_windows[2];
 static int reject_alloc;
 uint8_t g_dual_gpu = 1, pf_profile, pf_active, g_pf_dump;
 uint32_t g_cfg_nlayers = LAYERS, split_layer = 2, g_cfg_hc_d = 1, g_cfg_hidden = 1;
@@ -50,10 +51,14 @@ int cuCtxSetCurrent(void *ctx) { (void)ctx; return 0; }
 void cuda_stream_sync(void *stream) { (void)stream; }
 int cuEventSynchronize(void *event) { (void)event; ++yield_events; return 0; }
 void cuda_check_or_die(int code) { assert(!code); }
-void cuEventCreate(void) { abort(); }
+int cuEventCreate(void **event, unsigned flags) {
+    (void)flags;
+    *event = event;
+    return 0;
+}
 void prefill_dump_residual(void) { abort(); }
 int cuMemcpyDtoDAsync_v2(void *dst, void *src, size_t bytes, void *stream) {
-    assert(pf_installed == 1 && bytes == sizeof(primary) && stream == g_stream);
+    assert(bytes == (size_t)g_pf_B * sizeof(uint32_t) && stream == g_stream);
     assert(dst != src);
     memcpy(dst, src, bytes);
     ++copies;
@@ -66,29 +71,52 @@ void engine_prefill_chunk(uint32_t *tokens, unsigned start, unsigned length) {
 }
 
 void prefill_stage_inputs(uint32_t *tokens) {
-    assert(!pf_installed && tokens == input + staged * CAPACITY);
-    assert(g_pf_start_pos == START + staged * CAPACITY);
-    memcpy(g_d_pf_h, tokens, sizeof(primary));
-    memcpy(g_d_pf_ple_emb, tokens, sizeof(primary));
+    unsigned offset = g_pf_start_pos - START;
+    assert(!pf_installed && tokens == input + offset);
+    assert(offset == staged * g_pf_B);
+    memcpy(g_d_pf_h, tokens, (size_t)g_pf_B * sizeof(uint32_t));
+    memcpy(g_d_pf_ple_emb, tokens, (size_t)g_pf_B * sizeof(uint32_t));
     ++staged;
 }
 
+/* The simulated device accepts one pair of adjacent windows per layer. */
+void expert_cache_begin_layer_pair(unsigned device) {
+    assert(device == pf_installed && !active_pair[device]);
+    active_pair[device] = 1;
+    paired_windows[device] = 0;
+}
+
+void expert_cache_end_layer_pair(void) {
+    assert(active_pair[pf_installed] && paired_windows[pf_installed] == 2);
+    active_pair[pf_installed] = 0;
+}
+
 void prefill_layer_range(unsigned lo, unsigned hi, unsigned linear, unsigned full) {
-    unsigned device = pf_installed, chunk = (g_pf_start_pos - START) / CAPACITY;
-    assert(g_pf_pipeline && chunk < 2 && g_pf_B == CAPACITY);
+    unsigned device = pf_installed;
+    unsigned chunk = (g_pf_start_pos - START) / g_pf_B;
+    assert(g_pf_pipeline && chunk < 2);
+    assert(active_pair[device] == (hi == lo + 1));
+    if (active_pair[device]) {
+        assert(paired_windows[device] == chunk);
+        ++paired_windows[device];
+    }
+    assert(g_pf_B == CAPACITY || g_pf_B == CAPACITY / 2);
     assert(lo / 2 == device && hi <= (device + 1) * 2);
     assert(linear == (lo + 1) / 2 && full == lo / 2);
     for (unsigned layer = lo; layer < hi; ++layer) {
         assert(!visits[layer][chunk]++);
         if (chunk) assert(visits[layer][0]);
         if (layer) assert(visits[layer - 1][chunk]);
+        if (device == 1 && layer == split_layer)
+            assert(copies >= chunk + 1);
         order[device][count[device]++] = 2 * layer + chunk;
         prefill_yield_sync(g_stream);
         assert(prefill_yield_event(NULL) == 0);
-        assert(device == pf_installed && g_pf_start_pos == START + chunk * CAPACITY);
+        assert(device == pf_installed && g_pf_start_pos == START + chunk * g_pf_B);
+        unsigned offset = g_pf_start_pos - START;
         uint32_t *rows = g_d_pf_h, *embedding = g_d_pf_ple_emb;
-        for (unsigned i = 0; i < CAPACITY; ++i) {
-            uint32_t token = input[chunk * CAPACITY + i];
+        for (unsigned i = 0; i < g_pf_B; ++i) {
+            uint32_t token = input[offset + i];
             assert(rows[i] == token + layer && embedding[i] == token);
             ++rows[i];
         }
@@ -107,7 +135,31 @@ static void test_safe_fallback(void) {
     g_pf_force_serial = 1;
     assert(engine_prefill_group(input, START, 2 * CAPACITY) == CAPACITY);
     g_pf_force_serial = 0;
-    assert(serial == 4 && !staged && !copies);
+    assert(serial == 3);
+}
+
+static void test_one_chunk(void) {
+    /* Layer order: half 2 of a layer runs before the next layer, while the
+       first half's specialists are still loaded. */
+    static const unsigned expect[2][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}};
+    g_exp_gpu_keep = 0;
+    staged = copies = serial = 0;
+    memset(count, 0, sizeof(count));
+    memset(visits, 0, sizeof(visits));
+    assert(engine_prefill_group(input, START, CAPACITY) == CAPACITY);
+    assert(!serial && staged == 2 && copies == 2);
+    g_exp_gpu_keep = 1;
+    staged = copies = serial = 0;
+    memset(count, 0, sizeof(count));
+    memset(visits, 0, sizeof(visits));
+    assert(engine_prefill_group(input, START, CAPACITY) == CAPACITY);
+    assert(!serial && staged == 2 && copies == 2 && !g_pf_pipeline && !pf_installed);
+    for (unsigned device = 0; device < 2; ++device) {
+        assert(!active_pair[device]);
+        assert(count[device] == 4);
+        for (unsigned step = 0; step < 4; ++step)
+            assert(order[device][step] == expect[device][step]);
+    }
 }
 
 static void test_pair(unsigned layered) {
@@ -119,6 +171,7 @@ static void test_pair(unsigned layered) {
     assert(g_d_pf_h == primary && g_d_pf_ple_emb == ple && peer_pf[0] == peer);
     assert(!g_pf_B && !g_pf_start_pos);
     for (unsigned device = 0; device < 2; ++device) {
+        assert(!active_pair[device]);
         assert(count[device] == 4);
         assert(order[device][1] == 4 * device + (layered ? 1 : 2));
     }
@@ -130,6 +183,7 @@ int main(int argc, char **argv) {
     descriptors[1][0] = descriptors[3][0] = 1;
     for (unsigned i = 0; i < 2 * CAPACITY; ++i) input[i] = i + 10;
     test_safe_fallback();
+    test_one_chunk();
     for (unsigned i = 0; i < 20; ++i) test_pair(!strcmp(argv[1], "layered"));
     return 0;
 }

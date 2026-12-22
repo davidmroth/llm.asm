@@ -17,6 +17,7 @@ section .text
 global expert_partition
 global expert_rank_admit
 global expert_count_routes
+global expert_accumulate_routes
 
 ; void expert_count_routes(int *heat, unsigned nexp, const Tasks *tasks, unsigned count)
 ; Each tile ends at the group's limit, not the end of the tile. Counting
@@ -27,23 +28,28 @@ expert_count_routes:
     mov     ecx, esi
     xor     eax, eax
     rep     stosd
-    test    r9d, r9d
+    mov     rdi, r8
+    mov     ecx, r9d
+
+; Same arguments as expert_count_routes, retaining prior windows' counts.
+expert_accumulate_routes:
+    test    ecx, ecx
     jz      .done
 .tile:
     add     rdx, 16
     mov     eax, [rdx]
     cmp     eax, esi
     jae     .next
-    mov     ecx, [rdx + 8]
-    sub     ecx, [rdx + 4]
+    mov     r8d, [rdx + 8]
+    sub     r8d, [rdx + 4]
     jbe     .next
-    cmp     ecx, PART_TILE_TOKENS
+    cmp     r8d, PART_TILE_TOKENS
     jbe     .add
-    mov     ecx, PART_TILE_TOKENS
+    mov     r8d, PART_TILE_TOKENS
 .add:
-    add     [r8 + rax * 4], ecx
+    add     [rdi + rax * 4], r8d
 .next:
-    dec     r9d
+    dec     ecx
     jnz     .tile
 .done:
     ret

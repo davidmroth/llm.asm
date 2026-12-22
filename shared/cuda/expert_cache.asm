@@ -46,6 +46,7 @@ extern prefill_yield_event
 extern expert_cpu_init
 extern expert_cpu_enabled
 extern expert_count_routes
+extern expert_accumulate_routes
 extern expert_rank_admit
 
 %define EXP_STAGE_RING      16
@@ -125,7 +126,11 @@ g_exp_layer_pin0:           resq 1
 g_exp_layer_pin1:           resq 1
 g_exp_layer_bytes:          resq 1
 g_exp_layer_filled:         resd 2
+; Swap only the active pointer, not the counts, when the peer takes a turn.
+pair_routes:                resd 2 * MODEL_MAX_EXPERTS
+alignb 8
 g_cache_stamp:              resq 1
+g_exp_pair_routes:          resq 1
 global g_local_slots
 g_local_slots:              resq 1
 global g_exp_host_base
@@ -181,6 +186,13 @@ g_exp_miss_waves:           resb 1
 g_exp_overlap_pad:          resb 3
 ; GPU-only prefill: keep this many busy experts per layer at the MRU end.
 g_exp_gpu_keep:             resd 1
+; The overlap path reuses one host task table. Keep the previous HtoD alive
+; until this event says the copy finished.
+g_exp_tbl_armed:            resb 1
+g_exp_tbl_pad:              resb 3
+alignb 8
+global g_exp_tbl_event
+g_exp_tbl_event:            resq 1
 %ifdef STREAM_OVERLAP
 %include "expert_stream.inc"
 section .bss
@@ -1680,26 +1692,61 @@ expert_cache_prefer_resident:
     inc     r15d
     ret
 
-; The GPU-only wave fits the full layer. Rank it once, while the original
-; task ids are still available, without another device transfer or wait.
-expert_protect_hot:
-    push    rbx
-    push    r12
-    sub     rsp, MODEL_MAX_EXPERTS * 5 + 24
-    lea     r12, [rsp + 24 + MODEL_MAX_EXPERTS * 4]
-    mov     rdi, r12
+; edi = device. Only the GPU-only policy reserves room for a whole layer.
+; The other policies keep their own admission and eviction rules.
+global expert_cache_begin_layer_pair
+expert_cache_begin_layer_pair:
+    cmp     dword [rel g_exp_gpu_keep], 0
+    je      .done
+    imul    eax, edi, MODEL_MAX_EXPERTS * 4
+    lea     rdi, [rel pair_routes]
+    add     rdi, rax
+    mov     [rel g_exp_pair_routes], rdi
     mov     ecx, [rel g_cfg_nexp]
     xor     eax, eax
-    rep     stosb
-    lea     rdi, [rsp + 24]
+    rep     stosd
+.done:
+    ret
+
+global expert_cache_end_layer_pair
+expert_cache_end_layer_pair:
+    mov     rdi, [rel g_exp_pair_routes]
+    test    rdi, rdi
+    jz      .done
+    mov     qword [rel g_exp_pair_routes], 0
+    jmp     expert_protect_counts
+.done:
+    ret
+
+; Never demote the first half's slots before the second half has used them.
+expert_protect_hot:
+    cmp     qword [rel g_exp_pair_routes], 0
+    jne     .done
+    sub     rsp, MODEL_MAX_EXPERTS * 4 + 8
+    mov     rdi, rsp
     mov     esi, [rel g_cfg_nexp]
     mov     rdx, [rel g_exp_dma_base]
     add     rdx, DMA_OFF_PF_IN
     mov     ecx, [rel g_pf_wave_total]
     call    expert_count_routes
-    lea     rax, [rsp + 24]
-    mov     [rsp], rax
-    mov     [rsp + 8], r12
+    mov     rdi, rsp
+    call    expert_protect_counts
+    add     rsp, MODEL_MAX_EXPERTS * 4 + 8
+.done:
+    ret
+
+; rdi = complete layer counts, independent of window and upload order.
+expert_protect_counts:
+    push    rbx
+    push    r12
+    sub     rsp, MODEL_MAX_EXPERTS + 24
+    mov     r12, rdi
+    mov     [rsp], r12
+    lea     rdi, [rsp + 24]
+    mov     [rsp + 8], rdi
+    mov     ecx, [rel g_cfg_nexp]
+    xor     eax, eax
+    rep     stosb
     mov     eax, [rel g_cfg_nexp]
     mov     [rsp + 16], eax
     mov     eax, [rel g_exp_gpu_keep]
@@ -1708,21 +1755,23 @@ expert_protect_hot:
     call    expert_rank_admit
     xor     ebx, ebx
 .expert:
-    cmp     dword [rsp + 24 + rbx * 4], 0
+    cmp     dword [r12 + rbx * 4], 0
     je      .next
-    cmp     byte [r12 + rbx], 0
+    cmp     byte [rsp + 24 + rbx], 0
     jne     .next
     mov     eax, [rel g_pf_cur_layer]
     imul    eax, [rel g_cfg_nexp]
     add     eax, ebx
     mov     rdx, [rel g_exp_key_to_slot]
     mov     edi, [rdx + rax * 4]
+    test    edi, edi
+    js      .next
     call    lru_demote
 .next:
     inc     ebx
     cmp     ebx, [rel g_cfg_nexp]
     jb      .expert
-    add     rsp, MODEL_MAX_EXPERTS * 5 + 24
+    add     rsp, MODEL_MAX_EXPERTS + 24
     pop     r12
     pop     rbx
     ret
@@ -1774,6 +1823,15 @@ expert_cache_begin_prefill:
 %endif
     mov     eax, [rbx + DMA_OFF_PF_IN]
     mov     [rel g_pf_wave_total], eax
+    mov     rdi, [rel g_exp_pair_routes]
+    test    rdi, rdi
+    jz      .ready
+    mov     esi, [rel g_cfg_nexp]
+    lea     rdx, [rbx + DMA_OFF_PF_IN]
+    mov     ecx, eax
+    call    expert_accumulate_routes
+    mov     eax, [rel g_pf_wave_total]
+.ready:
 
     add     rsp, 8
     pop     r12
@@ -1801,6 +1859,10 @@ expert_cache_rewind_prefill:
 ; the wave task table to g_d_pf_moe_tasks. Returns 0 when all tiles complete.
 ; ----------------------------------------------------------------------------
 expert_cache_next_prefill_wave:
+    ; The batches below reuse a bank after the copy finishes, while the
+    ; kernel that still reads those weights is running. A 4,096-token
+    ; read on that path returned token 196. The overlap scheduler records
+    ; the compute stream before it fills a bank again.
     cmp     byte [rel g_exp_overlap], 0
     jne     expert_overlap_wave
     push    rbx
@@ -2189,6 +2251,45 @@ expert_hold_miss:
     mov     edi, 1
     call    sys_exit_group
 
+; The host task table must stay unchanged until its HtoD finishes.
+expert_ensure_table_event:
+    cmp     qword [rel g_exp_tbl_event], 0
+    jne     .have
+    push    rbx
+    lea     rdi, [rel g_exp_tbl_event]
+    mov     esi, 2
+    call    cuEventCreate wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_event]
+    call    cuda_check_or_die
+    pop     rbx
+.have:
+    ret
+
+expert_wait_table_copy:
+    cmp     byte [rel g_exp_tbl_armed], 0
+    je      .done
+    call    expert_ensure_table_event
+    mov     rdi, [rel g_exp_tbl_event]
+    call    prefill_yield_event
+    mov     edi, eax
+    lea     rsi, [rel op_copy_sync_ev]
+    call    cuda_check_or_die
+    mov     byte [rel g_exp_tbl_armed], 0
+.done:
+    ret
+
+expert_record_table_copy:
+    call    expert_ensure_table_event
+    mov     rdi, [rel g_exp_tbl_event]
+    mov     rsi, [rel g_stream]
+    call    cuEventRecord wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_copy_record]
+    call    cuda_check_or_die
+    mov     byte [rel g_exp_tbl_armed], 1
+    ret
+
 ; Seated experts return first. The caller runs their math, then the next
 ; call copies misses on the copy stream into seats that are empty or temporary.
 expert_overlap_wave:
@@ -2204,6 +2305,7 @@ expert_overlap_wave:
     mov     [rsp], rax
     add     rax, DMA_OFF_PF_WAVE - DMA_OFF_PF_IN
     mov     [rsp + 8], rax
+    call    expert_wait_table_copy
     cmp     byte [rel g_exp_overlap_phase], 0
     jne     .misses
     xor     ebp, ebp
@@ -2331,6 +2433,7 @@ expert_overlap_wave:
     shl     rdx, 4
     mov     rcx, [rel g_stream]
     call    cuda_htod_async
+    call    expert_record_table_copy
     mov     eax, ebp
     jmp     .leave
 .done:

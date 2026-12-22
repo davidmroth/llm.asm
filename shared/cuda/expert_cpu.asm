@@ -221,6 +221,8 @@ fill_layer_admit:
     xor     eax, eax
 .have_free:
     mov     r14d, eax
+    ; Both halves of this layer share these seats. The scheduler runs the
+    ; second half before the next layer, so it hits what this half seats.
     lea     rdi, [rel heat_counts]
     mov     esi, r13d
     mov     rdx, [rel g_exp_dma_base]

@@ -22,6 +22,10 @@ _FILL = "Resident fill"
 _PREFILL = "Prefill"
 _TOKEN = "First token"
 _HITS = "Expert hits"
+_COLD_TOKEN = "Cold token"
+_COLD_PARALLEL = "Cold parallel"
+_WARM_PARALLEL = "Warm parallel"
+_LABELS = {_CACHE, _FILL, _PREFILL, _TOKEN, _HITS, _COLD_TOKEN, _COLD_PARALLEL, _WARM_PARALLEL}
 
 
 class ResidentLogError(ValueError):
@@ -45,6 +49,10 @@ class ResidentPrefill:
     hits: int
     uses: int
     copies: int
+    # Historical resident logs predate the two-pass correctness check.
+    cold_token: int | None = None
+    cold_parallel: int | None = None
+    warm_parallel: int | None = None
 
 
 def parse_resident_log(text: str) -> ResidentPrefill:
@@ -69,7 +77,18 @@ def parse_resident_log(text: str) -> ResidentPrefill:
         hits=hits,
         uses=uses,
         copies=copies,
+        cold_token=_whole(fields[_COLD_TOKEN], _COLD_TOKEN) if _COLD_TOKEN in fields else None,
+        cold_parallel=_parallel(fields, _COLD_PARALLEL),
+        warm_parallel=_parallel(fields, _WARM_PARALLEL),
     )
+
+
+def _parallel(fields: dict[str, str], label: str) -> int | None:
+    if label not in fields:
+        return None
+    if fields[label] not in {"0", "1"}:
+        raise ResidentLogError(f"{label} must be 0 or 1")
+    return int(fields[label])
 
 
 def gate_failures(report: ResidentPrefill) -> list[str]:
@@ -83,6 +102,8 @@ def gate_failures(report: ResidentPrefill) -> list[str]:
         )
     if report.first_token != MATCH_TOKEN:
         failures.append(f"first token {report.first_token}, want {MATCH_TOKEN}")
+    if report.cold_token is not None and report.cold_token != report.first_token:
+        failures.append(f"cold token {report.cold_token} differs from warm token {report.first_token}")
     if report.prefill_tok_s <= MIN_PREFILL_TOK_S:
         failures.append(
             f"prefill {report.prefill_tok_s:.2f} tok/s is not above {MIN_PREFILL_TOK_S:.0f}"
@@ -126,7 +147,7 @@ def _labeled_fields(text: str) -> dict[str, str]:
     for raw in text.splitlines():
         label, sep, rest = raw.partition(":")
         key = " ".join(label.split())
-        if sep and key in {_CACHE, _FILL, _PREFILL, _TOKEN, _HITS} and key not in found:
+        if sep and key in _LABELS and key not in found:
             found[key] = rest.strip()
     return found
 

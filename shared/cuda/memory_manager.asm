@@ -326,6 +326,13 @@ g_host_dma_pad:     resb MODEL_HOST_DMA_PAD
 %endif
 g_prev_tok1:        resq 1
 g_prev_tok2:        resq 1
+
+; A fresh prompt has no preceding tokens, even with the expert cache warm.
+%macro RESET_PLE_HISTORY 0
+    mov     eax, [rel g_cfg_eos]
+    mov     [rel g_prev_tok1], rax
+    mov     [rel g_prev_tok2], rax
+%endmacro
 g_statbuf:          resb STAT_SIZE
 
 section .text
@@ -433,8 +440,7 @@ qwen4_init:
     mov     [rel g_cfg_ple_dil], eax
     mov     eax, [r14 + Q4H_EOS_TOKEN_ID]
     mov     [rel g_cfg_eos], eax
-    mov     [rel g_prev_tok1], rax
-    mov     [rel g_prev_tok2], rax
+    RESET_PLE_HISTORY
     mov     eax, [r14 + Q4H_RMS_EPS]
     mov     [rel g_cfg_rms_eps], eax
     mov     eax, [r14 + Q4H_ROPE_THETA]
@@ -999,17 +1005,12 @@ qwen4_init:
     shl     eax, 1
     add     eax, r15d           ; qkv_dim
     shl     rax, 2
-    ; Ensure g_d_pf_qkv fits max(qkv_dim*4, hc_d*4, 2*q_dim*4, topk*moe_inter*4, topk*hidden*4) * unit
+    ; QKV also holds the final topk * hidden scatter until all waves finish.
     mov     ecx, [rel g_cfg_hc_d]
     shl     rcx, 2
     cmp     rax, rcx
     cmovb   rax, rcx
     lea     rcx, [r14 * 8]      ; 2*q_dim*4
-    cmp     rax, rcx
-    cmovb   rax, rcx
-    mov     ecx, [rel g_cfg_topk]
-    imul    ecx, [rel g_cfg_moe_inter]
-    shl     rcx, 2
     cmp     rax, rcx
     cmovb   rax, rcx
     mov     ecx, [rel g_cfg_topk]
@@ -1057,15 +1058,10 @@ qwen4_init:
     imul    rax, rbp
     PF_SIZE rax, g_d_pf_z
 
-    ; Ensure g_d_pf_attn_out fits max(v_dim*4, q_dim*4, 2*sh_inter*4) * unit
-    mov     eax, r15d
-    cmp     eax, r14d
-    cmovb   eax, r14d
+    mov     edi, r15d
+    mov     esi, r14d
+    call    prefill_attention_width
     shl     rax, 2
-    mov     ecx, [rel g_cfg_sh_inter]
-    shl     rcx, 3
-    cmp     rax, rcx
-    cmovb   rax, rcx
     imul    rax, rbp
     PF_SIZE rax, g_d_pf_attn_out
 
@@ -1270,30 +1266,7 @@ qwen4_init:
     mov     rsi, r13
     call    cuda_host_register
 
-    ; Bind disjoint phase aliases
-    mov     rax, [rel g_d_pf_qkv]
-    mov     [rel g_d_pf_hc_up], rax
-    mov     [rel g_d_pf_ple_qn], rax
-    mov     [rel g_d_pf_qg], rax
-    mov     [rel g_d_pf_moe_act], rax
-    mov     [rel g_d_pf_ple_k], rax
-    mov     [rel g_d_pf_ple_gnorm], rax
-
-    mov     rax, [rel g_d_pf_z]
-    mov     [rel g_d_pf_q], rax
-    mov     [rel g_d_pf_moe_xq], rax
-    mov     [rel g_d_pf_ple_v], rax
-
-    mov     rax, [rel g_d_pf_qkv_conv]
-    mov     [rel g_d_pf_gate], rax
-    mov     [rel g_d_pf_moe_xmeta], rax
-    mov     [rel g_d_pf_ple_kn], rax
-    mov     [rel g_d_pf_ple_cout], rax
-
-    mov     rax, [rel g_d_pf_attn_out]
-    mov     [rel g_d_pf_sh_gu], rax
-    mov     rax, [rel g_d_pf_hnorm]
-    mov     [rel g_d_pf_ple_gated], rax
+    call    prefill_bind_aliases
 
     ; 6. Create non-blocking stream, init expert cache & capture graphs
     call    cuda_stream_create
@@ -1485,6 +1458,54 @@ peer_prefill_input:
 %endif
 %endif
 
+section .text.prefill_layout progbits alloc exec nowrite
+global prefill_attention_width, prefill_bind_aliases
+; Return the largest FP32 row sharing attention scratch (edi=v_dim, esi=q_dim).
+prefill_attention_width:
+    mov     eax, edi
+    cmp     eax, esi
+    cmovb   eax, esi
+    mov     ecx, [rel g_cfg_sh_inter]
+    shl     rcx, 1
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     ecx, [rel g_cfg_topk]
+    mov     edx, [rel g_cfg_moe_inter]
+    imul    rcx, rdx
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    ret
+
+; Bind before the peer copies and rebases the complete scratch pointer table.
+prefill_bind_aliases:
+    mov     rax, [rel g_d_pf_qkv]
+    mov     [rel g_d_pf_hc_up], rax
+    mov     [rel g_d_pf_ple_qn], rax
+    mov     [rel g_d_pf_qg], rax
+    mov     [rel g_d_pf_ple_k], rax
+    mov     [rel g_d_pf_ple_gnorm], rax
+
+    mov     rax, [rel g_d_pf_z]
+    mov     [rel g_d_pf_q], rax
+    mov     [rel g_d_pf_moe_xq], rax
+    mov     [rel g_d_pf_ple_v], rax
+
+    mov     rax, [rel g_d_pf_qkv_conv]
+    mov     [rel g_d_pf_gate], rax
+    mov     [rel g_d_pf_moe_xmeta], rax
+    mov     [rel g_d_pf_ple_kn], rax
+    mov     [rel g_d_pf_ple_cout], rax
+
+    ; Sorted gate rows from later waves must not overwrite earlier results
+    ; in QKV, which are scattered by token and rank. Attention is done here
+    ; and the shared projection starts only after the expert sum.
+    mov     rax, [rel g_d_pf_attn_out]
+    mov     [rel g_d_pf_moe_act], rax
+    mov     [rel g_d_pf_sh_gu], rax
+    mov     rax, [rel g_d_pf_hnorm]
+    mov     [rel g_d_pf_ple_gated], rax
+    ret
+
 ; ----------------------------------------------------------------------------
 ; void prefill_zero_recurrent(void)
 ; Zeros DeltaNet, PLE, and attention memory on GPU 0 so a second prefill
@@ -1492,9 +1513,11 @@ peer_prefill_input:
 ; Q4 keeps this state on GPU 0. Leaving the attention memory in place makes
 ; the repeated prompt route elsewhere and count those loads as cache misses.
 ; ----------------------------------------------------------------------------
+section .text.prefill_reset progbits alloc exec nowrite
 global prefill_zero_recurrent
 prefill_zero_recurrent:
     push    rbx
+    RESET_PLE_HISTORY
     mov     eax, [rel g_cfg_n_lin_layers]
     imul    rax, [rel g_lin_ssm_stride]
     mov     rdi, [rel g_d_lin_ssm]
@@ -1552,6 +1575,7 @@ prefill_zero_recurrent:
 .zero_skip:
     ret
 
+section .text
 ; ----------------------------------------------------------------------------
 %ifdef ENGINE_WORKER
 section .bss
@@ -1742,9 +1766,7 @@ global qwen4_reset
 engine_reset:
 qwen4_reset:
     push    rbx
-    mov     eax, [rel g_cfg_eos]
-    mov     [rel g_prev_tok1], rax
-    mov     [rel g_prev_tok2], rax
+    RESET_PLE_HISTORY
     ; Cancelled prefill may still be queued. Reset in stream order, leaving
     ; the model and captured graphs intact. Optional allocations can be absent.
     lea     rbx, [rel reset_table]

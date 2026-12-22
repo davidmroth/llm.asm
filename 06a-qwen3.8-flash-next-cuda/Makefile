@@ -172,6 +172,9 @@ $(BUILD)/test_prefill_cpu.o: $(SHARED_CUDA)/test_prefill_cpu.asm $(SHARED_CUDA)/
 $(BUILD)/test_prefill_cpu: $(BUILD)/test_prefill_cpu.o $(BUILD)/expert_gem.o $(BUILD)/expert_partition.o $(BUILD)/prefill_split.o
 	$(LD) -z noexecstack $^ -o $@
 
+$(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout: $(BUILD)/test_prefill_%: $(SHARED_CUDA)/test_prefill_%.c $(BUILD)/memory_manager.o $(BUILD)/ple.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--gc-sections $^ -o $@
+
 $(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_clock_ns $^ -pthread -o $@
 
@@ -191,17 +194,21 @@ $(BUILD)/test_moe_worker.o: $(SHARED_CUDA)/test_moe_worker.asm $(ENGINE_HDRS) | 
 $(BUILD)/test_moe_worker: $(BUILD)/test_moe_worker.o $(BUILD)/worker_main.o $(BUILD)/moe_account.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
 	$(LD) -z noexecstack $^ -o $@
 
-test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_expert_cache $(BUILD)/test_moe_account $(BUILD)/test_moe_worker
+test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout $(BUILD)/test_expert_cache $(BUILD)/test_moe_account $(BUILD)/test_moe_worker
+	$(BUILD)/test_prefill_reset
+	$(BUILD)/test_prefill_layout
 	$(BUILD)/test_moe_account
 	python3 $(SHARED_CUDA)/test_moe_worker.py $(BUILD)/test_moe_worker
 	python3 $(SHARED_CUDA)/test_prefill_cpu.py $(BUILD)/test_prefill_cpu
 	$(BUILD)/test_expert_cache single
 	$(BUILD)/test_expert_cache split
+	$(BUILD)/test_expert_cache halves
 	$(BUILD)/test_expert_cache spills
 	$(BUILD)/test_expert_cache short
 	$(BUILD)/test_expert_cache rerank
 	$(BUILD)/test_expert_cache peer
 ifeq ($(OVERLAP),1)
+	$(BUILD)/test_expert_cache overlap
 	$(BUILD)/test_expert_cache stream
 	$(BUILD)/test_expert_cache long
 endif

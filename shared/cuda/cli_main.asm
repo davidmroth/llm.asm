@@ -29,6 +29,7 @@ extern str_eq
 extern parse_u64
 extern write_cstr
 extern write_u64
+extern moe_enabled, moe_reply, moe_reset, moe_begin, moe_end, moe_collect, moe_parallel
 extern write_f64_2dp
 
 extern tok_encode_bpe
@@ -123,6 +124,12 @@ msg_fill_u:     db " ms", 10, 0
 msg_prefill_u:  db " prompt tokens (", 0
 msg_prefill_u2: db " tok/s, TTFT ", 0
 msg_prefill_u3: db " ms)", 10, 0
+msg_stages:     db "Stages ns   : ", 0
+msg_stage_sp:   db " ", 0
+msg_stage_nl:   db 10, 0
+msg_cold_token: db "Cold token: ", 0
+msg_cold_parallel: db "Cold parallel: ", 0
+msg_warm_parallel: db "Warm parallel: ", 0
 msg_first:      db "First token: ", 0
 msg_gen_hdr:    db "Generated token IDs: ", 0
 msg_sp:         db " ", 0
@@ -793,6 +800,10 @@ _start:
     mov     edi, 1
     lea     rsi, [rel msg_fill_u]
     call    write_cstr
+    lea     rsi, [rel msg_cold_token]
+    call    print_first_token
+    lea     rsi, [rel msg_cold_parallel]
+    call    print_parallel
     call    prefill_zero_recurrent
     mov     qword [rel g_expert_cache_hits], 0
     mov     qword [rel g_expert_cache_misses], 0
@@ -800,6 +811,10 @@ _start:
     mov     byte [rel bench_pass], 1
     call    sys_clock_ns
     mov     [rel g_t0_ns], rax
+    mov     byte [rel moe_enabled], 1
+    call    moe_reset
+    xor     edi, edi
+    call    moe_begin
     xor     r14d, r14d
     lea     r15, [r12 - 1]
     jmp     .bp_lp
@@ -807,6 +822,13 @@ _start:
 .prefill_done:
     call    sys_clock_ns
     sub     rax, [rel g_t0_ns]
+    mov     r15, rax
+    cmp     byte [rel moe_enabled], 0
+    je      .timed
+    call    moe_collect
+    call    moe_end
+.timed:
+    mov     rax, r15
     cvtsi2sd xmm1, rax
     cvtsi2sd xmm2, r12
     mulsd   xmm2, [rel f64_1e9]
@@ -837,21 +859,16 @@ _start:
     lea     rsi, [rel msg_prefill_u3]
     call    write_cstr
     add     rsp, 16
+    cmp     byte [rel moe_enabled], 0
+    je      .stages_done
+    call    print_read_stages
+    lea     rsi, [rel msg_warm_parallel]
+    call    print_parallel
+.stages_done:
     cmp     byte [rel g_have_first], 0
     je      .start_decode
-    push    rbx
-    sub     rsp, 8
-    mov     edi, 1
     lea     rsi, [rel msg_first]
-    call    write_cstr
-    mov     edi, 1
-    mov     esi, [rel g_first_token]
-    call    write_u64
-    mov     edi, 1
-    lea     rsi, [rel msg_nl]
-    call    write_cstr
-    add     rsp, 8
-    pop     rbx
+    call    print_first_token
 
 .start_decode:
     call    sys_clock_ns
@@ -1014,3 +1031,76 @@ _start:
     call    write_cstr
     mov     edi, 1
     call    sys_exit_group
+
+; Report the schedule actually run, including a silent serial fallback.
+print_parallel:
+    movzx   eax, byte [rel moe_parallel]
+    jmp     print_labeled_number
+print_first_token:
+    mov     eax, [rel g_first_token]
+print_labeled_number:
+    push    rax
+    mov     edi, 1
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rsp]
+    call    write_u64
+    pop     rax
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    jmp     write_cstr
+
+; Warm-pass read account: drive, memory copy, card copy, math, card wait.
+print_read_stages:
+    push    rbx
+    push    r12
+    sub     rsp, 56
+    xor     eax, eax
+    mov     rcx, 5
+    mov     rdi, rsp
+    rep     stosq
+    xor     ebx, ebx
+.card:
+    cmp     ebx, 2
+    jge     .show
+    imul    eax, ebx, 80
+    lea     r12, [rel moe_reply]
+    add     r12, rax
+    xor     ecx, ecx
+.field:
+    cmp     ecx, 5
+    jge     .next
+    mov     rax, [r12 + rcx*8]
+    add     [rsp + rcx*8], rax
+    inc     ecx
+    jmp     .field
+.next:
+    inc     ebx
+    jmp     .card
+.show:
+    mov     edi, 1
+    lea     rsi, [rel msg_stages]
+    call    write_cstr
+    xor     ebx, ebx
+.num:
+    cmp     ebx, 5
+    jge     .nl
+    test    ebx, ebx
+    jz      .value
+    mov     edi, 1
+    lea     rsi, [rel msg_stage_sp]
+    call    write_cstr
+.value:
+    mov     edi, 1
+    mov     rsi, [rsp + rbx*8]
+    call    write_u64
+    inc     ebx
+    jmp     .num
+.nl:
+    mov     edi, 1
+    lea     rsi, [rel msg_stage_nl]
+    call    write_cstr
+    add     rsp, 56
+    pop     r12
+    pop     rbx
+    ret

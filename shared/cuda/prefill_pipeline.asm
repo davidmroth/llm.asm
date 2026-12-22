@@ -23,6 +23,8 @@ extern sys_clock_ns
 %endif
 extern pf_window_ready
 extern prefill_layer_range
+extern expert_cache_begin_layer_pair
+extern expert_cache_end_layer_pair
 extern g_pf_pipeline
 extern g_pf_force_serial
 extern pthread_create
@@ -140,6 +142,13 @@ run_windows:
     mov     rsi, [rsp + 224]
     test    rsi, rsi
     jz      .subwindows
+    cmp     dword [rel pair_rest], 0
+    je      .fill_pair
+    call    ensure_handoff
+    test    eax, eax
+    jz      .fallback
+.fill_pair:
+    mov     rsi, [rsp + 224]
     lea     rdi, [rsp + 32]
     mov     edx, [rsp + 232]
     call    fill_chunk_pair
@@ -241,8 +250,9 @@ prefill_stage_thread:
     ret
 
 ; rdi = Stage *
-; Layer-major order keeps a layer's experts hot across both windows. For a
-; full-chunk pipeline, each window traverses the entire stage instead.
+; Layer-major order keeps a layer's experts hot across both windows. A
+; single chunk always uses that order. A full-chunk pipeline can still
+; traverse the whole stage when the windows are already two chunks.
 run_stage:
     push    rbx
     push    r12
@@ -299,24 +309,55 @@ run_stage:
 %ifdef PREFILL_PAIR
     call    stage_pair_input
 %endif
-    mov     edi, r13d
     mov     esi, r13d
     inc     esi
 %ifdef PREFILL_pipeline
+    ; A single chunk stays on one layer at a time so the second half finds
+    ; the specialists the first half just loaded. A full-stage window would
+    ; drop them before the second half returned.
+%ifdef PREFILL_PAIR
+    cmp     dword [rel pair_rest], 0
+    jne     .range_ready
+%endif
     cmp     qword [rbx + WIN_SOURCE], 0
     cmovne  esi, [r12 + ST_HI]
+.range_ready:
 %endif
     mov     [rsp + 8], esi
+    ; A stage-wide pass visits other layers before its second window.
+    ; Only adjacent windows of the same layer share a retention decision.
+    lea     eax, [r13 + 1]
+    cmp     esi, eax
+    jne     .run_range
+    test    r14d, r14d
+    jnz     .run_range
+    mov     edi, [r12 + ST_DEV]
+    call    expert_cache_begin_layer_pair
+.run_range:
+    mov     edi, r13d
+    mov     esi, [rsp + 8]
     mov     edx, [rsp]
     mov     ecx, [rsp + 4]
     call    prefill_layer_range
+    test    r14d, r14d
+    jz      .range_done
+    lea     eax, [r13 + 1]
+    cmp     [rsp + 8], eax
+    jne     .range_done
+    call    expert_cache_end_layer_pair
+.range_done:
     mov     eax, [r12 + ST_HI]
     cmp     [rsp + 8], eax
     jne     .unlock
     cmp     dword [r12 + ST_DEV], 0
     jne     .late_dump
+%ifdef PREFILL_PAIR
+    cmp     dword [rel pair_rest], 0
+    jne     .copy_residual
+%endif
     cmp     qword [rbx + WIN_SOURCE], 0
     jne     .publish
+.copy_residual:
     mov     rax, r14
     lea     r10, [rel handoff]
     mov     rdi, [r10 + rax*8]
