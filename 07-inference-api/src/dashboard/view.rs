@@ -212,6 +212,7 @@ pub struct DashboardView {
     pub cache: SummaryCard,
     pub service: SummaryCard,
     pub filter_counts: FilterCounts,
+    pub group_count: usize,
     pub requests: Vec<RequestRowView>,
 }
 
@@ -291,12 +292,16 @@ pub fn build<'a>(
         .rev()
         .filter(|&i| query.filter.matches(&samples[i]))
         .collect();
-    let pages = matching.len().div_ceil(PAGE_SIZE).max(1);
+    let groups = group_matching(&samples, &matching);
+    let pages = groups.len().div_ceil(PAGE_SIZE).max(1);
     let page = query.page.clamp(1, pages);
     let start = (page - 1) * PAGE_SIZE;
-    let indices = &matching[start..matching.len().min(start + PAGE_SIZE)];
-    let requests = build_requests(&samples, context_limit, indices);
-    let rows = indices.iter().rev().map(|&i| &history[i]).collect();
+    let page_groups = &groups[start..groups.len().min(start + PAGE_SIZE)];
+    let indices: Vec<usize> = page_groups.iter().flatten().copied().collect();
+    let requests = build_requests(&samples, context_limit, &indices);
+    let mut history_indices = indices.clone();
+    history_indices.sort_unstable();
+    let rows = history_indices.iter().map(|&i| &history[i]).collect();
     let context_label = context_limit.map(|c| format!("{}k ctx", c / 1024));
     let gpus: Vec<_> = devices.iter().map(build_gpu_card).collect();
     (
@@ -318,10 +323,36 @@ pub fn build<'a>(
             cache: build_cache_card(stats, &samples),
             service: build_service_card(stats),
             filter_counts: count_filters(&samples),
+            group_count: groups.len(),
             requests,
         },
         rows,
     )
+}
+
+fn group_key(sample: &Sample) -> String {
+    match &sample.conversation_id {
+        Some(id) => format!("c:{id}"),
+        None => format!("r:{}", sample.id),
+    }
+}
+
+/// Newest matching request first. Requests that share a conversation id stay
+/// together, ordered by the newest member. A request with no conversation id
+/// is its own group, keyed by the numeric request id.
+fn group_matching(samples: &[Sample], matching: &[usize]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for &sample_index in matching {
+        let key = group_key(&samples[sample_index]);
+        if let Some(&group_index) = index.get(&key) {
+            groups[group_index].push(sample_index);
+        } else {
+            index.insert(key, groups.len());
+            groups.push(vec![sample_index]);
+        }
+    }
+    groups
 }
 
 fn count_filters(requests: &[Sample]) -> FilterCounts {

@@ -273,8 +273,11 @@ th {
 th .th-label { display: inline-flex; align-items: center; gap: 5px; }
 th.num, td.num { text-align: right; }
 th.num .th-label { justify-content: flex-end; }
-tbody tr.req-row { cursor: pointer; }
-tbody tr.req-row:hover { background: rgba(126, 182, 255, 0.05); }
+tbody tr.req-row, tbody tr.group-row { cursor: pointer; }
+tbody tr.req-row:hover, tbody tr.group-row:hover { background: rgba(126, 182, 255, 0.05); }
+tbody tr.group-row { background: rgba(126, 182, 255, 0.04); }
+tbody tr.group-member td:first-child { padding-left: 28px; }
+.group-count { margin-left: 8px; color: var(--dim); font-size: 12px; font-weight: 600; }
 .pending-placeholder {
   display: block;
   width: 70px;
@@ -391,6 +394,8 @@ footer { margin-top: 18px; }
   #rows td { border: 0; min-width: 0; padding: 0; overflow-wrap: anywhere; }
   #rows td[data-label] { display: none; }
   #rows tr[aria-expanded="true"] { border-radius: 12px 12px 0 0; border-bottom: none; }
+  #rows tr.group-member { margin-top: 0; border-radius: 0; border-top: none; }
+  #rows tr.group-member td:first-child { padding-left: 12px; }
   #rows tr[aria-expanded="true"] td[data-label] {
     display: block;
     grid-column: 1 / -1;
@@ -403,8 +408,8 @@ footer { margin-top: 18px; }
   #rows .detail-row { margin: 0; border-radius: 0 0 12px 12px; padding-block: 12px; }
   #rows .detail-row td { grid-column: 1 / -1; background: none; }
   #rows .detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); }
-  #rows .req-row:has(.copy-id) { position: relative; }
-  #rows .req-row:has(.copy-id) td:nth-child(2) { padding-right: 52px; }
+  #rows .req-row:has(.copy-id), #rows .group-row:has(.copy-id) { position: relative; }
+  #rows .req-row:has(.copy-id) td:nth-child(2), #rows .group-row:has(.copy-id) td:nth-child(2) { padding-right: 52px; }
   #rows .copy-id {
     position: absolute;
     right: 6px;
@@ -415,8 +420,8 @@ footer { margin-top: 18px; }
     color: var(--blue);
     font-size: 12px;
   }
-  #rows .req-row td:first-child { min-height: 44px; display: flex; align-items: center; }
-  #rows .req-row td:nth-child(2) { align-self: start; padding-top: 10px; }
+  #rows .req-row td:first-child, #rows .group-row td:first-child { min-height: 44px; display: flex; align-items: center; }
+  #rows .req-row td:nth-child(2), #rows .group-row td:nth-child(2) { align-self: start; padding-top: 10px; }
   #rows .split-wrap, #rows .cell-bar, #rows .out-wrap { flex-wrap: wrap; min-width: 0; }
   #rows .conversation-link { min-height: 44px; }
   .chev { color: var(--mint); }
@@ -428,7 +433,7 @@ footer { margin-top: 18px; }
   .controls button { padding-inline: 7px; }
   #poll-state svg, #rows .pill svg { display: none; }
   #rows tr { padding-inline: 8px; }
-  #rows .req-row td:first-child { font-size: 13px; }
+  #rows .req-row td:first-child, #rows .group-row td:first-child { font-size: 13px; }
   #rows .copy-id { margin-left: 0; padding-inline: 4px; }
 }
 @media (max-width: 560px) {
@@ -640,6 +645,7 @@ footer { margin-top: 18px; }
 
   const el = id => document.getElementById(id);
   const expandedIds = new Set();
+  const expandedGroups = new Set();
   let showRaw = false;
   let paused = false;
   let requestId = 0;
@@ -1024,10 +1030,30 @@ footer { margin-top: 18px; }
     return tr;
   }
 
-  function createRequestIdCell(req, open) {
+  function requestGroupKey(req) {
+    return req.conversation_id || `#${req.id}`;
+  }
+
+  function groupRequests(requests) {
+    const groups = [];
+    const index = new Map();
+    for (const req of requests) {
+      const key = requestGroupKey(req);
+      let group = index.get(key);
+      if (!group) {
+        group = {key, conversation_id: req.conversation_id || null, requests: []};
+        index.set(key, group);
+        groups.push(group);
+      }
+      group.requests.push(req);
+    }
+    return groups;
+  }
+
+  function createRequestIdCell(req, open, numericOnly = false) {
     const cell = make('td');
     cell.append(make('span', 'chev', open ? '▾' : '▸'));
-    const id = req.conversation_id;
+    const id = numericOnly ? null : req.conversation_id;
     if (!id) {
       cell.append(make('strong', '', `#${req.id}`));
       return cell;
@@ -1051,9 +1077,9 @@ footer { margin-top: 18px; }
     return cell;
   }
 
-  function createRequestRows(req) {
+  function createRequestRows(req, member = false) {
     const open = expandedIds.has(req.id);
-    const tr = make('tr', 'req-row');
+    const tr = make('tr', member ? 'req-row group-member' : 'req-row');
     tr.tabIndex = 0;
     tr.setAttribute('aria-expanded', String(open));
     const toggle = () => {
@@ -1075,7 +1101,7 @@ footer { margin-top: 18px; }
     pill.append(icon(req.outcome.icon, true), document.createTextNode(req.outcome.label));
     statusTd.append(pill);
     tr.append(
-      createRequestIdCell(req, open),
+      createRequestIdCell(req, open, member),
       statusTd,
       createReuseCell(req),
       createContextCell(req),
@@ -1088,6 +1114,76 @@ footer { margin-top: 18px; }
       if (index >= 2) cell.dataset.label = COLUMNS[index].label;
     });
     return open ? [tr, createDetailRow(req)] : [tr];
+  }
+
+  function createGroupStatusCell(group) {
+    const statusTd = make('td');
+    const issues = group.requests.filter(req => req.is_issue).length;
+    const pill = make('span', 'pill');
+    if (issues) {
+      pill.dataset.tone = 'warning';
+      pill.append(icon('warning', true), document.createTextNode(`${issues} issue${issues > 1 ? 's' : ''}`));
+    } else {
+      const outcome = group.requests[0].outcome;
+      pill.dataset.tone = outcome.tone;
+      pill.append(icon(outcome.icon, true), document.createTextNode(outcome.label));
+    }
+    statusTd.append(pill);
+    return statusTd;
+  }
+
+  function createGroupRow(group, open) {
+    const latest = group.requests[0];
+    const tr = make('tr', 'group-row');
+    tr.tabIndex = 0;
+    tr.setAttribute('aria-expanded', String(open));
+    tr.dataset.group = group.key;
+    const toggle = () => {
+      if (expandedGroups.has(group.key)) expandedGroups.delete(group.key);
+      else expandedGroups.add(group.key);
+      if (latestSnapshot) render(latestSnapshot);
+    };
+    tr.onclick = toggle;
+    tr.onkeydown = e => {
+      if (e.target !== tr) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggle();
+      }
+    };
+    const idCell = createRequestIdCell(latest, open);
+    const count = group.requests.length;
+    idCell.append(make('span', 'group-count', `${count} request${count > 1 ? 's' : ''}`));
+    tr.append(
+      idCell,
+      createGroupStatusCell(group),
+      createReuseCell(latest),
+      createContextCell(latest),
+      createFirstTokenCell(latest),
+      createSplitCell(latest),
+      createGenCell(latest),
+      createOutputCell(latest)
+    );
+    Array.from(tr.cells).forEach((cell, index) => {
+      if (index >= 2) cell.dataset.label = COLUMNS[index].label;
+    });
+    return tr;
+  }
+
+  function createGroupRows(group, historyById) {
+    if (group.requests.length === 1) {
+      const req = group.requests[0];
+      const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
+      return createRequestRows({...req, reasoning, queued_at_s});
+    }
+    const open = expandedGroups.has(group.key);
+    const rows = [createGroupRow(group, open)];
+    if (!open) return rows;
+    for (const req of group.requests) {
+      const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
+      rows.push(...createRequestRows({...req, reasoning, queued_at_s}, true));
+    }
+    return rows;
   }
 
   function createPendingRow(id) {
@@ -1137,19 +1233,18 @@ footer { margin-top: 18px; }
     const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
     const start = (view.page - 1) * view.page_size;
     const historyById = new Map(latestSnapshot.history.map(row => [row.id, row]));
+    const groups = groupRequests(visible);
+    const groupCount = Number.isInteger(view.group_count) ? view.group_count : groups.length;
     const activeId = latestSnapshot.queue.active;
     const pending = activeFilter === 'all' && view.page === 1 && activeId != null
       && !visible.some(req => req.id === activeId);
     el('rows').replaceChildren(
       ...(pending ? [createPendingRow(activeId)] : []),
-      ...visible.flatMap(req => {
-        const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
-        return createRequestRows({...req, reasoning, queued_at_s});
-      })
+      ...groups.flatMap(group => createGroupRows(group, historyById))
     );
     el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
-      : `${visible.length ? `${start + 1}–${start + visible.length}` : 0} of ${counts[activeFilter].toLocaleString()} · Select a request for details`;
+      : `${groups.length ? `${start + 1}–${start + groups.length}` : 0} of ${groupCount.toLocaleString()} groups · ${counts[activeFilter].toLocaleString()} requests · Select a group for its requests`;
     const empty = el('empty');
     empty.hidden = pending || visible.length > 0;
     if (!empty.hidden) {

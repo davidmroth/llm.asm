@@ -414,6 +414,81 @@ async fn dashboard_view_computes_percentages_deltas_and_classifications() {
     assert!((split_sum - 100.0).abs() < 0.01);
 }
 
+async fn finish_grouped(queue: &Arc<Queue>, conversation: Option<&str>) {
+    let mut ticket = queue
+        .enqueue(
+            model::Prepared {
+                sampling: None,
+                images: vec![],
+                thinking: None,
+                input: b"ping".to_vec(),
+                limit: 2,
+                tools: vec![],
+            },
+            &model::PlainText,
+            conversation.map(str::to_owned),
+        )
+        .unwrap();
+    while ticket.rx.recv().await.is_some() {}
+}
+
+#[tokio::test]
+async fn dashboard_collapses_requests_that_share_a_conversation_id() {
+    let queue = Queue::new(16, 4096);
+    let worker = tokio::spawn(queue.clone().run(MeasuredReply));
+    for conversation in [Some("alpha"), Some("alpha"), Some("beta"), None] {
+        finish_grouped(&queue, conversation).await;
+    }
+    let app = App {
+        queue,
+        model: "mock",
+        adapter: &model::PlainText,
+    };
+    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
+    let view = &snapshot["view"];
+    let ids: Vec<u64> = view["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![4, 3, 2, 1]);
+    assert_eq!(view["group_count"], 3);
+    assert_eq!(view["pages"], 1);
+    assert_eq!(view["filter_counts"]["all"], 4);
+    assert_eq!(view["requests"][2]["conversation_id"], "alpha");
+    assert_eq!(view["requests"][3]["conversation_id"], "alpha");
+    worker.abort();
+}
+
+#[tokio::test]
+async fn dashboard_pages_by_request_group() {
+    let queue = Queue::new(16, 4096);
+    let worker = tokio::spawn(queue.clone().run(MeasuredReply));
+    for index in 0..13 {
+        finish_grouped(&queue, Some(&format!("chat-{index}"))).await;
+    }
+    finish_grouped(&queue, Some("chat-12")).await;
+    let app = App {
+        queue,
+        model: "mock",
+        adapter: &model::PlainText,
+    };
+    let Json(first) = dashboard::data(State(app.clone()), Default::default(), Default::default()).await;
+    assert_eq!(first["view"]["group_count"], 13);
+    assert_eq!(first["view"]["pages"], 2);
+    assert_eq!(first["view"]["requests"].as_array().unwrap().len(), 13);
+    assert_eq!(first["view"]["requests"][0]["conversation_id"], "chat-12");
+    assert_eq!(first["view"]["requests"][1]["conversation_id"], "chat-12");
+    assert_eq!(first["view"]["requests"][2]["conversation_id"], "chat-11");
+    let query = axum::extract::Query::try_from_uri(&"/?page=2".parse().unwrap()).unwrap();
+    let Json(second) = dashboard::data(State(app), query, Default::default()).await;
+    assert_eq!(second["view"]["page"], 2);
+    assert_eq!(second["view"]["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(second["view"]["requests"][0]["conversation_id"], "chat-0");
+    worker.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn queue_heartbeats_and_disconnect() {
     let q = Queue::new(2, 128);

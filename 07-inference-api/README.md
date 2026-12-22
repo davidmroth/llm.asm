@@ -282,12 +282,16 @@ Numeric request IDs still identify individual jobs for cancellation.
 
 Open `/requests` for the last 1,000 finished jobs. Inference health links there
 instead of listing them, and that page polls `/dashboard/data` every two seconds,
-loading 12 rows per page on demand. The latest All page also shows the
-active generation as a placeholder row until its completed metrics are available;
-it is not included in the finished-job counts. `/dashboard/data?page=1&filter=all`
-starts with the newest page. Filters (`all`, `hits`, `cold`, `tools`, `issues`)
-apply before pagination. `history` and `view.requests` contain only that page;
-charts and filter counts use the full retained window. Both routes use the same
+loading 12 groups per page on demand. Requests that share a conversation ID are
+one collapsed group; a request with no conversation ID is its own group, labeled
+by the numeric request ID. Expand a group to see its requests, newest first.
+The latest All page also shows the active generation as a placeholder row until
+its completed metrics are available; it is not included in the finished-job
+counts. `/dashboard/data?page=1&filter=all` starts with the newest page.
+Filters (`all`, `hits`, `cold`, `tools`, `issues`) apply before grouping.
+`history` and `view.requests` contain the requests in that page's groups;
+`view.group_count` is the number of groups after the filter. Charts and filter
+counts use the full retained window. Both routes use the same
 optional bearer authentication as the API. No external assets or analytics.
 GPU data requires `nvidia-smi` on the server. `gpus` and `view.gpus` list
 the worker's configured devices, labeled by physical GPU index; `gpu` and
