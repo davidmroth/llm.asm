@@ -1,9 +1,22 @@
 # Quality checks
 
 Run these when a change can affect generated text or prefill. The greedy
-edit benchmark is the accuracy gate for a worker or API change. The CPU
-check covers the prefill scheduler without the GPUs. The GPU bench records
-speed and is separate from the accuracy gate.
+edit benchmark is the short exact-copy check. The agent-loop gate is the
+production-shaped check: a tool-using repair turn must finish without a
+phrase loop, an output-cap cutoff, exhausted thinking and zero tool calls,
+stalled re-reads, or an unfinished repair. The CPU check covers the
+prefill scheduler without the GPUs. The GPU bench records speed and is
+separate from the accuracy gates.
+
+```sh
+07-inference-api/eval/run-agent-loop.sh --transcript CHAT.json
+07-inference-api/eval/run-agent-loop.sh --dashboard dashboard.json --conversation ID
+07-inference-api/eval/run-agent-loop.sh --endpoint http://127.0.0.1:18080
+```
+
+Score a recorded MobileCode transcript or dashboard history without the
+GPUs. The endpoint form runs the duplicate-export fixture against a
+candidate listener. Do not point it at a live chat on port 8080.
 
 The greedy script restores the live service before it exits. While the
 candidate half runs, port 8080 is down and the new worker listens on port
@@ -776,3 +789,23 @@ Vision is the copy from `twohalf-7f2de065`. Rollback is `run.previous`,
 which still starts the `twohalf-7f2de065` worker. Health, models, and
 ready returned 200. A short reply returned `pong`. Port 18080 returned
 000. GitHub was not changed.
+
+### Agent-loop gate, 2026-12-23, linked production chat
+
+The 23 greedy edits still scored 20/23 exact on worker `4791e3bd`, and
+the dashboard marked every retained request OK. That is not enough.
+The linked production chat
+`01a2a15f-bfb4-7ca8-813a-acf6b36695d8` is TotalWar Clone, “Make this
+game better”, on `qwen3.8-flash-next`.
+
+Turn “please make this game better.” ran 43m 32s, re-read the same
+files, and applied no edits. Turn “proceed” ran 15m 46s, wrote
+`FleeRecovery.ts`, then emitted a 37,171-character reply that repeats
+“the tree is in a half-broken state and the build is failing” hundreds
+of times and claims the refactor is finished. Dashboard request 2538
+generated 16,384 tokens, exhausted the 8,192 thinking budget, and made
+0 tool calls. Turn “what's the status?” then contradicted a file it
+had just read, and its thinking also entered the same phrase loop.
+
+The agent-loop scorer fails all three turns of that transcript and
+request 2538. The 23 edits stay in place for short exact copies.
