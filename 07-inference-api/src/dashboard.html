@@ -306,6 +306,10 @@ tbody tr.group-member td:first-child { padding-left: 28px; }
 .split-wrap .segments { width: 80px; height: 7px; margin: 0; flex-shrink: 0; }
 .split-text { font-size: 12.5px; color: var(--dim); }
 .sub-hint { color: var(--muted); font-size: 11.5px; margin-left: 6px; }
+.member-glance, .group-summary { display: none; }
+.glance-part { white-space: nowrap; }
+.group-row .avg-label { color: var(--muted); font-size: 11px; margin-right: 6px; }
+.group-row .split-wrap { min-width: 0; }
 .ttft-val { font-weight: 650; color: var(--ink); }
 .out-wrap { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .num progress { display: block; width: 100%; height: 5px; accent-color: var(--blue); }
@@ -420,7 +424,23 @@ footer { margin-top: 18px; }
     color: var(--blue);
     font-size: 12px;
   }
-  #rows .req-row td:first-child, #rows .group-row td:first-child { min-height: 44px; display: flex; align-items: center; }
+  #rows .req-row td:first-child, #rows .group-row td:first-child { min-height: 44px; display: flex; align-items: center; flex-wrap: wrap; }
+  #rows tr.group-member .member-glance {
+    display: block;
+    flex-basis: 100%;
+    margin: 4px 0 2px 13px;
+    color: var(--dim);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  #rows tr.group-row[aria-expanded="true"] .group-summary {
+    display: block;
+    flex-basis: 100%;
+    margin: 4px 0 2px 13px;
+    color: var(--dim);
+    font-size: 12px;
+    line-height: 1.35;
+  }
   #rows .req-row td:nth-child(2), #rows .group-row td:nth-child(2) { align-self: start; padding-top: 10px; }
   #rows .split-wrap, #rows .cell-bar, #rows .out-wrap { flex-wrap: wrap; min-width: 0; }
   #rows .conversation-link { min-height: 44px; }
@@ -658,6 +678,15 @@ footer { margin-top: 18px; }
     if (className) node.className = className;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  function createGlanceLine(className, parts) {
+    const line = make('div', className);
+    parts.forEach((part, index) => {
+      if (index) line.append(document.createTextNode(' · '));
+      line.append(make('span', 'glance-part', part));
+    });
+    return line;
   }
 
   function icon(name, small = false) {
@@ -1100,8 +1129,18 @@ footer { margin-top: 18px; }
     pill.dataset.tone = req.outcome.tone;
     pill.append(icon(req.outcome.icon, true), document.createTextNode(req.outcome.label));
     statusTd.append(pill);
+    const idCell = createRequestIdCell(req, open, member);
+    if (member) {
+      idCell.append(createGlanceLine('member-glance', [
+        `${req.reuse_display} reuse`,
+        `${formatAvgTps(req.prefill_tps)} prefill`,
+        `${formatAvgTps(req.decode_tps)} decode`,
+        `${req.first_token_display} first`,
+        req.output_tokens_display
+      ]));
+    }
     tr.append(
-      createRequestIdCell(req, open, member),
+      idCell,
       statusTd,
       createReuseCell(req),
       createContextCell(req),
@@ -1114,6 +1153,92 @@ footer { margin-top: 18px; }
       if (index >= 2) cell.dataset.label = COLUMNS[index].label;
     });
     return open ? [tr, createDetailRow(req)] : [tr];
+  }
+
+  function average(values) {
+    const nums = values.filter(value => Number.isFinite(value));
+    if (!nums.length) return null;
+    return nums.reduce((sum, value) => sum + value, 0) / nums.length;
+  }
+
+  function formatAvgMs(ms) {
+    if (!Number.isFinite(ms)) return '—';
+    if (ms <= 0) return '0 ms';
+    if (ms < 1) return '<1 ms';
+    if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+    return `${Math.round(ms)} ms`;
+  }
+
+  function formatAvgTps(tps) {
+    if (!Number.isFinite(tps)) return '—';
+    return `${Math.round(tps).toLocaleString()} tok/s`;
+  }
+
+  function formatAvgPct(pct) {
+    if (!Number.isFinite(pct)) return '—';
+    return `${pct.toFixed(1)}%`;
+  }
+
+  function summarizeGroup(group) {
+    const requests = group.requests;
+    const reuse = average(requests.map(req => req.reuse_pct));
+    const context = average(requests.map(req => req.context_pct));
+    const first = average(requests.map(req => req.first_token_ms));
+    const prefill = average(requests.map(req => req.prefill_tps));
+    const decode = average(requests.map(req => req.decode_tps));
+    const queue = average(requests.map(req => req.queue_pct)) ?? 0;
+    const prefillShare = average(requests.map(req => req.prefill_pct)) ?? 0;
+    const decodeShare = average(requests.map(req => req.decode_pct)) ?? 0;
+    const generated = requests.reduce((sum, req) => sum + (req.generated || 0), 0);
+    return {
+      reuse,
+      context,
+      first,
+      prefill,
+      decode,
+      queue,
+      prefillShare,
+      decodeShare,
+      generated,
+      hasTiming: requests.some(req => req.has_timing),
+      contextKind: requests[0].context_kind,
+      parts: [
+        `Avg prefill ${formatAvgTps(prefill)}`,
+        `Avg decode ${formatAvgTps(decode)}`,
+        `Avg first token ${formatAvgMs(first)}`
+      ]
+    };
+  }
+
+  function createAvgCell(value, detail) {
+    const td = make('td');
+    const wrap = make('div', 'cell-bar');
+    wrap.append(make('span', 'avg-label', 'Avg'), make('strong', '', value));
+    if (detail) wrap.append(make('span', 'sub-hint', detail));
+    td.append(wrap);
+    return td;
+  }
+
+  function createGroupSummaryCells(summary) {
+    const reuse = createAvgCell(formatAvgPct(summary.reuse));
+    const context = createAvgCell(formatAvgPct(summary.context), summary.contextKind);
+    const first = createAvgCell(formatAvgMs(summary.first));
+    const split = make('td');
+    const splitWrap = make('div', 'split-wrap');
+    const bar = summary.hasTiming
+      ? createSegmentedBar(
+          [summary.queue, summary.prefillShare, summary.decodeShare],
+          ['seg-queue', 'seg-prefill', 'seg-decode']
+        )
+      : createMeter(0, 'neutral', 'segments');
+    splitWrap.append(bar, make('span', 'split-text', `Avg ${formatAvgTps(summary.prefill)}`));
+    split.append(splitWrap);
+    const gen = make('td');
+    gen.append(make('span', 'avg-label', 'Avg'), make('strong', '', formatAvgTps(summary.decode)));
+    const output = make('td', 'num');
+    output.append(make('strong', '', `${summary.generated.toLocaleString()} tok`));
+    output.append(make('span', 'sub-hint', 'total'));
+    return [reuse, context, first, split, gen, output];
   }
 
   function createGroupStatusCell(group) {
@@ -1138,6 +1263,7 @@ footer { margin-top: 18px; }
     tr.tabIndex = 0;
     tr.setAttribute('aria-expanded', String(open));
     tr.dataset.group = group.key;
+    tr.setAttribute('aria-label', `${group.key}, ${group.requests.length} requests, averages`);
     const toggle = () => {
       if (expandedGroups.has(group.key)) expandedGroups.delete(group.key);
       else expandedGroups.add(group.key);
@@ -1151,21 +1277,15 @@ footer { margin-top: 18px; }
         toggle();
       }
     };
+    const summary = summarizeGroup(group);
     const idCell = createRequestIdCell(latest, open);
     const count = group.requests.length;
     idCell.append(make('span', 'group-count', `${count} request${count > 1 ? 's' : ''}`));
-    tr.append(
-      idCell,
-      createGroupStatusCell(group),
-      createReuseCell(latest),
-      createContextCell(latest),
-      createFirstTokenCell(latest),
-      createSplitCell(latest),
-      createGenCell(latest),
-      createOutputCell(latest)
-    );
+    if (open) idCell.append(createGlanceLine('group-summary', summary.parts));
+    tr.append(idCell, createGroupStatusCell(group), ...createGroupSummaryCells(summary));
+    const labels = ['Avg cache reuse', 'Avg context', 'Avg first token', 'Avg prefill', 'Avg decode', 'Total output'];
     Array.from(tr.cells).forEach((cell, index) => {
-      if (index >= 2) cell.dataset.label = COLUMNS[index].label;
+      if (index >= 2) cell.dataset.label = labels[index - 2];
     });
     return tr;
   }

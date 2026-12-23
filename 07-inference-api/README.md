@@ -284,7 +284,8 @@ Open `/requests` for the last 1,000 finished jobs. Inference health links there
 instead of listing them, and that page polls `/dashboard/data` every two seconds,
 loading 12 groups per page on demand. Requests that share a conversation ID are
 one collapsed group; a request with no conversation ID is its own group, labeled
-by the numeric request ID. Expand a group to see its requests, newest first.
+by the numeric request ID. Expand a group to see its average prefill, decode,
+and first-token times, plus each request's reuse, prefill, decode, and output.
 The latest All page also shows the active generation as a placeholder row until
 its completed metrics are available; it is not included in the finished-job
 counts. `/dashboard/data?page=1&filter=all` starts with the newest page.

@@ -37,8 +37,16 @@ async (page) => {
   if (await group.getAttribute('aria-expanded') !== 'true') {
     throw new Error('Expanding a group must announce the open state');
   }
+  const summary = await group.textContent();
+  if (!summary.includes('Avg prefill') || !summary.includes('Avg decode')) {
+    throw new Error('Expanded group must show average prefill and decode');
+  }
   const members = page.locator('tr.group-member');
   if (await members.count() !== 2) throw new Error('Expanded group must list both requests');
+  const glance = await members.first().locator('.member-glance').textContent();
+  if (!glance.includes('prefill') || !glance.includes('decode') || !glance.includes('reuse')) {
+    throw new Error('Each grouped request must show glanceable performance stats');
+  }
   await members.first().click({timeout});
   await page.getByRole('link', {name: 'Open conversation'}).waitFor({timeout});
   await group.press('Enter', {timeout});

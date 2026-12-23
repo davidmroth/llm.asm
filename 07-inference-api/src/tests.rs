@@ -401,6 +401,10 @@ async fn dashboard_view_computes_percentages_deltas_and_classifications() {
     assert_eq!(latest["reuse_display"], "99.6%");
     assert_eq!(latest["context_display"], "7.9%");
     assert_eq!(latest["first_token_display"], "120 ms");
+    assert_eq!(latest["first_token_ms"], 120.0);
+    assert_eq!(latest["generated"], 20);
+    assert!(latest["prefill_tps"].as_f64().unwrap() > 0.0);
+    assert!(latest["decode_tps"].as_f64().unwrap() > 0.0);
     assert!(latest["first_token_delta"].is_null());
 
     let cold_row = &view["requests"][2];
