@@ -24,13 +24,19 @@ init_kptrs:
 ; Helper: dispatch_kernel(rdi=fn, esi=gx, edx=gy, ecx=bx, r8d=by, r9d=nargs)
 ; ----------------------------------------------------------------------------
 dispatch_kernel:
+    mov     r10d, 1
+dispatch_kernel_z:
     push    rdi
     push    rsi
     push    rdx
     push    rcx
     push    r8
+    push    r10
+    sub     rsp, 8
     mov     ecx, r9d
     call    init_kptrs
+    add     rsp, 8
+    pop     r10
     pop     r8
     pop     rcx
     pop     rdx
@@ -40,7 +46,7 @@ dispatch_kernel:
     lea     rax, [rel g_lcfg]
     mov     [rax + LAUNCH_GRID_X], esi
     mov     [rax + LAUNCH_GRID_Y], edx
-    mov     dword [rax + LAUNCH_GRID_Z], 1
+    mov     [rax + LAUNCH_GRID_Z], r10d
     mov     [rax + LAUNCH_BLOCK_X], ecx
     mov     [rax + LAUNCH_BLOCK_Y], r8d
     mov     dword [rax + LAUNCH_BLOCK_Z], 1
@@ -358,14 +364,26 @@ run_quant_q8_mix:
     mov     [rel g_kargs + 16], rdx
     mov     [rel g_kargs + 24], ecx
     mov     [rel g_kargs + 32], r8d
-    mov     rdi, [rel fn_quant_q8_bm]
     lea     esi, [r8 + 3]
     shr     esi, 2
-    mov     edx, ecx            ; gridY = B_rows
+    push    rsi
+    push    rcx
+    sub     rsp, 16
+    mov     edi, [rsp + 16]
+    lea     rsi, [rsp]
+    lea     rdx, [rsp + 4]
+    extern  prefill_quant_grid
+    call    prefill_quant_grid
+    mov     edx, [rsp]
+    mov     r10d, [rsp + 4]
+    add     rsp, 16
+    pop     rcx
+    pop     rsi
+    mov     rdi, [rel fn_quant_q8_bm]
     mov     ecx, 32
     mov     r8d, 4
     mov     r9d, 6
-    jmp     dispatch_kernel
+    jmp     dispatch_kernel_z
 
 ; ----------------------------------------------------------------------------
 ; Helper: run_gemm_q4_tc(rdi=wq_off, rsi=ws_off, rdx=d_x, rcx=d_y, r8d=M, r9d=K)

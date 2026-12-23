@@ -24,7 +24,7 @@ async page => {
   await page.route(endpoint, respond);
   try {
     await page.setViewportSize({width: 320, height: 720});
-    await page.goto(`${origin}/requests`);
+    await page.goto(`${origin}/dashboard/requests`);
     const row = page.getByRole('row').filter({hasText: 'phone-check'});
     const link = page.getByRole('link', {name: 'Open conversation'});
     await row.click({timeout});

@@ -24,8 +24,9 @@ extern g_cfg_hidden, g_vision_count, g_vision_grids, g_vision_rows
 extern engine_prepare_positions
 extern g_d_logits
 extern engine_snapshot, cuda_htod, cuda_dtoh, g_prev_tok1
-extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq, g_pf_capacity
-extern engine_init, engine_reset, engine_prefix, engine_prefill_chunk, engine_forward_token
+extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq
+extern engine_init, engine_reset, engine_prefix, engine_forward_token
+%include "prefill.inc"
 extern tok_encode_bpe, sys_write_all, sys_exit_group
 %include "prompt_bpe.inc"
 
@@ -306,6 +307,8 @@ _start:
     je      .begin_prefill
     mov     dword [boundary], 0
 .begin_prefill:
+    mov     edi, r12d
+    call    engine_fit_prefill_chunk
 %ifdef MOE_ACCOUNT
     call    moe_reset
 %endif
@@ -328,10 +331,6 @@ _start:
     jae     .decode
     mov     r13, r12
     sub     r13, r14
-%ifndef PREFILL_PAIR
-    cmp     r13, [g_pf_capacity]
-    cmova   r13, [g_pf_capacity]
-%endif
     mov     eax, [boundary]
     sub     rax, r14
     jbe     .prefill
@@ -350,14 +349,11 @@ _start:
     lea     rdi, [tokens + r14*4]
     mov     esi, r14d
     mov     edx, r13d
-%ifdef PREFILL_PAIR
-    ; The grant ends at the next checkpoint, even with two full chunks ready.
-    extern engine_prefill_group
-    call    engine_prefill_group
+    ; The grant ends at the next checkpoint. Prefill chooses the schedule.
+    call    prefill_consume
+    test    eax, eax
+    jz      fail
     mov     r13d, eax
-%else
-    call    engine_prefill_chunk
-%endif
 %ifdef MOE_ACCOUNT
     call    moe_end
 %endif

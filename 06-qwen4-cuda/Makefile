@@ -39,6 +39,7 @@ QWEN4_OBJS   := \
 	$(BUILD)/expert_cpu.o \
 	$(BUILD)/prefill_bind.o \
 	$(BUILD)/prefill_split.o \
+	$(BUILD)/prefill.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/cli_main.o
@@ -54,6 +55,7 @@ WORKER_OBJS  := \
 	$(BUILD)/expert_cpu.o \
 	$(BUILD)/prefill_bind.o \
 	$(BUILD)/prefill_split.o \
+	$(BUILD)/prefill.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/worker_main.o
@@ -79,7 +81,7 @@ worker: $(BUILD)/qwen4-worker
 $(BUILD)/qwen4-worker: $(WORKER_OBJS)
 	$(LD) $(LDFLAGS) $^ -lcuda -lpthread -lc -o $@
 
-$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED)/constants.inc $(SHARED_CUDA)/prefill.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/test_prompt_bpe.o: test_prompt_bpe.asm $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/model_format.inc $(SHARED)/constants.inc | $(BUILD)
@@ -128,13 +130,16 @@ $(BUILD)/prefill_bind.o: $(SHARED_CUDA)/prefill_bind.asm $(ENGINE_HDRS) | $(BUIL
 $(BUILD)/prefill_split.o: $(SHARED_CUDA)/prefill_split.asm | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/prefill.o: $(SHARED_CUDA)/prefill.asm $(SHARED_CUDA)/prefill.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
 $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/engine.o: $(SHARED_CUDA)/engine.asm $(SHARED_CUDA)/prefill_profile.inc $(SHARED_CUDA)/engine_dispatch.inc $(SHARED_CUDA)/engine_decode.inc $(SHARED_CUDA)/engine_prefill.inc $(ENGINE_HDRS) $(ENGINE_PTX) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/cli_main.o: $(SHARED_CUDA)/cli_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/cli_main.o: $(SHARED_CUDA)/cli_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc $(SHARED_CUDA)/prefill.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BENCH_TARGET): $(BENCH_OBJS)

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inference · llm.asm</title>
 <script>
-  const requestsPage = location.pathname === '/requests';
+  const requestsPage = location.pathname === '/dashboard/requests';
   document.documentElement.dataset.page = requestsPage ? 'requests' : 'health';
   if (requestsPage) document.title = 'Recent requests · llm.asm';
 </script>
@@ -462,8 +462,8 @@ footer { margin-top: 18px; }
   .hero b { font-size: 25px; }
 }
 </style>
-<link rel="stylesheet" href="/nav.css">
-<script src="/nav.js" defer></script>
+<link rel="stylesheet" href="/dashboard/nav.css">
+<script src="/dashboard/nav.js" defer></script>
 </head>
 <body>
 <main>
@@ -473,9 +473,9 @@ footer { margin-top: 18px; }
     <div class="site-panel" id="page-links">
       <nav aria-label="Pages">
         <a href="/dashboard">Inference health</a>
-        <a href="/requests">Recent requests <span class="count" id="requests-count"></span></a>
-        <a href="/model">Inside the model</a>
-        <a href="/metrics">Raw metrics</a>
+        <a href="/dashboard/requests">Recent requests <span class="count" id="requests-count"></span></a>
+        <a href="/dashboard/model">Inside the model</a>
+        <a href="/dashboard/metrics">Raw metrics</a>
       </nav>
       <div class="engine-info">
         <span id="model-chip">Connecting…</span>
@@ -577,7 +577,7 @@ footer { margin-top: 18px; }
   <footer>
     <span class="health-only">Summary refreshes every 2s · No prompts or responses stored</span>
     <span class="requests-only">Last 1,000 finished requests · No prompts or responses stored · Auto-refreshes every 2s</span>
-    <a href="/metrics" class="inline-icon" id="metrics-link">Raw metrics</a>
+    <a href="/dashboard/metrics" class="inline-icon" id="metrics-link">Raw metrics</a>
   </footer>
 </main>
 

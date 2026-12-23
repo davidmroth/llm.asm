@@ -12,6 +12,7 @@ default rel
 %include "constants.inc"
 %include "cuda_driver.inc"
 %include "model.inc"
+%include "moe_account.inc"
 
 %ifndef MODEL_BANNER_STR
     %define MODEL_BANNER_STR "=== llm.asm Hybrid MoE Pure NASM + sm_86 PTX Engine ==="
@@ -38,30 +39,10 @@ extern tok_write_stdout
 
 extern engine_init
 extern engine_forward_token
-extern engine_prefill_chunk
-%ifdef PREFILL_PAIR
-extern engine_prefill_group
-%define PROMPT_CHUNKS 2
-%else
-%define PROMPT_CHUNKS 1
-%endif
-
-%macro LIMIT_PREFILL 0
-    imul    rcx, [rel g_pf_capacity], PROMPT_CHUNKS
-    cmp     rax, rcx
-    cmova   rax, rcx
-%endmacro
-
-%macro RUN_PREFILL 0
-%ifdef PREFILL_PAIR
-    call    engine_prefill_group
-    mov     ebx, eax
-%else
-    call    engine_prefill_chunk
-%endif
-%endmacro
+%include "prefill.inc"
 extern prefill_zero_recurrent
 extern g_pf_capacity
+extern g_pf_chunk_limit
 extern g_engine_rt
 extern g_cfg_hidden
 extern g_cfg_nlayers
@@ -92,7 +73,7 @@ msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bi
                 db " [--dump-residual]"
 %endif
                 db 10
-                db " [--raw] [--think] [-n <tokens>]", 10, 0
+                db " [--raw] [--think] [--force-tokens] [-n <tokens>]", 10, 0
 %ifdef MODEL_Q2_GGUF
 extern g_q2_path
 flag_q2: db "--q2-gguf", 0
@@ -125,6 +106,8 @@ msg_prefill_u:  db " prompt tokens (", 0
 msg_prefill_u2: db " tok/s, TTFT ", 0
 msg_prefill_u3: db " ms)", 10, 0
 msg_stages:     db "Stages ns   : ", 0
+msg_write0:     db "Write GPU 0 ns: ", 0
+msg_write1:     db "Write GPU 1 ns: ", 0
 msg_stage_sp:   db " ", 0
 msg_stage_nl:   db 10, 0
 msg_cold_token: db "Cold token: ", 0
@@ -161,6 +144,7 @@ flag_p:         db "-p", 0
 flag_bench_pre: db "--bench-prefill", 0
 flag_raw:       db "--raw", 0
 flag_think:     db "--think", 0
+flag_force:     db "--force-tokens", 0
 flag_n:         db "-n", 0
 
 align 8
@@ -181,12 +165,13 @@ bench_pass:     resb 1
 g_n_tokens:     resq 1
 g_raw_mode:     resq 1
 g_think_mode:   resq 1
+g_force_tokens: resq 1
 g_t0_ns:        resq 1
 %define PROMPT_BYTES (4 * 1024 * 1024)
 g_file_path: resq 1
 g_file_stat: resb STAT_SIZE
 g_prompt_toks:  resd PROMPT_BYTES + 16
-g_bp_chunk_toks: resd PF_MAX_B * PROMPT_CHUNKS
+g_bp_chunk_toks: resd PF_MAX_B * 2
 %include "prompt_bpe.inc"
 
 section .text
@@ -384,6 +369,12 @@ _start:
     jnz     .opt_think
 
     mov     rdi, rbx
+    lea     rsi, [rel flag_force]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_force
+
+    mov     rdi, rbx
     lea     rsi, [rel flag_n]
     call    str_eq
     test    eax, eax
@@ -489,6 +480,11 @@ _start:
     inc     r14
     jmp     .arg_lp
 
+.opt_force:
+    mov     qword [rel g_force_tokens], 1
+    inc     r14
+    jmp     .arg_lp
+
 .opt_n:
     inc     r14
     cmp     r14, r12
@@ -533,6 +529,18 @@ _start:
     mov     edi, 1
     lea     rsi, [rel msg_banner]
     call    write_cstr
+
+    mov     rax, [rel g_bench_prefill]
+    cmp     rax, 4096
+    jbe     .chunk_limit_default
+    cmp     rax, PF_MAX_B
+    jbe     .chunk_limit_store
+    mov     eax, PF_MAX_B
+    jmp     .chunk_limit_store
+.chunk_limit_default:
+    mov     eax, 4096
+.chunk_limit_store:
+    mov     [rel g_pf_chunk_limit], rax
 
     mov     rdi, [rel g_model_path]
     mov     rsi, [rel g_ple_path]
@@ -713,13 +721,13 @@ _start:
     jge     .prefill_last
     mov     rax, r15
     sub     rax, r14
-    LIMIT_PREFILL
-    mov     rbx, rax            ; chunk_len
     lea     rdi, [r13 + r14 * 4]
     mov     esi, r14d
-    mov     edx, ebx
-    RUN_PREFILL
-    add     r14, rbx
+    mov     edx, eax
+    call    prefill_consume
+    test    rax, rax
+    jz      .bad_input
+    add     r14, rax
     jmp     .prefill_lp
 
 .prefill_last:
@@ -746,8 +754,10 @@ _start:
     jge     .bp_last
     mov     rax, r15
     sub     rax, r14
-    LIMIT_PREFILL
-    mov     rbx, rax            ; chunk_len
+    mov     rbx, rax
+    call    prefill_max_grant
+    cmp     rbx, rax
+    cmova   rbx, rax
     lea     r13, [rel g_bp_chunk_toks]
     xor     r8d, r8d
     mov     r9d, 1000
@@ -765,8 +775,10 @@ _start:
     mov     rdi, r13
     mov     esi, r14d
     mov     edx, ebx
-    RUN_PREFILL
-    add     r14, rbx
+    call    prefill_consume
+    test    rax, rax
+    jz      .bad_input
+    add     r14, rax
     jmp     .bp_lp
 
 .bp_last:
@@ -871,6 +883,10 @@ _start:
     call    print_first_token
 
 .start_decode:
+    cmp     byte [rel moe_enabled], 0
+    je      .decode_clock
+    call    moe_reset
+.decode_clock:
     call    sys_clock_ns
     mov     r15, rax            ; t0_ns
     xor     r13, r13            ; gen_count = 0
@@ -878,12 +894,15 @@ _start:
 .dec_lp:
     cmp     r13, [rel g_n_tokens]
     jge     .print_perf
+    cmp     qword [rel g_force_tokens], 0
+    jne     .keep_writing
     cmp     ebx, Q4_TOK_IM_END
     je      .print_perf
     cmp     ebx, Q4_TOK_ENDOFTEXT
     je      .print_perf
     cmp     ebx, [rel g_cfg_eos]
     je      .print_perf
+.keep_writing:
 
     mov     edi, ebx
     call    tok_write_stdout
@@ -892,11 +911,27 @@ _start:
     cmp     r13, [rel g_n_tokens]
     jge     .print_perf
 
+    push    r13
+    push    r14
+    push    rbx
+    mov     edi, MOE_WRITE
+    call    moe_begin
+    pop     rbx
+    pop     r14
+    pop     r13
     mov     edi, ebx
     mov     esi, r14d
     mov     edx, 1              ; compute_logits = 1
     call    engine_forward_token
     mov     ebx, eax
+    push    r13
+    push    r14
+    push    rbx
+    call    moe_collect
+    call    moe_end
+    pop     rbx
+    pop     r14
+    pop     r13
     inc     r14
     jmp     .dec_lp
 
@@ -976,6 +1011,9 @@ _start:
     lea     rsi, [rel msg_perf_toks]
     call    write_cstr
     add     rsp, 16
+    cmp     byte [rel moe_enabled], 0
+    je      .exit_ok
+    call    print_write_stages
 
 .exit_ok:
     cmp     dword [rel g_expert_cache_mode], 0
@@ -1101,6 +1139,57 @@ print_read_stages:
     lea     rsi, [rel msg_stage_nl]
     call    write_cstr
     add     rsp, 56
+    pop     r12
+    pop     rbx
+    ret
+
+; Decode write account, one line per card: drive, memory copy, card copy, math, card wait.
+print_write_stages:
+    push    rbx
+    push    r12
+    xor     ebx, ebx
+.card:
+    cmp     ebx, 2
+    jge     .done
+    mov     edi, 1
+    lea     rsi, [rel msg_write0]
+    test    ebx, ebx
+    jz      .label
+    lea     rsi, [rel msg_write1]
+.label:
+    call    write_cstr
+    mov     eax, ebx
+    imul    eax, MoeCard_size
+    lea     r12, [rel moe_reply + MOE_WRITE]
+    add     r12, rax
+    xor     ecx, ecx
+.field:
+    cmp     ecx, 5
+    jge     .nl
+    test    ecx, ecx
+    jz      .value
+    push    rcx
+    mov     edi, 1
+    lea     rsi, [rel msg_stage_sp]
+    call    write_cstr
+    pop     rcx
+.value:
+    push    rcx
+    mov     edi, 1
+    mov     rsi, [r12 + rcx*8]
+    call    write_u64
+    pop     rcx
+    inc     ecx
+    jmp     .field
+.nl:
+    push    rcx
+    mov     edi, 1
+    lea     rsi, [rel msg_stage_nl]
+    call    write_cstr
+    pop     rcx
+    inc     ebx
+    jmp     .card
+.done:
     pop     r12
     pop     rbx
     ret

@@ -10,6 +10,7 @@ static uint32_t input[2 * CAPACITY], primary[CAPACITY], peer[CAPACITY], ple[CAPA
 static uint32_t descriptors[LAYERS][LD_SIZE / 4];
 static unsigned visits[LAYERS][2], copies, staged, serial, order[2][4], count[2];
 static unsigned active_pair[2], paired_windows[2];
+static unsigned window_start[2], window_size[2];
 static int reject_alloc;
 uint8_t g_dual_gpu = 1, pf_profile, pf_active, g_pf_dump;
 uint32_t g_cfg_nlayers = LAYERS, split_layer = 2, g_cfg_hc_d = 1, g_cfg_hidden = 1;
@@ -47,8 +48,18 @@ int cuMemAlloc_v2(void **ptr, size_t bytes) {
     *ptr = calloc(1, bytes);
     return *ptr ? 0 : 2;
 }
+void *cuda_try_alloc(size_t bytes) {
+    void *ptr = 0;
+    return cuMemAlloc_v2(&ptr, bytes) ? 0 : ptr;
+}
+void *cuda_alloc(size_t bytes) {
+    return cuda_try_alloc(bytes);
+}
+void write_cstr(int fd, const char *text) { (void)fd; (void)text; }
+void write_u64(int fd, uint64_t value) { (void)fd; (void)value; }
 int cuCtxSetCurrent(void *ctx) { (void)ctx; return 0; }
 void cuda_stream_sync(void *stream) { (void)stream; }
+void cuda_free(void *ptr) { (void)ptr; }
 int cuEventSynchronize(void *event) { (void)event; ++yield_events; return 0; }
 void cuda_check_or_die(int code) { assert(!code); }
 int cuEventCreate(void **event, unsigned flags) {
@@ -56,6 +67,7 @@ int cuEventCreate(void **event, unsigned flags) {
     *event = event;
     return 0;
 }
+int cuEventDestroy_v2(void *event) { (void)event; return 0; }
 void prefill_dump_residual(void) { abort(); }
 int cuMemcpyDtoDAsync_v2(void *dst, void *src, size_t bytes, void *stream) {
     assert(bytes == (size_t)g_pf_B * sizeof(uint32_t) && stream == g_stream);
@@ -73,7 +85,9 @@ void engine_prefill_chunk(uint32_t *tokens, unsigned start, unsigned length) {
 void prefill_stage_inputs(uint32_t *tokens) {
     unsigned offset = g_pf_start_pos - START;
     assert(!pf_installed && tokens == input + offset);
-    assert(offset == staged * g_pf_B);
+    assert(staged < 2 && offset == (staged ? window_size[0] : 0));
+    window_start[staged] = offset;
+    window_size[staged] = g_pf_B;
     memcpy(g_d_pf_h, tokens, (size_t)g_pf_B * sizeof(uint32_t));
     memcpy(g_d_pf_ple_emb, tokens, (size_t)g_pf_B * sizeof(uint32_t));
     ++staged;
@@ -93,14 +107,14 @@ void expert_cache_end_layer_pair(void) {
 
 void prefill_layer_range(unsigned lo, unsigned hi, unsigned linear, unsigned full) {
     unsigned device = pf_installed;
-    unsigned chunk = (g_pf_start_pos - START) / g_pf_B;
+    unsigned chunk = g_pf_start_pos != START;
     assert(g_pf_pipeline && chunk < 2);
     assert(active_pair[device] == (hi == lo + 1));
     if (active_pair[device]) {
         assert(paired_windows[device] == chunk);
         ++paired_windows[device];
     }
-    assert(g_pf_B == CAPACITY || g_pf_B == CAPACITY / 2);
+    assert(g_pf_B == window_size[chunk] && g_pf_B <= CAPACITY);
     assert(lo / 2 == device && hi <= (device + 1) * 2);
     assert(linear == (lo + 1) / 2 && full == lo / 2);
     for (unsigned layer = lo; layer < hi; ++layer) {
@@ -112,7 +126,7 @@ void prefill_layer_range(unsigned lo, unsigned hi, unsigned linear, unsigned ful
         order[device][count[device]++] = 2 * layer + chunk;
         prefill_yield_sync(g_stream);
         assert(prefill_yield_event(NULL) == 0);
-        assert(device == pf_installed && g_pf_start_pos == START + chunk * g_pf_B);
+        assert(device == pf_installed && g_pf_start_pos == START + window_start[chunk]);
         unsigned offset = g_pf_start_pos - START;
         uint32_t *rows = g_d_pf_h, *embedding = g_d_pf_ple_emb;
         for (unsigned i = 0; i < g_pf_B; ++i) {
@@ -127,15 +141,31 @@ static void test_safe_fallback(void) {
     reject_alloc = 1;
     prefill_pair_reserve(0);
     assert(engine_prefill_group(input, START, 2 * CAPACITY) == CAPACITY);
+    assert(serial == 1);
     reject_alloc = 0;
     prefill_pair_reserve(0);
     prefill_pair_reserve(1);
     assert(engine_prefill_group(input, START, CAPACITY - 1) == CAPACITY - 1);
+    assert(serial == 2);
+    g_exp_gpu_keep = 0;
     assert(engine_prefill_group(input, START, 2 * CAPACITY - 1) == CAPACITY);
+    g_exp_gpu_keep = 1;
+    serial = 0;
     g_pf_force_serial = 1;
     assert(engine_prefill_group(input, START, 2 * CAPACITY) == CAPACITY);
     g_pf_force_serial = 0;
-    assert(serial == 3);
+    assert(serial == 1);
+}
+
+static void test_prompt_sized_grant(void) {
+    /* The final prompt token is reserved for decode, e.g. 8192 - 1. */
+    staged = copies = serial = 0;
+    memset(count, 0, sizeof(count));
+    memset(visits, 0, sizeof(visits));
+    assert(engine_prefill_group(input, START, 2 * CAPACITY - 1) == 2 * CAPACITY - 1);
+    assert(!serial && copies == 2 && staged == 2);
+    assert(window_size[0] == CAPACITY && window_size[1] == CAPACITY - 1);
+    assert(g_d_pf_h == primary && peer_pf[0] == peer);
 }
 
 static void test_one_chunk(void) {
@@ -183,6 +213,7 @@ int main(int argc, char **argv) {
     descriptors[1][0] = descriptors[3][0] = 1;
     for (unsigned i = 0; i < 2 * CAPACITY; ++i) input[i] = i + 10;
     test_safe_fallback();
+    if (!strcmp(argv[1], "layered")) test_prompt_sized_grant();
     test_one_chunk();
     for (unsigned i = 0; i < 20; ++i) test_pair(!strcmp(argv[1], "layered"));
     return 0;

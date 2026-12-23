@@ -38,7 +38,7 @@ g_vision_rows: resq 1
 
 section .text
 global engine_init, engine_prepare_positions, engine_reset, engine_prefix
-global engine_prefill_group, engine_prefill_chunk, engine_forward_token
+global prefill_consume, engine_forward_token, engine_fit_prefill_chunk
 global tok_encode_bpe, engine_snapshot, cuda_htod, cuda_dtoh
 global cuEventCreate, cuEventRecord, cuEventElapsedTime
 engine_init:
@@ -50,6 +50,7 @@ engine_init:
 engine_prepare_positions:
 engine_reset:
 engine_prefix:
+engine_fit_prefill_chunk:
     xor eax, eax
     ret
 tok_encode_bpe:
@@ -57,8 +58,7 @@ tok_encode_bpe:
     mov dword [rdx + 4], 1
     mov eax, 2
     ret
-engine_prefill_group:
-engine_prefill_chunk:
+prefill_consume:
     push rdx
     xor edi, edi
     lea rsi, [tiles]

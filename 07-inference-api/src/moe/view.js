@@ -107,7 +107,7 @@
     if (button.disabled) return;
     button.disabled = true;
     try {
-      const response = await fetch('/model/data', {cache: 'no-store', signal: AbortSignal.timeout(8000)});
+      const response = await fetch('/dashboard/model/data', {cache: 'no-store', signal: AbortSignal.timeout(8000)});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const report = await response.json();
       if (latest?.request !== report?.request || latest === undefined) render(report);

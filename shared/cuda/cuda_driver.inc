@@ -8,6 +8,7 @@
 
 %define CUDA_SUCCESS            0
 %define PF_MAX_B                8192
+%define QUANT_BM_MAX_ROWS       (65535 * 65535)
 
 ; --- Q4_0 Split Block Format (block size = 32) ---
 ; W_q: [M * (K / 2)] bytes   — 16 bytes per 32-weight block (unsigned 4-bit nibbles, q - 8)

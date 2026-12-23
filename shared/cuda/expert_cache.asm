@@ -26,8 +26,11 @@ extern write_cstr
 extern write_u64
 
 extern cuda_alloc
+extern cuda_free
 extern cuda_free_bytes
 extern cuda_host_register
+extern cuda_host_unregister
+extern sys_munmap
 extern cuda_host_alloc
 extern cuda_htod_async
 extern memcpy
@@ -227,9 +230,11 @@ swap_expert_cache:
     ret
 %endif
 global expert_cache_init
+global expert_cache_release
 global expert_cache_gate_up_ptrs
 global expert_cache_down_ptrs
 global expert_cache_prepare_decode
+global expert_cache_prepare_host_ids
 global expert_cache_begin_prefill
 global expert_cache_rewind_prefill
 global expert_cache_next_prefill_wave
@@ -484,6 +489,73 @@ expert_cache_init:
     call    write_cstr
     mov     edi, 1
     call    sys_exit_group
+
+; void expert_cache_release(void)
+; Frees the current GPU's host-cached slabs and pinned staging so the
+; prefill scratch can be resized. Copy streams stay allocated.
+expert_cache_release:
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .done
+    push    rbx
+    mov     rdi, [rel g_d_cache_gu_wq]
+    call    .free_device
+    mov     rdi, [rel g_d_cache_gu_ws]
+    call    .free_device
+    mov     rdi, [rel g_d_cache_dn_wq]
+    call    .free_device
+    mov     rdi, [rel g_d_cache_dn_ws]
+    call    .free_device
+    mov     rdi, [rel g_d_exp_slot_ids]
+    call    .free_device
+    mov     rdi, [rel g_exp_key_to_slot]
+    mov     rsi, [rel g_expert_cache_total]
+    shl     rsi, 2
+    call    .unmap_host
+    mov     rdi, [rel g_slot_nodes]
+    mov     rsi, [rel g_local_slots]
+    shl     rsi, 4
+    call    .unmap_host
+    mov     rdi, [rel g_exp_dma_base]
+    test    rdi, rdi
+    jz      .cleared
+    call    cuda_host_unregister
+    mov     rax, [rel g_exp_bundle_bytes]
+    imul    rax, EXP_STAGE_RING
+    add     rax, DMA_HDR_BYTES + 4095
+    and     rax, -4096
+    mov     rdi, [rel g_exp_dma_base]
+    mov     rsi, rax
+    call    sys_munmap
+.cleared:
+    xor     eax, eax
+    mov     [rel g_d_cache_gu_wq], rax
+    mov     [rel g_d_cache_gu_ws], rax
+    mov     [rel g_d_cache_dn_wq], rax
+    mov     [rel g_d_cache_dn_ws], rax
+    mov     [rel g_d_exp_slot_ids], rax
+    mov     [rel g_exp_key_to_slot], rax
+    mov     [rel g_slot_nodes], rax
+    mov     [rel g_exp_dma_base], rax
+    pop     rbx
+.done:
+    ret
+.free_device:
+    test    rdi, rdi
+    jz      .free_done
+    ; Nested calls need a 16-byte aligned stack for the CUDA driver.
+    sub     rsp, 8
+    call    cuda_free
+    add     rsp, 8
+.free_done:
+    ret
+.unmap_host:
+    test    rdi, rdi
+    jz      .unmap_done
+    add     rsi, 4095
+    and     rsi, -4096
+    call    sys_munmap
+.unmap_done:
+    ret
 
 ; ----------------------------------------------------------------------------
 ; void expert_cache_gate_up_ptrs(const LayerDesc *ld)
@@ -1539,6 +1611,13 @@ expert_cache_prepare_decode:
     mov     r13d, esi           ; layer_idx
     mov     rbx, [rel g_exp_dma_base]
     mov     r14d, [rel g_cfg_topk]
+%ifdef STREAM_OVERLAP
+    mov     rdi, [rel g_exp_copy_stream]
+    test    rdi, rdi
+    jz      .copy_idle
+    call    prefill_yield_sync
+.copy_idle:
+%endif
 
     ; Download active expert IDs for this layer
     mov     rdi, rbx
@@ -1583,6 +1662,73 @@ expert_cache_prepare_decode:
     call    cuda_htod_async
 
     mov     rax, [rel g_d_exp_slot_ids]
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; CUdeviceptr expert_cache_prepare_host_ids(ld, layer, host_ids, count)
+; Resolves a host list of expert IDs for the current GPU and uploads slots.
+; ----------------------------------------------------------------------------
+expert_cache_prepare_host_ids:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8              ; 6*8 + 8 + 8 = 64 (16B aligned)
+
+    mov     r12, rdi
+    mov     r13d, esi
+    mov     r14d, ecx
+    mov     r15, rdx
+    mov     qword [rel g_pf_cur_ld], 0
+%ifdef STREAM_OVERLAP
+    mov     rdi, [rel g_exp_copy_stream]
+    test    rdi, rdi
+    jz      .copy_idle
+    call    prefill_yield_sync
+.copy_idle:
+%endif
+    mov     rdi, [rel g_stream]
+    call    prefill_yield_sync
+    mov     rdi, [rel g_exp_dma_base]
+    mov     rsi, r15
+    mov     edx, r14d
+    shl     rdx, 2
+    call    memcpy
+    mov     rbx, [rel g_exp_dma_base]
+    call    advance_cache_stamp
+    xor     ebp, ebp
+    xor     r15d, r15d
+.lp:
+    cmp     ebp, r14d
+    jge     .upload_slots
+    mov     rdi, r12
+    mov     esi, r13d
+    mov     edx, [rbx + DMA_OFF_EXP_IDS + rbp * 4]
+    mov     ecx, r15d
+    call    expert_resolve_slot
+    mov     [rbx + DMA_OFF_SLOT_IDS + rbp * 4], eax
+    mov     r15d, edx
+    inc     ebp
+    jmp     .lp
+
+.upload_slots:
+    mov     rdi, [rel g_d_exp_slot_ids]
+    lea     rsi, [rbx + DMA_OFF_SLOT_IDS]
+    mov     edx, r14d
+    shl     rdx, 2
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+    mov     rax, [rel g_d_exp_slot_ids]
+
     add     rsp, 8
     pop     r15
     pop     r14

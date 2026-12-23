@@ -29,9 +29,11 @@ extern g_pf_pipeline
 extern g_pf_force_serial
 extern pthread_create
 extern pthread_join
-extern cuMemAlloc_v2
+extern cuda_try_alloc
+extern cuda_free
 extern cuMemcpyDtoDAsync_v2
 extern cuEventCreate
+extern cuEventDestroy_v2
 extern cuEventRecord
 extern cuStreamWaitEvent
 extern cuCtxSetCurrent
@@ -70,7 +72,6 @@ saved_active:       resb 1
 alignb 8
 handoff:            resq 2
 events:             resq 2
-alloc_slot:         resq 1
 win_bytes:          resq 1
 saved_b:            resd 1
 saved_start:        resd 1
@@ -83,6 +84,7 @@ stage_thread:       resq 1
 
 section .rodata
 ev_op:      db "cuEventCreate", 0
+ev_destroy_op: db "cuEventDestroy_v2", 0
 copy_op:    db "cuMemcpyDtoDAsync_v2", 0
 wait_op:    db "cuStreamWaitEvent", 0
 rec_op:     db "cuEventRecord", 0
@@ -142,7 +144,7 @@ run_windows:
     mov     rsi, [rsp + 224]
     test    rsi, rsi
     jz      .subwindows
-    cmp     dword [rel pair_rest], 0
+    cmp     byte [rel pair_snapshot], 0
     je      .fill_pair
     call    ensure_handoff
     test    eax, eax
@@ -316,7 +318,7 @@ run_stage:
     ; the specialists the first half just loaded. A full-stage window would
     ; drop them before the second half returned.
 %ifdef PREFILL_PAIR
-    cmp     dword [rel pair_rest], 0
+    cmp     byte [rel pair_snapshot], 0
     jne     .range_ready
 %endif
     cmp     qword [rbx + WIN_SOURCE], 0
@@ -352,7 +354,7 @@ run_stage:
     cmp     dword [r12 + ST_DEV], 0
     jne     .late_dump
 %ifdef PREFILL_PAIR
-    cmp     dword [rel pair_rest], 0
+    cmp     byte [rel pair_snapshot], 0
     jne     .copy_residual
 %endif
     cmp     qword [rbx + WIN_SOURCE], 0
@@ -515,6 +517,44 @@ count_prefix:
 .scanned:
     ret
 
+global release_handoff
+release_handoff:
+    cmp     byte [rel handoff_ready], 0
+    je      .done
+    sub     rsp, 8
+    mov     rdi, [rel handoff]
+    test    rdi, rdi
+    jz      .events
+    call    cuda_free
+.events:
+    mov     rdi, [rel events]
+    test    rdi, rdi
+    jz      .event1
+    call    cuEventDestroy_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel ev_destroy_op]
+    call    cuda_check_or_die
+.event1:
+    mov     rdi, [rel events + 8]
+    test    rdi, rdi
+    jz      .clear
+    call    cuEventDestroy_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel ev_destroy_op]
+    call    cuda_check_or_die
+.clear:
+    xor     eax, eax
+    mov     [rel handoff], rax
+    mov     [rel handoff + 8], rax
+    mov     [rel events], rax
+    mov     [rel events + 8], rax
+    mov     [rel win_bytes], rax
+    mov     byte [rel handoff_ready], 0
+    add     rsp, 8
+.done:
+    ret
+
+global ensure_handoff
 ensure_handoff:
     sub     rsp, 8
     cmp     byte [rel handoff_ready], 0
@@ -530,12 +570,10 @@ ensure_handoff:
     shl     rax, 2
     mov     [rel win_bytes], rax
     shl     rax, 1
-    lea     rdi, [rel alloc_slot]
-    mov     rsi, rax
-    call    cuMemAlloc_v2 wrt ..plt
-    test    eax, eax
-    jnz     .no
-    mov     rax, [rel alloc_slot]
+    mov     rdi, rax
+    call    cuda_try_alloc
+    test    rax, rax
+    jz      .no
     mov     [rel handoff], rax
     add     rax, [rel win_bytes]
     mov     [rel handoff + 8], rax

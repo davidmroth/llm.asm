@@ -17,7 +17,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::StatusCode,
     response::{
-        IntoResponse, Response, Sse,
+        IntoResponse, Redirect, Response, Sse,
         sse::{Event as SseEvent, KeepAlive},
     },
     routing::{get, post},
@@ -396,10 +396,11 @@ async fn openapi() -> Json<Value> {
         "/queue/{id}",
         "/metrics",
         "/dashboard",
-        "/requests",
+        "/dashboard/requests",
         "/dashboard/data",
-        "/model",
-        "/model/data",
+        "/dashboard/model",
+        "/dashboard/model/data",
+        "/dashboard/metrics",
         "/openapi.json",
     ] {
         paths[path] = json!({"get":{"responses":{"200":{"description":"Successful request"}}}});
@@ -445,17 +446,10 @@ async fn openapi() -> Json<Value> {
     )
 }
 
-fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
+fn dashboard_routes(runtime: dashboard::Runtime) -> Router<App> {
     Router::new()
-        .route("/openapi.json", get(openapi))
-        .route("/health", get(|| async { StatusCode::OK }))
-        .route("/ready", get(ready))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{name}", get(one_model))
-        .route("/v1/chat/completions", post(generate::<true>))
-        .route("/v1/completions", post(generate::<false>))
-        .route("/queue", get(queue))
-        .route("/queue/{id}", get(status).delete(cancel))
+        .route("/", get(dashboard::page))
+        .route("/requests", get(dashboard::page))
         .route("/metrics", get(metrics))
         .route("/model", get(moe::page))
         .route("/model/data", get(moe::data))
@@ -471,12 +465,38 @@ fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
         .route("/nav.js", get(|| async {
             ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("nav.js"))
         }))
-        .route("/dashboard", get(dashboard::page))
-        .route("/requests", get(dashboard::page))
-        .route(
-            "/dashboard/data",
-            get(dashboard::data).layer(axum::Extension(dashboard)),
-        )
+        .route("/data", get(dashboard::data).layer(axum::Extension(runtime)))
+}
+
+fn redirect_to(path: &'static str) -> impl Fn() -> std::future::Ready<Redirect> + Clone {
+    move || std::future::ready(Redirect::permanent(path))
+}
+
+fn legacy_dashboard_redirects() -> Router<App> {
+    Router::new()
+        .route("/requests", get(redirect_to("/dashboard/requests")))
+        .route("/model", get(redirect_to("/dashboard/model")))
+        .route("/model/data", get(redirect_to("/dashboard/model/data")))
+        .route("/model/view.js", get(redirect_to("/dashboard/model/view.js")))
+        .route("/model/view.css", get(redirect_to("/dashboard/model/view.css")))
+        .route("/nav.css", get(redirect_to("/dashboard/nav.css")))
+        .route("/nav.js", get(redirect_to("/dashboard/nav.js")))
+}
+
+fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
+    Router::new()
+        .route("/openapi.json", get(openapi))
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/ready", get(ready))
+        .route("/v1/models", get(models))
+        .route("/v1/models/{name}", get(one_model))
+        .route("/v1/chat/completions", post(generate::<true>))
+        .route("/v1/completions", post(generate::<false>))
+        .route("/queue", get(queue))
+        .route("/queue/{id}", get(status).delete(cancel))
+        .route("/metrics", get(metrics))
+        .nest("/dashboard", dashboard_routes(dashboard))
+        .merge(legacy_dashboard_redirects())
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(app)
 }

@@ -27,6 +27,7 @@ extern cuMemFree_v2
 extern cuMemsetD8_v2
 extern cuMemsetD8Async
 extern cuMemHostRegister_v2
+extern cuMemHostUnregister
 extern cuMemHostAlloc
 extern cuMemcpyHtoD_v2
 extern cuMemcpyDtoH_v2
@@ -60,6 +61,7 @@ op_cuMemFree:       db "cuMemFree_v2", 0
 op_cuMemsetD8:      db "cuMemsetD8_v2", 0
 op_cuMemsetD8A:     db "cuMemsetD8Async", 0
 op_cuHostReg:       db "cuMemHostRegister_v2", 0
+op_cuHostUnreg:     db "cuMemHostUnregister", 0
 op_cuMemcpyHtoD:    db "cuMemcpyHtoD_v2", 0
 op_cuMemcpyDtoH:    db "cuMemcpyDtoH_v2", 0
 op_cuMemcpyHtoDA:   db "cuMemcpyHtoDAsync_v2", 0
@@ -89,10 +91,12 @@ global cuda_get_fn_raw
 global cuda_load_ptx_kernel
 global cuda_free_bytes
 global cuda_alloc
+global cuda_try_alloc
 global cuda_free
 global cuda_memset_zero
 global cuda_memset_zero_async
 global cuda_host_register
+global cuda_host_unregister
 global cuda_host_alloc
 global cuda_htod
 global cuda_dtoh
@@ -312,6 +316,20 @@ cuda_host_register:
     add     rsp, 8
     ret
 
+; void cuda_host_unregister(void *ptr)
+; Releases a prior cuda_host_register so the mapping can be resized.
+cuda_host_unregister:
+    test    rdi, rdi
+    jz      .done
+    sub     rsp, 8
+    call    cuMemHostUnregister wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel op_cuHostUnreg]
+    call    cuda_check_or_die
+    add     rsp, 8
+.done:
+    ret
+
 ; ----------------------------------------------------------------------------
 ; void cuda_load_ptx_module(CudaRuntime *rt, const char *ptx)
 ; Loads a null-terminated PTX string into rt->module with JIT error logging.
@@ -422,6 +440,23 @@ cuda_alloc:
     lea     rsi, [rel op_cuMemAlloc]
     call    cuda_check_or_die
     mov     rax, [rsp]
+    add     rsp, 24
+    ret
+
+; ----------------------------------------------------------------------------
+; CUdeviceptr cuda_try_alloc(uint64 bytes)
+; Same driver call as cuda_alloc. Returns 0 when the request is rejected.
+; ----------------------------------------------------------------------------
+cuda_try_alloc:
+    sub     rsp, 24
+    mov     rsi, rdi
+    mov     rdi, rsp
+    call    cuMemAlloc_v2 wrt ..plt
+    test    eax, eax
+    mov     rax, [rsp]
+    jz      .ok
+    xor     eax, eax
+.ok:
     add     rsp, 24
     ret
 

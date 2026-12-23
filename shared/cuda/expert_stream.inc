@@ -60,9 +60,40 @@ stream_ensure_events:
     pop     rbx
     ret
 
-; Reset per-layer streaming state. expert_cache_begin_prefill has already
-; synchronized g_stream, so prior layers' copy and table events are retired.
+; Wait for the previous layer's copy and table events, then reset streaming
+; state. Clearing the armed flags first lets the CPU refill a pinned bank
+; while the copy stream is still reading it.
 stream_reset_layer:
+    push    rbx
+    xor     ebx, ebx
+.bank:
+    mov     cl, bl
+    mov     eax, 1
+    shl     al, cl
+    test    byte [rel stream_copy_armed], al
+    jz      .table
+    lea     rdx, [rel stream_copy_ev]
+    mov     rdi, [rdx + rbx*8]
+    call    prefill_yield_event
+    mov     edi, eax
+    lea     rsi, [rel op_copy_sync_ev]
+    call    cuda_check_or_die
+.table:
+    mov     cl, bl
+    mov     eax, 1
+    shl     al, cl
+    test    byte [rel stream_tbl_armed], al
+    jz      .next
+    lea     rdx, [rel stream_tbl_ev]
+    mov     rdi, [rdx + rbx*8]
+    call    prefill_yield_event
+    mov     edi, eax
+    lea     rsi, [rel op_copy_sync_ev]
+    call    cuda_check_or_die
+.next:
+    inc     ebx
+    cmp     ebx, STREAM_BANKS
+    jb      .bank
     mov     dword [rel stream_resident_tiles], -1
     mov     dword [rel stream_resident_count], 0
     mov     dword [rel stream_layer_distinct], 0
@@ -70,6 +101,7 @@ stream_reset_layer:
     mov     byte [rel stream_copy_armed], 0
     mov     byte [rel stream_tbl_armed], 0
     mov     byte [rel stream_active_bank], 0
+    pop     rbx
     ret
 
 ; edi = bank (0 or 1). Waits only for prior DMA/table reads from that bank

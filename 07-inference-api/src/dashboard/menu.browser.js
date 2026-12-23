@@ -42,11 +42,11 @@ async (page) => {
     await hidden(model);
     await menu.click({timeout});
     await requests.click({timeout});
-    await page.waitForURL(`${origin}/requests`, {timeout});
+    await page.waitForURL(`${origin}/dashboard/requests`, {timeout});
     await menu.click({timeout});
     requireState(await requests.getAttribute('aria-current') === 'page', 'Requests is not the current page');
     await model.click({timeout});
-    await page.waitForURL(`${origin}/model`, {timeout});
+    await page.waitForURL(`${origin}/dashboard/model`, {timeout});
     await menu.click({timeout});
     requireState(await model.getAttribute('aria-current') === 'page', 'Model is not the current page');
     await fits();

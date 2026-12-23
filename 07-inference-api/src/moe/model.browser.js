@@ -1,6 +1,6 @@
 // Run with Playwright on the --mock dashboard. No production data is needed.
 async page => {
-  const endpoint = '**/model/data';
+  const endpoint = '**/dashboard/model/data';
   const timeout = 3000;
   const visible = locator => locator.waitFor({state: 'visible', timeout});
   const text = (root, name) => root.getByText(name, {exact: true});
@@ -36,7 +36,7 @@ async page => {
       await page.getByRole('button', {name: 'Menu'}).click({timeout});
     }
     await modelLink.click({timeout});
-    await page.waitForURL(`${origin}/model`, {timeout});
+    await page.waitForURL(`${origin}/dashboard/model`, {timeout});
     await visible(page.getByRole('heading', {name: 'Waiting for a measured reply'}));
     requireState(await page.getByRole('article').count() === 0, 'Empty view shows GPU values');
     await page.route(endpoint, respond);

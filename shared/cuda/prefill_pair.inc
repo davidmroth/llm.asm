@@ -9,12 +9,67 @@ pair_residual: resq 2
 pair_ple:      resq 1
 pair_span:     resd 1
 pair_rest:     resd 1
+pair_snapshot: resb 1
 
 section .text
 global prefill_pair_reserve
+global prefill_pair_release
+global prefill_pair_bytes
+global prefill_pair_adopt
 global engine_prefill_group
 
+; Free this device's pair residual. edi = device index.
+prefill_pair_release:
+    lea     rsi, [rel pair_residual]
+    mov     rdi, [rsi + rdi*8]
+    test    rdi, rdi
+    jz      .out
+    sub     rsp, 8
+    mov     [rsp], rdi
+    call    cuda_free
+    mov     rdi, [rsp]
+    add     rsp, 8
+    lea     rsi, [rel pair_residual]
+    xor     eax, eax
+    cmp     rdi, [rel pair_residual]
+    jne     .peer
+    mov     [rel pair_residual], rax
+    mov     [rel pair_ple], rax
+    ret
+.peer:
+    mov     [rel pair_residual + 8], rax
+.out:
+    ret
+
+
+; rax = pair residual bytes for device edi.
+prefill_pair_bytes:
+    mov     eax, [rel g_cfg_hc_d]
+    test    edi, edi
+    jnz     .sized
+    add     eax, [rel g_cfg_hidden]
+.sized:
+    imul    rax, [rel g_pf_capacity]
+    shl     rax, 2
+    ret
+
+; edi = device, rsi = device pointer. GPU 0 also records the PLE half.
+prefill_pair_adopt:
+    lea     rax, [rel pair_residual]
+    mov     [rax + rdi*8], rsi
+    test    edi, edi
+    jnz     .out
+    mov     eax, [rel g_cfg_hc_d]
+    imul    rax, [rel g_pf_capacity]
+    shl     rax, 2
+    add     rax, rsi
+    mov     [rel pair_ple], rax
+.out:
+    ret
+
 ; edi = device. GPU 1 needs a second destination only for layer-major order.
+; Keep a buffer that is already reserved; otherwise try to allocate one and
+; fall back to serial prefill if the request is rejected.
 prefill_pair_reserve:
     cmp     byte [rel g_dual_gpu], 0
     je      .out
@@ -26,25 +81,18 @@ prefill_pair_reserve:
     je      .out
     push    rbx
     mov     ebx, edi
-    mov     esi, [rel g_cfg_hc_d]
-    test    ebx, ebx
-    jnz     .allocate
-    add     esi, [rel g_cfg_hidden]
-.allocate:
-    imul    rsi, [rel g_pf_capacity]
-    shl     rsi, 2
-    lea     rdi, [rel pair_residual]
-    lea     rdi, [rdi + rbx*8]
-    call    cuMemAlloc_v2 wrt ..plt
-    test    eax, eax
-    jnz     .unavailable
-    test    ebx, ebx
-    jnz     .done
-    mov     eax, [rel g_cfg_hc_d]
-    imul    rax, [rel g_pf_capacity]
-    shl     rax, 2
-    add     rax, [rel pair_residual]
-    mov     [rel pair_ple], rax
+    lea     rax, [rel pair_residual]
+    cmp     qword [rax + rbx*8], 0
+    jne     .done
+    mov     edi, ebx
+    call    prefill_pair_bytes
+    mov     rdi, rax
+    call    cuda_try_alloc
+    test    rax, rax
+    jz      .unavailable
+    mov     rsi, rax
+    mov     edi, ebx
+    call    prefill_pair_adopt
     jmp     .done
 .unavailable:
     lea     rax, [rel pair_residual]
@@ -84,10 +132,9 @@ pair_ready:
     ret
 
 ; (tokens, start, available before checkpoint) -> consumed tokens.
-; Two full chunks keep the long-read schedule. One full chunk splits into
-; two halves at a DeltaNet boundary that fits the handoff slots. A short
-; tail stays serial. Never split across an anchor. Fallback decisions
-; precede any history change.
+; Size the two windows from this grant, not the worker's maximum context.
+; A grant larger than one scratch buffer can use the two full peer buffers
+; without shrinking the specialist cache for subsequent short requests.
 engine_prefill_group:
     push    rbx
     push    r12
@@ -105,24 +152,37 @@ engine_prefill_group:
     call    pair_ready
     test    eax, eax
     jz      .single
-    mov     dword [rel pair_span], 0
-    mov     dword [rel pair_rest], 0
-    mov     rdi, r12
-    mov     esi, r13d
-    call    run_windows
-    test    eax, eax
-    jz      .single
-    add     ebx, ebx
-    jmp     .out
+    mov     [rel pair_span], ebx
+    mov     [rel pair_rest], ebx
+    mov     byte [rel pair_snapshot], 0
+    jmp     .run
 .maybe_half:
     cmp     ebx, 64
     jb      .single
     sub     rsp, 16
+    mov     [rsp + 12], edx
+    mov     byte [rel pair_snapshot], 1
+    mov     ecx, [rel g_pf_capacity]
+    shr     ecx, 1
     mov     edi, ebx
+%ifdef PREFILL_layered
+    cmp     edx, ebx
+    jbe     .split
+    ; Only the layered build reserves independent peer destinations for
+    ; both windows. The half-size snapshot slots cannot hold this grant.
+    call    pair_ready
+    test    eax, eax
+    jz      .no_half
+    mov     rax, [rel peer_pf]
+    cmp     rax, [rel g_d_pf_h]
+    je      .no_half
+    mov     byte [rel pair_snapshot], 0
+    mov     ecx, ebx
+    mov     edi, [rsp + 12]
+.split:
+%endif
     mov     esi, r13d
     mov     rdx, rsp
-    mov     rcx, [rel g_pf_capacity]
-    shr     rcx, 1
     call    prefill_split_chunk
     test    eax, eax
     jz      .no_half
@@ -133,19 +193,16 @@ engine_prefill_group:
     mov     [rel pair_rest], ecx
     call    pair_buffers
     test    eax, eax
-    jz      .clear_single
+    jz      .single
+.run:
     mov     rdi, r12
     mov     esi, r13d
     call    run_windows
-    mov     dword [rel pair_span], 0
-    mov     dword [rel pair_rest], 0
     test    eax, eax
     jz      .single
+    mov     ebx, [rel pair_span]
+    add     ebx, [rel pair_rest]
     jmp     .out
-.clear_single:
-    mov     dword [rel pair_span], 0
-    mov     dword [rel pair_rest], 0
-    jmp     .single
 .no_half:
     add     rsp, 16
 .single:
@@ -161,19 +218,15 @@ engine_prefill_group:
     ret
 
 ; rdi = device 0 windows, rsi = tokens, edx = start.
-; A single chunk gives card 1 the handoff snapshot. Two full chunks keep
-; the live residual. PLE stays on card 0 and is read through UVA.
+; Small grants use snapshots. Wider grants copy the published residual
+; into each peer window on its first layer. PLE stays on card 0.
 fill_chunk_pair:
     mov     eax, [rel pair_span]
-    test    eax, eax
-    jnz     .span
-    mov     eax, [rel g_pf_capacity]
-.span:
     mov     rcx, [rel saved_h0]
     mov     r8, [rel saved_ple0]
     mov     r10, rsi
     mov     r11, [rel saved_h1]
-    cmp     dword [rel pair_rest], 0
+    cmp     byte [rel pair_snapshot], 0
     je      .first
     mov     r11, [rel handoff]
 .first:
@@ -181,11 +234,7 @@ fill_chunk_pair:
     add     rdi, WIN_SIZE
     lea     rsi, [rsi + rax*4]
     add     edx, eax
-    mov     ecx, [rel pair_rest]
-    test    ecx, ecx
-    jz      .second_len
-    mov     eax, ecx
-.second_len:
+    mov     eax, [rel pair_rest]
     mov     rcx, [rel pair_residual]
     mov     r8, [rel pair_ple]
     mov     r10, rsi
@@ -193,7 +242,7 @@ fill_chunk_pair:
 %ifdef PREFILL_layered
     mov     r11, [rel pair_residual + 8]
 %endif
-    cmp     dword [rel pair_rest], 0
+    cmp     byte [rel pair_snapshot], 0
     je      .fill
     mov     r11, [rel handoff + 8]
 .fill:
@@ -207,7 +256,7 @@ fill_chunk_pair:
     mov     [rdi + 2*WIN_SIZE + WIN_H], r11
     mov     [rdi + 2*WIN_SIZE + WIN_PLE], r8
     mov     qword [rdi + 2*WIN_SIZE + WIN_SOURCE], 0
-    cmp     dword [rel pair_rest], 0
+    cmp     byte [rel pair_snapshot], 0
     jne     .filled
     mov     [rdi + 2*WIN_SIZE + WIN_SOURCE], rcx
 .filled:

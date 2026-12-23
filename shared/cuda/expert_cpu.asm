@@ -11,6 +11,8 @@ default rel
 %include "expert_partition.inc"
 
 %define RARE_CAP        1024
+; Each card can have RARE_CAP single-row tasks outstanding at once.
+%define QUEUE_CAP       (2 * RARE_CAP)
 %define MAX_TOPK        16
 %define MAX_INTER       8192
 %define MAX_WORKERS     8
@@ -95,7 +97,7 @@ alignb 8
 job_nout:           resd 2
 job_hidden:         resd 2
 worker_arg:         resq MAX_WORKERS
-tasks:              resb TASK_STRIDE * RARE_CAP
+tasks:              resb TASK_STRIDE * QUEUE_CAP
 host_tok:           resq 2
 host_flat:          resq 2
 host_w:             resq 2
@@ -513,7 +515,7 @@ expert_worker:
     mov     eax, [rel q_head]
     mov     r14, rax
     inc     eax
-    cmp     eax, RARE_CAP
+    cmp     eax, QUEUE_CAP
     jb      .wrapped
     xor     eax, eax
 .wrapped:
@@ -788,7 +790,7 @@ enqueue_rare:
     lea     r10, [rel job_active]
     cmp     byte [r10 + rbx], 0
     jne     .full
-    cmp     dword [rel q_count], RARE_CAP
+    cmp     dword [rel q_count], QUEUE_CAP
     jae     .full
     lea     r10, [rel job_left]
     mov     dword [r10 + rbx*4], 0
@@ -822,7 +824,6 @@ enqueue_rare:
     jz      .assign
     cmp     r11d, r9d
     cmovae  r9d, r11d
-    xor     r11d, r11d
 .assign:
     cmp     r9d, r15d
     jge     .next_tile
@@ -835,6 +836,8 @@ enqueue_rare:
     mov     [r10 + rbx * 4], r9d
     jmp     .queued
 .next_tile:
+    ; Only the first tile can resume mid-group. pack_batch uses r11 as scratch.
+    xor     r11d, r11d
     inc     r14d
     jmp     .tile
 .tiles_done:
@@ -891,7 +894,7 @@ pack_batch:
     sub     rsp, 32
     cmp     r9d, r15d
     jge     .zero
-    cmp     dword [rel q_count], RARE_CAP
+    cmp     dword [rel q_count], QUEUE_CAP
     jae     .stop
     lea     r10, [rel job_nout]
     mov     eax, [r10 + rbx * 4]
@@ -906,9 +909,9 @@ pack_batch:
     mov     dword [rbp - 8], 0
     mov     eax, [rel q_head]
     add     eax, [rel q_count]
-    cmp     eax, RARE_CAP
+    cmp     eax, QUEUE_CAP
     jb      .idx
-    sub     eax, RARE_CAP
+    sub     eax, QUEUE_CAP
 .idx:
     imul    rax, TASK_STRIDE
     lea     r10, [rel tasks]

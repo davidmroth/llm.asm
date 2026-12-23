@@ -27,7 +27,7 @@ async (page) => {
     await visible(page.getByRole('heading', {name: 'Inference health'}));
     requireState(await page.getByRole('table').count() === 0, 'Health page still shows the request table');
     await follow('Recent requests');
-    await page.waitForURL(`${origin}/requests`, {timeout});
+    await page.waitForURL(`${origin}/dashboard/requests`, {timeout});
     await visible(page.getByRole('heading', {name: 'Recent requests', level: 1}));
     await visible(page.getByRole('table'));
     requireState(

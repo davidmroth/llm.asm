@@ -263,6 +263,89 @@ async fn model_page_shows_the_saved_reply_after_restart() {
     assert_eq!(view["reading"][0]["stages"][2], 20);
 }
 
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8(response).unwrap()
+}
+
+#[tokio::test]
+async fn dashboard_pages_and_assets_live_under_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Queue::open(1, 256, &dir.path().join("dashboard.sqlite")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            routes(
+                App {
+                    queue,
+                    model: "mock",
+                    adapter: &model::PlainText,
+                },
+                dashboard::Runtime::default(),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    for path in [
+        "/dashboard",
+        "/dashboard/requests",
+        "/dashboard/model",
+        "/dashboard/metrics",
+        "/dashboard/data",
+        "/dashboard/model/data",
+        "/dashboard/nav.js",
+        "/dashboard/nav.css",
+        "/dashboard/model/view.js",
+        "/dashboard/model/view.css",
+        "/metrics",
+    ] {
+        let response = http_get(addr, path).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "{path} should be served under the dashboard: {response}"
+        );
+    }
+
+    let requests = http_get(addr, "/dashboard/requests").await;
+    assert!(requests.contains("Recent requests"), "{requests}");
+    let model = http_get(addr, "/dashboard/model").await;
+    assert!(model.contains("/dashboard/model/view.js"), "{model}");
+    assert!(model.contains("href=\"/dashboard/requests\""), "{model}");
+
+    for (from, to) in [
+        ("/requests", "/dashboard/requests"),
+        ("/model", "/dashboard/model"),
+        ("/nav.js", "/dashboard/nav.js"),
+    ] {
+        let response = http_get(addr, from).await;
+        assert!(
+            response.starts_with("HTTP/1.1 308"),
+            "{from} should redirect to {to}: {response}"
+        );
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains(&format!("location: {to}")),
+            "{from} should redirect to {to}: {response}"
+        );
+    }
+
+    server.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn dashboard_preserves_the_request_queue_time_across_restarts() {
     let dir = tempfile::tempdir().unwrap();

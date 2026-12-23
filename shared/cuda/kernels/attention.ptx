@@ -1054,6 +1054,93 @@ QSG_DONE:
     ret;
 }
 
+// Compact selected groups in context order. Atomic slot allocation let warp
+// scheduling decide both the winners of ties and the order of the softmax.
+// Radix selection leaves the exact number of ties to take in sstate[2].
+// Reuse the finished histogram for one packed count per warp. Each half
+// counts at most one CTA (<=1024), so the two prefix sums cannot carry.
+.func qsa_emit_ordered(.reg .u64 scores, .reg .u64 output_ptr,
+                      .reg .u32 groups, .reg .u32 threshold,
+                      .reg .u32 ties, .reg .u32 scratch)
+{
+    .reg .pred valid, strict, equal, first, active, addend, emit;
+    .reg .u32 tx, threads, lane, warp, warps, base, group_id, score, written;
+    .reg .u32 gtmask, eqmask, lower, gt, eq, packed, scan, step, prev, total;
+    .reg .u32 prefix, rank, before, slot, ptr;
+    .reg .u64 addr;
+
+    mov.u32 tx, %tid.x;
+    mov.u32 threads, %ntid.x;
+    mov.u32 lower, %lanemask_lt;
+    and.b32 lane, tx, 31;
+    shr.u32 warp, tx, 5;
+    shr.u32 warps, threads, 5;
+    setp.eq.u32 first, lane, 0;
+    setp.lt.u32 active, lane, warps;
+    mov.u32 base, 0;
+    mov.u32 written, 0;
+QSA_EMIT_TILE:
+    add.u32 group_id, base, tx;
+    setp.lt.u32 valid, group_id, groups;
+    mov.u32 score, 0;
+    mad.wide.u32 addr, group_id, 4, scores;
+    @valid ld.global.nc.u32 score, [addr];
+    max.s32 score, score, 0;
+    setp.gt.and.u32 strict, score, threshold, valid;
+    setp.eq.and.u32 equal, score, threshold, valid;
+    vote.sync.ballot.b32 gtmask, strict, 0xffffffff;
+    vote.sync.ballot.b32 eqmask, equal, 0xffffffff;
+    popc.b32 gt, gtmask;
+    popc.b32 eq, eqmask;
+    mad.lo.u32 packed, eq, 65536, gt;
+    mad.lo.u32 ptr, warp, 4, scratch;
+    @first st.shared.u32 [ptr], packed;
+    bar.sync 0;
+
+    // Every warp scans the same warp totals, including a partial final tile.
+    mad.lo.u32 ptr, lane, 4, scratch;
+    mov.u32 scan, 0;
+    @active ld.shared.u32 scan, [ptr];
+    bar.sync 0;
+    mov.u32 step, 1;
+QSA_EMIT_SCAN:
+    shfl.sync.up.b32 prev|addend, scan, step, 0, 0xffffffff;
+    @addend add.u32 scan, scan, prev;
+    shl.b32 step, step, 1;
+    setp.lt.u32 addend, step, warps;
+    @addend bra QSA_EMIT_SCAN;
+    sub.u32 prev, warps, 1;
+    shfl.sync.idx.b32 total, scan, prev, 31, 0xffffffff;
+    shfl.sync.idx.b32 prefix, scan, warp, 31, 0xffffffff;
+    sub.u32 prefix, prefix, packed;
+    and.b32 gt, gtmask, lower;
+    and.b32 eq, eqmask, lower;
+    popc.b32 gt, gt;
+    popc.b32 eq, eq;
+    mad.lo.u32 rank, eq, 65536, gt;
+    add.u32 rank, rank, prefix;
+    shr.u32 before, rank, 16;
+    setp.lt.and.u32 emit, before, ties, equal;
+    or.pred emit, emit, strict;
+    min.u32 before, before, ties;
+    and.b32 slot, rank, 65535;
+    add.u32 slot, slot, before;
+    add.u32 slot, slot, written;
+    mad.wide.u32 addr, slot, 4, output_ptr;
+    @emit st.global.u32 [addr], group_id;
+
+    and.b32 gt, total, 65535;
+    shr.u32 eq, total, 16;
+    min.u32 eq, eq, ties;
+    sub.u32 ties, ties, eq;
+    add.u32 written, written, gt;
+    add.u32 written, written, eq;
+    add.u32 base, base, threads;
+    setp.lt.u32 valid, base, groups;
+    @valid bra QSA_EMIT_TILE;
+    ret;
+}
+
 // ----------------------------------------------------------------------------
 // 21. qsa_topk_groups
 //     Exact 4-pass 8-bit MSB radix select for top group_budget non-negative scores.
@@ -1200,59 +1287,9 @@ QTK_PASS_SYNC:
 
 QTK_OUT:
     ld.shared.u32 %thresh, [sstate + 0];
-
-    // Pass A: strict > thresh
-    mov.u32 %g, %tx;
-QTK_GT_LP:
-    setp.ge.u32 %p3, %g, %ngrp;
-    @%p3 bra QTK_GT_DONE;
-    cvt.u64.u32 %off, %g; shl.b64 %off, %off, 2; add.u64 %addr, %psc, %off;
-    ld.global.nc.u32 %u, [%addr];
-    and.b32 %b, %u, 0x80000000;
-    setp.ne.u32 %p4, %b, 0;
-    @%p4 mov.u32 %u, 0;
-
-    setp.gt.u32 %p4, %u, %thresh;
-    @!%p4 bra QTK_GT_NEXT;
-    atom.shared.add.u32 %slot, [sstate + 12], 1;
-    setp.lt.u32 %p5, %slot, %gbudget;
-    @!%p5 bra QTK_GT_NEXT;
-    cvt.u64.u32 %off, %slot; shl.b64 %off, %off, 2; add.u64 %addr, %pout, %off;
-    st.global.u32 [%addr], %g;
-
-QTK_GT_NEXT:
-    add.u32 %g, %g, %threads;
-    bra QTK_GT_LP;
-
-QTK_GT_DONE:
-    bar.sync 0;
-
-    // Pass B: ties == thresh
-    mov.u32 %g, %tx;
-QTK_EQ_LP:
-    setp.ge.u32 %p3, %g, %ngrp;
-    @%p3 bra QTK_DONE;
-    ld.shared.u32 %cnt, [sstate + 12];
-    setp.ge.u32 %p4, %cnt, %gbudget;
-    @%p4 bra QTK_DONE;
-
-    cvt.u64.u32 %off, %g; shl.b64 %off, %off, 2; add.u64 %addr, %psc, %off;
-    ld.global.nc.u32 %u, [%addr];
-    and.b32 %b, %u, 0x80000000;
-    setp.ne.u32 %p4, %b, 0;
-    @%p4 mov.u32 %u, 0;
-
-    setp.eq.u32 %p4, %u, %thresh;
-    @!%p4 bra QTK_EQ_NEXT;
-    atom.shared.add.u32 %slot, [sstate + 12], 1;
-    setp.lt.u32 %p5, %slot, %gbudget;
-    @!%p5 bra QTK_DONE;
-    cvt.u64.u32 %off, %slot; shl.b64 %off, %off, 2; add.u64 %addr, %pout, %off;
-    st.global.u32 [%addr], %g;
-
-QTK_EQ_NEXT:
-    add.u32 %g, %g, %threads;
-    bra QTK_EQ_LP;
+    ld.shared.u32 %rem, [sstate + 8];
+    mov.u32 %sptr, hist;
+    call.uni qsa_emit_ordered, (%psc, %pout, %ngrp, %thresh, %rem, %sptr);
 
 QTK_DONE:
     ret;
@@ -2689,39 +2726,9 @@ QTKS_PASS_SYNC:
 
 QTKS_OUT:
     ld.shared.u32 %thresh, [sstate + 0];
-    mov.u32 %g, %tx;
-QTKS_GT_LP:
-    setp.ge.u32 %p3, %g, %ngrp;
-    @%p3 bra QTKS_GT_DONE;
-    cvt.u64.u32 %off, %g; shl.b64 %off, %off, 2; add.u64 %addr, %psc, %off;
-    ld.global.nc.u32 %u, [%addr];
-    and.b32 %b, %u, 0x80000000; setp.ne.u32 %p4, %b, 0; @%p4 mov.u32 %u, 0;
-    setp.gt.u32 %p4, %u, %thresh; @!%p4 bra QTKS_GT_NEXT;
-    atom.shared.add.u32 %slot, [sstate + 12], 1;
-    setp.lt.u32 %p5, %slot, %gbudget; @!%p5 bra QTKS_GT_NEXT;
-    cvt.u64.u32 %off, %slot; shl.b64 %off, %off, 2; add.u64 %addr, %pout, %off;
-    st.global.u32 [%addr], %g;
-QTKS_GT_NEXT:
-    add.u32 %g, %g, 256;
-    bra QTKS_GT_LP;
-
-QTKS_GT_DONE:
-    bar.sync 0;
-    mov.u32 %g, %tx;
-QTKS_EQ_LP:
-    setp.ge.u32 %p3, %g, %ngrp; @%p3 bra QTKS_DONE;
-    ld.shared.u32 %cnt, [sstate + 12]; setp.ge.u32 %p4, %cnt, %gbudget; @%p4 bra QTKS_DONE;
-    cvt.u64.u32 %off, %g; shl.b64 %off, %off, 2; add.u64 %addr, %psc, %off;
-    ld.global.nc.u32 %u, [%addr];
-    and.b32 %b, %u, 0x80000000; setp.ne.u32 %p4, %b, 0; @%p4 mov.u32 %u, 0;
-    setp.eq.u32 %p4, %u, %thresh; @!%p4 bra QTKS_EQ_NEXT;
-    atom.shared.add.u32 %slot, [sstate + 12], 1;
-    setp.lt.u32 %p5, %slot, %gbudget; @!%p5 bra QTKS_DONE;
-    cvt.u64.u32 %off, %slot; shl.b64 %off, %off, 2; add.u64 %addr, %pout, %off;
-    st.global.u32 [%addr], %g;
-QTKS_EQ_NEXT:
-    add.u32 %g, %g, 256;
-    bra QTKS_EQ_LP;
+    ld.shared.u32 %rem, [sstate + 8];
+    mov.u32 %sptr, hist;
+    call.uni qsa_emit_ordered, (%psc, %pout, %ngrp, %thresh, %rem, %sptr);
 
 QTKS_DONE:
     ret;
@@ -3974,39 +3981,9 @@ QTKB_PASS_SYNC:
 
 QTKB_OUT:
     ld.shared.u32 %thresh, [sstate + 0];
-    mov.u32 %g, %tx;
-QTKB_GT_LP:
-    setp.ge.u32 %p3, %g, %ngrp;
-    @%p3 bra QTKB_GT_DONE;
-    cvt.u64.u32 %off, %g; shl.b64 %off, %off, 2; add.u64 %addr, %psc, %off;
-    ld.global.nc.u32 %u, [%addr];
-    and.b32 %b, %u, 0x80000000; setp.ne.u32 %p4, %b, 0; @%p4 mov.u32 %u, 0;
-    setp.gt.u32 %p4, %u, %thresh; @!%p4 bra QTKB_GT_NEXT;
-    atom.shared.add.u32 %slot, [sstate + 12], 1;
-    setp.lt.u32 %p5, %slot, %gbudget; @!%p5 bra QTKB_GT_NEXT;
-    cvt.u64.u32 %off, %slot; shl.b64 %off, %off, 2; add.u64 %addr, %pout, %off;
-    st.global.u32 [%addr], %g;
-QTKB_GT_NEXT:
-    add.u32 %g, %g, 256;
-    bra QTKB_GT_LP;
-
-QTKB_GT_DONE:
-    bar.sync 0;
-    mov.u32 %g, %tx;
-QTKB_EQ_LP:
-    setp.ge.u32 %p3, %g, %ngrp; @%p3 bra QTKB_DONE;
-    ld.shared.u32 %cnt, [sstate + 12]; setp.ge.u32 %p4, %cnt, %gbudget; @%p4 bra QTKB_DONE;
-    cvt.u64.u32 %off, %g; shl.b64 %off, %off, 2; add.u64 %addr, %psc, %off;
-    ld.global.nc.u32 %u, [%addr];
-    and.b32 %b, %u, 0x80000000; setp.ne.u32 %p4, %b, 0; @%p4 mov.u32 %u, 0;
-    setp.eq.u32 %p4, %u, %thresh; @!%p4 bra QTKB_EQ_NEXT;
-    atom.shared.add.u32 %slot, [sstate + 12], 1;
-    setp.lt.u32 %p5, %slot, %gbudget; @!%p5 bra QTKB_DONE;
-    cvt.u64.u32 %off, %slot; shl.b64 %off, %off, 2; add.u64 %addr, %pout, %off;
-    st.global.u32 [%addr], %g;
-QTKB_EQ_NEXT:
-    add.u32 %g, %g, 256;
-    bra QTKB_EQ_LP;
+    ld.shared.u32 %rem, [sstate + 8];
+    mov.u32 %sptr, hist;
+    call.uni qsa_emit_ordered, (%psc, %pout, %ngrp, %thresh, %rem, %sptr);
 
 QTKB_DONE:
     ret;

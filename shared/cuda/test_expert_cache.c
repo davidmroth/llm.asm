@@ -122,6 +122,8 @@ void cuda_htod_async(void *dst, const void *src, size_t bytes, void *stream) {
     cuda_dtoh_async(dst, src, bytes, stream);
 }
 void cuda_host_register(void) {}
+void cuda_host_unregister(void) {}
+void cuda_free(void *ptr) { free(ptr); }
 void cuda_stream_sync(void *stream) {
     /* The miss-overlap path waits for the copy stream before filling a bank.
      * That wait does not retire the compute stream's task-table copy. */
@@ -556,8 +558,35 @@ static void test_peer_cpu_completion(void) {
     assert(output[0] == 0);
 }
 
+static void test_cpu_completes_successive_specialists(void) {
+    calibration_ns = 64;
+    g_expert_cache_budget_mb = 1;
+    init_model();
+    Layer desc = {0};
+    uint32_t indices[] = {0, 1};
+    float weights[] = {1, 1}, input[2 * WIDTH] = {0}, output[2 * WIDTH];
+    for (unsigned i = 0; i < 2 * WIDTH; ++i) output[i] = 1;
+    g_d_pf_moe_tok_idx = g_d_pf_router = indices;
+    g_d_pf_moe_sorted_w = weights;
+    g_d_pf_x = input;
+    g_d_pf_qkv = output;
+    g_cfg_topk = 1;
+    g_pf_B = tasks.count = 2;
+    tasks.tiles[0] = (Tile){0, 0, 1, 0};
+    tasks.tiles[1] = (Tile){1, 1, 2, 0};
+    assert(expert_cache_begin_prefill(&desc, 0) == 2);
+    expert_cpu_submit();
+    assert(!expert_cache_next_prefill_wave());
+    expert_cpu_finish();
+    for (unsigned i = 0; i < 2 * WIDTH; ++i) assert(output[i] == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    if (!strcmp(argv[1], "successive")) {
+        test_cpu_completes_successive_specialists();
+        return 0;
+    }
     if (!strcmp(argv[1], "peer")) {
         test_peer_cpu_completion();
         return 0;

@@ -21,23 +21,49 @@ extern sys_mmap_file
 extern sys_mmap_anon
 extern sys_exit_group
 extern write_cstr
+extern write_u64
 
 extern cuda_init_device
 extern cuda_alloc
 extern cuda_memset_zero
 extern cuda_memset_zero_async
+extern cuda_free
 extern cuda_host_register
+extern cuda_host_unregister
+extern sys_munmap
 extern cuda_htod
 extern cuda_sync
 extern cuda_stream_create
 extern cuMemcpyDtoDAsync_v2, cuda_check_or_die
 extern cuda_stream_sync
 extern cuda_free_bytes
+extern cuda_sync
+extern expert_cache_release
+extern prefill_chunk_limit_for
+extern engine_capture_graphs
+extern g_expert_cache_slots
+extern g_expert_cache_bytes
+%ifdef PREFILL_PAIR
+extern prefill_pair_release
+extern prefill_pair_reserve
+%endif
+%ifdef PREFILL_layered
+extern release_handoff
+%endif
+%ifdef MODEL_DUAL_GPU
+extern set_device_context
+extern swap_device
+extern switch_device
+extern peer_rt
+extern pf_installed
+%endif
 
 section .rodata
 err_open_model:     db "[ERR] Failed to open model .asmbin", 10, 0
 err_bad_magic:      db "[ERR] Invalid .asmbin v3 magic/version", 10, 0
 err_open_ple:       db "[ERR] Failed to open .ple.bin", 10, 0
+msg_pf_chunk:       db "Prefill chunk  : ", 0
+msg_pf_nl:          db 10, 0
 
 align 4
 f32_one:            dd 1.0
@@ -219,12 +245,15 @@ g_idx_tail_stride:  resq 1
 g_idx_max_groups:   resq 1
 
 ; Batched prefill state, host pinned staging & GPU scratch
-global g_pf_capacity, g_pf_B, g_pf_start_pos, g_host_pf_h, g_host_pf_ple
+global g_pf_capacity, g_pf_chunk_limit, g_pf_B, g_pf_start_pos, g_host_pf_h, g_host_pf_ple
 g_pf_capacity:      resq 1
+g_pf_chunk_limit:   resq 1
 g_pf_B:             resd 1
 g_pf_start_pos:     resd 1
 g_host_pf_h:        resq 1
 g_host_pf_ple:      resq 1
+g_host_pf_h_bytes:  resq 1
+g_host_pf_ple_bytes: resq 1
 
 ; Contiguous size table during init, replaced by device pointers.
 global g_d_pf_h, g_d_pf_hnorm, g_d_pf_hc_lr, g_d_pf_hc_inj, g_d_pf_x, g_d_pf_y
@@ -292,6 +321,7 @@ g_d_pf_ple_cout:    resq 1
 %ifdef MODEL_DUAL_GPU
 pf_alias_end:
 pf_alloc_bytes:     resq 1
+peer_pf_base:       resq 1
 global peer_pf
 peer_pf:            resb pf_alias_end - pf_scratch_begin
 %ifdef MODEL_Q2_GGUF
@@ -939,8 +969,79 @@ qwen4_init:
     imul    rax, SPLIT_K * 8
     ALLOC_ZERO rax, g_d_gqa_part_ml
 
+    call    prefill_scratch_alloc
+
+    ; 6. Create non-blocking stream, init expert cache & capture graphs
+    call    cuda_stream_create
+    mov     [rel g_stream], rax
+%ifdef PREFILL_PAIR
+    xor     edi, edi
+    call    prefill_pair_reserve
+%endif
+%ifdef PREFILL_layered
+    ; Handoff slots grow with the chunk. Reserve them before the expert
+    ; cache takes leftover VRAM, or a 8,192-token chunk cannot split.
+    extern ensure_handoff
+    call    ensure_handoff
+%endif
+    mov     rdi, [rel g_model_base]
+    call    expert_cache_init
+%ifdef MODEL_DUAL_GPU
+    extern engine_init_peer
+    call    engine_init_peer
+%endif
+    call    engine_capture_graphs
+
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+.err_model:
+    mov     edi, 2
+    lea     rsi, [rel err_open_model]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.err_magic:
+    mov     edi, 2
+    lea     rsi, [rel err_bad_magic]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.err_ple:
+    mov     edi, 2
+    lea     rsi, [rel err_open_ple]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+
+; Allocate GPU 0 prefill scratch and pinned host windows for the current
+; g_pf_chunk_limit. Does not create streams or the expert cache.
+prefill_scratch_alloc:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
     ; Size one chunk unit before selecting the number that fit.
     ; Use 128 for host-cached models on tight VRAM to preserve expert cache capacity.
+    ; A resize re-enters with device pointers still in the size table.
+    ; Clear them so every slot is rewritten as a unit size before summing.
+    lea     rsi, [rel pf_scratch_begin]
+    lea     rdi, [rel pf_scratch_end]
+    xor     eax, eax
+.clear_scratch:
+    mov     [rsi], rax
+    add     rsi, 8
+    cmp     rsi, rdi
+    jb      .clear_scratch
     mov     ebp, PF_UNIT
     test    dword [rel g_cfg_flags], Q4F_HOST_EXPERTS
     jz      .pf_unit_ready
@@ -1170,10 +1271,19 @@ qwen4_init:
     mov     rcx, [rel g_expert_cache_budget_mb]
     test    rcx, rcx
     jnz     .cache_mb
-    ; No fixed budget: keep a 4096-token scratch and leave the rest of VRAM
-    ; for experts. A 512 MB reserve was one layer, so every later layer
-    ; reloaded. Strata sizes the cache from whatever the scratch did not take.
+    ; No fixed budget: grow the scratch up to the requested chunk, then
+    ; leave the rest of the card for experts. A 4,096-token prompt keeps
+    ; the 4,096 scratch so the expert cache stays large. A longer prompt
+    ; may raise the chunk to PF_MAX_B when VRAM remains.
+    mov     eax, [rel g_pf_chunk_limit]
+    test    eax, eax
+    jnz     .chunk_limit_ready
     mov     eax, 4096
+.chunk_limit_ready:
+    cmp     eax, PF_MAX_B
+    jbe     .chunk_limit_capped
+    mov     eax, PF_MAX_B
+.chunk_limit_capped:
     xor     edx, edx
     div     ebp
     mov     r11, rax
@@ -1184,7 +1294,14 @@ qwen4_init:
     div     rbx
     cmp     rax, r11
     cmova   rax, r11
+    mov     r15d, [rel g_pf_chunk_limit]
+    test    r15d, r15d
+    jnz     .chunk_cap_ready
     mov     r15d, 4096
+.chunk_cap_ready:
+    cmp     r15d, PF_MAX_B
+    jbe     .try_larger
+    mov     r15d, PF_MAX_B
     jmp     .try_larger
 .cache_mb:
     shl     rcx, 20
@@ -1219,7 +1336,7 @@ qwen4_init:
     cmp     ecx, [rel g_cfg_max_seq]
     ja      .capacity_ready
     imul    ecx, [rel g_cfg_topk]
-    cmp     ecx, 65535          ; quantization grid Y
+    cmp     ecx, QUANT_BM_MAX_ROWS
     ja      .capacity_ready
     inc     r14d
     jmp     .try_larger
@@ -1253,6 +1370,8 @@ qwen4_init:
 
     imul    r12, r14
     imul    r13, r14
+    mov     [rel g_host_pf_h_bytes], r12
+    mov     [rel g_host_pf_ple_bytes], r13
     mov     rdi, r12
     call    sys_mmap_anon
     mov     [rel g_host_pf_h], rax
@@ -1267,23 +1386,6 @@ qwen4_init:
     call    cuda_host_register
 
     call    prefill_bind_aliases
-
-    ; 6. Create non-blocking stream, init expert cache & capture graphs
-    call    cuda_stream_create
-    mov     [rel g_stream], rax
-%ifdef PREFILL_PAIR
-    extern prefill_pair_reserve
-    xor     edi, edi
-    call    prefill_pair_reserve
-%endif
-    mov     rdi, [rel g_model_base]
-    call    expert_cache_init
-%ifdef MODEL_DUAL_GPU
-    extern engine_init_peer
-    call    engine_init_peer
-%endif
-    call    engine_capture_graphs
-
     add     rsp, 24
     pop     r15
     pop     r14
@@ -1293,24 +1395,146 @@ qwen4_init:
     pop     rbx
     ret
 
-.err_model:
+; void engine_fit_prefill_chunk(uint32 prompt_tokens)
+; Resize the live worker scratch so a short prompt keeps the large expert
+; cache and a long prompt can use the prompt-sized chunk.
+global engine_fit_prefill_chunk
+engine_fit_prefill_chunk:
+    push    rbx
+    mov     ebx, edi
+    call    prefill_chunk_limit_for
+    mov     ebx, eax
+    mov     rdx, [rel g_pf_chunk_limit]
+    test    edx, edx
+    jnz     .have_limit
+    mov     edx, 4096
+.have_limit:
+    cmp     ebx, edx
+    je      .print
+    mov     [rel g_pf_chunk_limit], rbx
+%ifdef MODEL_DUAL_GPU
+    ; Two-card prefill can leave GPU 1's pointers installed. Resize must
+    ; free and rebuild from GPU 0, or the pair buffer is allocated on the
+    ; wrong card and the CUDA driver faults.
+    cmp     byte [rel g_dual_gpu], 0
+    je      .primary
+    cmp     dword [rel pf_installed], 0
+    je      .primary
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+.primary:
+%endif
+    call    prefill_runtime_release
+    call    prefill_scratch_alloc
+    call    prefill_runtime_bind
+.print:
+    mov     [rel g_pf_chunk_limit], rbx
     mov     edi, 2
-    lea     rsi, [rel err_open_model]
+    lea     rsi, [rel msg_pf_chunk]
     call    write_cstr
-    mov     edi, 1
-    call    sys_exit_group
-.err_magic:
     mov     edi, 2
-    lea     rsi, [rel err_bad_magic]
-    call    write_cstr
-    mov     edi, 1
-    call    sys_exit_group
-.err_ple:
+    mov     esi, [rel g_pf_capacity]
+    call    write_u64
     mov     edi, 2
-    lea     rsi, [rel err_open_ple]
+    lea     rsi, [rel msg_pf_nl]
     call    write_cstr
+    pop     rbx
+    ret
+
+prefill_runtime_release:
+    push    rbx
+    call    cuda_sync
+    call    expert_cache_release
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      .after_peer
+    lea     rdi, [rel peer_rt]
+    call    switch_device
+    call    expert_cache_release
+%ifdef PREFILL_PAIR
     mov     edi, 1
-    call    sys_exit_group
+    call    prefill_pair_release
+%endif
+    ; Q4 keeps g_d_pf_h on GPU 0. The peer scratch is a separate slab.
+    mov     rdi, [rel peer_pf_base]
+    test    rdi, rdi
+    jz      .peer_freed
+    call    cuda_free
+    mov     qword [rel peer_pf_base], 0
+.peer_freed:
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+.after_peer:
+%endif
+%ifdef PREFILL_PAIR
+    xor     edi, edi
+    call    prefill_pair_release
+%endif
+%ifdef PREFILL_layered
+    call    release_handoff
+%endif
+    mov     rdi, [rel g_d_pf_h]
+    test    rdi, rdi
+    jz      .host
+    call    cuda_free
+.host:
+    mov     rdi, [rel g_host_pf_h]
+    call    cuda_host_unregister
+    mov     rdi, [rel g_host_pf_h]
+    mov     rsi, [rel g_host_pf_h_bytes]
+    test    rdi, rdi
+    jz      .ple
+    call    sys_munmap
+.ple:
+    mov     rdi, [rel g_host_pf_ple]
+    call    cuda_host_unregister
+    mov     rdi, [rel g_host_pf_ple]
+    mov     rsi, [rel g_host_pf_ple_bytes]
+    test    rdi, rdi
+    jz      .cleared
+    call    sys_munmap
+.cleared:
+    xor     eax, eax
+    mov     [rel g_d_pf_h], rax
+    mov     [rel g_host_pf_h], rax
+    mov     [rel g_host_pf_ple], rax
+    mov     [rel g_expert_cache_slots], rax
+    mov     [rel g_expert_cache_bytes], rax
+    pop     rbx
+    ret
+
+prefill_runtime_bind:
+    ; Keep rbx pushed until return so every nested CUDA driver call enters
+    ; with the SysV 16-byte stack alignment it expects.
+    push    rbx
+%ifdef PREFILL_PAIR
+    xor     edi, edi
+    call    prefill_pair_reserve
+%endif
+%ifdef PREFILL_layered
+    call    ensure_handoff
+%endif
+    mov     rdi, [rel g_model_base]
+    call    expert_cache_init
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [rel g_dual_gpu], 0
+    je      .graphs
+    ; Switch only the CUDA context before rebasing peer_pf. Calling
+    ; switch_device first swaps the freed peer pointers into pf_scratch_begin,
+    ; causing init_peer_prefill to clobber GPU 0's new pointers.
+    lea     rdi, [rel peer_rt]
+    call    set_device_context
+    call    init_peer_prefill
+    call    swap_device
+    mov     rdi, [rel g_model_base]
+    call    expert_cache_init
+    lea     rdi, [rel g_engine_rt]
+    call    switch_device
+.graphs:
+%endif
+    call    engine_capture_graphs
+    pop     rbx
+    ret
 
 %ifdef MODEL_DUAL_GPU
 ; Rebase scratch and phase aliases onto the same layout in GPU 1 memory.
@@ -1383,6 +1607,7 @@ init_peer_prefill:
 %endif
     mov     rdi, [rel pf_alloc_bytes]
     call    cuda_alloc
+    mov     [rel peer_pf_base], rax
     mov     rbx, rax
     mov     rdi, rax
     mov     rsi, [rel pf_alloc_bytes]
@@ -1460,6 +1685,34 @@ peer_prefill_input:
 
 section .text.prefill_layout progbits alloc exec nowrite
 global prefill_attention_width, prefill_bind_aliases
+; void prefill_quant_grid(uint32 rows, uint32 *grid_y, uint32 *grid_z)
+; Grid Y stays within the CUDA 65,535 limit; extra rows spill into Z.
+global prefill_quant_grid
+prefill_quant_grid:
+    mov     eax, edi
+    mov     ecx, 1
+    cmp     edi, 65535
+    jbe     .quant_grid_store
+    mov     eax, edi
+    add     eax, 65534
+    push    rdx
+    xor     edx, edx
+    mov     r8d, 65535
+    div     r8d
+    pop     rdx
+    mov     ecx, eax
+    mov     eax, 65535
+.quant_grid_store:
+    test    rsi, rsi
+    jz      .quant_grid_z
+    mov     [rsi], eax
+.quant_grid_z:
+    test    rdx, rdx
+    jz      .quant_grid_done
+    mov     [rdx], ecx
+.quant_grid_done:
+    ret
+
 ; Return the largest FP32 row sharing attention scratch (edi=v_dim, esi=q_dim).
 prefill_attention_width:
     mov     eax, edi

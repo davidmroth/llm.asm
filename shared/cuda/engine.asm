@@ -7,6 +7,7 @@
 ;   - engine_dispatch.inc : Kernel launch dispatcher & primitive wrappers
 ;   - engine_decode.inc   : CUDA Graph capture & single-token decode pass
 ;   - engine_prefill.inc  : Batched Tensor Core prefill pipelines
+;   - prefill.asm         : Public Prefill interface for CLI and worker
 ;
 ; Companion modules (linked separately):
 ;   - cuda_driver.asm     : libcuda.so.1 Driver API bindings
@@ -256,6 +257,7 @@ global engine_init_peer
 section .rodata
 peer_error: db "--dual-gpu requires a host-expert model with at least two layers", 10, 0
 peer_access: db "cuCtxEnablePeerAccess (GPU 1 -> GPU 0)", 0
+peer_access_back: db "cuCtxEnablePeerAccess (GPU 0 -> GPU 1)", 0
 peer_context: db "cuCtxSetCurrent", 0
 peer_banner: db "Dual GPU: layer split, GPU 1 starts at layer ", 0
 peer_nl: db 10, 0
@@ -300,6 +302,15 @@ engine_init_peer:
     mov     edi, 2
     lea     rsi, [rel peer_nl]
     call    write_cstr
+%ifdef EXPERIMENTAL_DECODE_PAIR
+    mov     rdi, [rel peer_rt + CU_RT_CTX]
+    xor     esi, esi
+    call    cuCtxEnablePeerAccess wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_access_back]
+    call    cuda_check_or_die
+    call    decode_pair_init
+%endif
     add     rsp, 8
 .done:
     ret
@@ -309,6 +320,22 @@ engine_init_peer:
     call    write_cstr
     mov     edi, 1
     call    sys_exit_group
+
+; Sync g_stream and switch only the active CUDA context without swapping
+; device pointer tables, handles, streams, or expert caches.
+global set_device_context
+set_device_context:
+    push    rdi
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    mov     rax, [rsp]
+    mov     rdi, [rax + CU_RT_CTX]
+    call    cuCtxSetCurrent wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_context]
+    call    cuda_check_or_die
+    pop     rdi
+    ret
 
 switch_device:
     push    rdi
@@ -337,6 +364,23 @@ swap_device:
     call    swap_expert_cache
     call    prefill_note_swap
     ret
+%ifdef EXPERIMENTAL_DECODE_PAIR
+; Switch cards without waiting for the other card's expert math.
+global switch_context
+switch_context:
+    push    rdi
+%ifdef MOE_ACCOUNT
+    call    moe_switch
+%endif
+    mov     rax, [rsp]
+    mov     rdi, [rax + CU_RT_CTX]
+    call    cuCtxSetCurrent wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel peer_context]
+    call    cuda_check_or_die
+    pop     rdi
+    jmp     swap_device
+%endif
 %endif
 
 ; PLE and the output head follow the omitted GPU 1 region in the file.
@@ -580,5 +624,8 @@ engine_capture_graphs:
     ret
 
 %include "engine_dispatch.inc"
+%ifdef EXPERIMENTAL_DECODE_PAIR
+%include "decode_pair.inc"
+%endif
 %include "engine_decode.inc"
 %include "engine_prefill.inc"

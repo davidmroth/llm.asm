@@ -1,4 +1,4 @@
-// Playwright: run with a page on the mock server. Request rows live on /requests.
+// Playwright: run with a page on the mock server. Request rows live on /dashboard/requests.
 async (page) => {
   const snapshot = await page.evaluate(async () => {
     const getSnapshot = async () => (await fetch('/dashboard/data')).json();
@@ -25,7 +25,7 @@ async (page) => {
   const respond = route => route.fulfill({json: snapshot});
   await page.route(endpoint, respond);
   try {
-    await page.goto(new URL('/requests', page.url()).href);
+    await page.goto(new URL('/dashboard/requests', page.url()).href);
     const latest = page.getByRole('row').filter({hasText: '#2'});
     const legacy = page.getByRole('row').filter({hasText: '#1'});
     await latest.waitFor({timeout: 3000});

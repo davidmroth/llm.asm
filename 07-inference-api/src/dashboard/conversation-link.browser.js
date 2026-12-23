@@ -1,4 +1,4 @@
-// Playwright: run with a page on the mock server. Request rows live on /requests.
+// Playwright: run with a page on the mock server. Request rows live on /dashboard/requests.
 async (page) => {
   const context = await page.context().browser().newContext({
     viewport: {width: 375, height: 812}, hasTouch: true, isMobile: true
@@ -6,7 +6,7 @@ async (page) => {
   try {
     const mobile = await context.newPage();
     mobile.setDefaultTimeout(3000);
-    const requestsUrl = new URL('/requests', page.url()).href;
+    const requestsUrl = new URL('/dashboard/requests', page.url()).href;
     await mobile.goto(requestsUrl);
     const id = '12345678-1234-4321-8123-00000000abcd';
     await mobile.evaluate(async conversation_id => {

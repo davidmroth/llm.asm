@@ -34,6 +34,13 @@ endif
 AFLAGS += -DSTREAM_OVERLAP
 endif
 
+# Paired decode is independent of two-card prefill and is not release-qualified.
+ifeq ($(DECODE_PAIR),1)
+BUILD := $(BUILD)-decode-pair
+AFLAGS += -DEXPERIMENTAL_DECODE_PAIR
+DECODE_PAIR_OBJ := $(BUILD)/decode_pair.o
+endif
+
 ENGINE_PTX := \
 	$(KERNELS)/gemv_q4_0.ptx \
 	$(KERNELS)/gemm_q4_0_tc.ptx \
@@ -62,6 +69,7 @@ MAIN_OBJS := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(DECODE_PAIR_OBJ) \
 	$(BUILD)/expert_gem.o \
 	$(BUILD)/expert_partition.o \
 	$(BUILD)/expert_cpu.o \
@@ -69,6 +77,7 @@ MAIN_OBJS := \
 	$(BUILD)/prefill_split.o \
 	$(BUILD)/prefill_pipeline.o \
 	$(BUILD)/prefill_dump.o \
+	$(BUILD)/prefill.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/cli_main.o
@@ -80,6 +89,7 @@ WORKER_OBJS := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/worker_memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(DECODE_PAIR_OBJ) \
 	$(BUILD)/expert_gem.o \
 	$(BUILD)/expert_partition.o \
 	$(BUILD)/expert_cpu.o \
@@ -87,6 +97,7 @@ WORKER_OBJS := \
 	$(BUILD)/prefill_split.o \
 	$(BUILD)/prefill_pipeline.o \
 	$(BUILD)/prefill_dump.o \
+	$(BUILD)/prefill.o \
 	$(BUILD)/ple.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/worker_main.o
@@ -124,6 +135,9 @@ $(BUILD)/worker_memory_manager.o: $(SHARED_CUDA)/memory_manager.asm $(SHARED_CUD
 $(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_dma.inc $(SHARED_CUDA)/expert_stream.inc q2_gguf.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/decode_pair.o: $(SHARED_CUDA)/decode_pair.asm | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
 $(BUILD)/expert_gem.o: $(SHARED_CUDA)/expert_gem.asm | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
@@ -145,16 +159,19 @@ $(BUILD)/prefill_pipeline.o: $(SHARED_CUDA)/prefill_pipeline.asm $(SHARED_CUDA)/
 $(BUILD)/prefill_dump.o: $(SHARED_CUDA)/prefill_dump.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/prefill.o: $(SHARED_CUDA)/prefill.asm $(SHARED_CUDA)/prefill.inc $(SHARED_CUDA)/cuda_driver.inc | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
 $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/engine.o: $(SHARED_CUDA)/engine.asm $(SHARED_CUDA)/prefill_profile.inc $(SHARED_CUDA)/engine_dispatch.inc $(SHARED_CUDA)/engine_decode.inc $(SHARED_CUDA)/engine_prefill.inc $(ENGINE_HDRS) $(ENGINE_PTX) | $(BUILD)
+$(BUILD)/engine.o: $(SHARED_CUDA)/engine.asm $(SHARED_CUDA)/prefill_profile.inc $(SHARED_CUDA)/engine_dispatch.inc $(SHARED_CUDA)/decode_pair.inc $(SHARED_CUDA)/engine_decode.inc $(SHARED_CUDA)/engine_prefill.inc $(ENGINE_HDRS) $(ENGINE_PTX) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/cli_main.o: $(SHARED_CUDA)/cli_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/cli_main.o: $(SHARED_CUDA)/cli_main.asm model.inc $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc $(SHARED_CUDA)/moe_account.inc $(SHARED_CUDA)/prefill.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm $(ENGINE_HDRS) $(SHARED_CUDA)/prompt_bpe.inc | $(BUILD)
+$(BUILD)/worker_main.o: $(SHARED_CUDA)/worker_main.asm $(ENGINE_HDRS) $(SHARED_CUDA)/prompt_bpe.inc $(SHARED_CUDA)/prefill.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/vision.o: $(SHARED_CUDA)/vision.asm $(SHARED_CUDA)/vision_weights.inc model.inc $(SHARED_CUDA)/cuda_driver.inc $(SHARED)/constants.inc $(KERNELS)/vision.ptx $(KERNELS)/vision_input.ptx | $(BUILD)
@@ -178,6 +195,9 @@ $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout: $(BUILD)/test_prefill_
 $(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_clock_ns $^ -pthread -o $@
 
+$(BUILD)/test_decode_pair: $(SHARED_CUDA)/test_decode_pair.c $(BUILD)/decode_pair.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack $^ -o $@
+
 ifneq ($(filter pipeline layered,$(PREFILL)),)
 $(BUILD)/test_prefill_pair: $(SHARED_CUDA)/test_prefill_pair.c $(BUILD)/prefill_pipeline.o $(BUILD)/prefill_split.o $(BUILD)/prefill_bind.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack $^ -pthread -o $@
@@ -194,9 +214,18 @@ $(BUILD)/test_moe_worker.o: $(SHARED_CUDA)/test_moe_worker.asm $(ENGINE_HDRS) | 
 $(BUILD)/test_moe_worker: $(BUILD)/test_moe_worker.o $(BUILD)/worker_main.o $(BUILD)/moe_account.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
 	$(LD) -z noexecstack $^ -o $@
 
-test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout $(BUILD)/test_expert_cache $(BUILD)/test_moe_account $(BUILD)/test_moe_worker
+PREFILL_TEST_DEFS :=
+ifneq ($(filter -DPREFILL_PAIR,$(AFLAGS)),)
+PREFILL_TEST_DEFS := -DPREFILL_PAIR
+endif
+
+$(BUILD)/test_prefill: $(SHARED_CUDA)/test_prefill.c $(BUILD)/prefill.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack $(PREFILL_TEST_DEFS) $^ -o $@
+
+test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout $(BUILD)/test_expert_cache $(BUILD)/test_moe_account $(BUILD)/test_moe_worker $(BUILD)/test_decode_pair $(BUILD)/test_prefill
 	$(BUILD)/test_prefill_reset
 	$(BUILD)/test_prefill_layout
+	$(BUILD)/test_prefill
 	$(BUILD)/test_moe_account
 	python3 $(SHARED_CUDA)/test_moe_worker.py $(BUILD)/test_moe_worker
 	python3 $(SHARED_CUDA)/test_prefill_cpu.py $(BUILD)/test_prefill_cpu
@@ -207,6 +236,8 @@ test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_pr
 	$(BUILD)/test_expert_cache short
 	$(BUILD)/test_expert_cache rerank
 	$(BUILD)/test_expert_cache peer
+	$(BUILD)/test_expert_cache successive
+	$(BUILD)/test_decode_pair
 ifeq ($(OVERLAP),1)
 	$(BUILD)/test_expert_cache overlap
 	$(BUILD)/test_expert_cache stream

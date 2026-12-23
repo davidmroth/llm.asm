@@ -673,6 +673,17 @@ record_qwen4_pass:
     call    run_quant_q8
 
     ; Resolve host-cached expert slots (or return g_d_exp_ids when resident)
+%ifdef EXPERIMENTAL_DECODE_PAIR
+    cmp     byte [rel g_dual_gpu], 0
+    je      .serial_experts
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .serial_experts
+    mov     rdi, r12
+    mov     esi, ebp
+    call    decode_pair_moe
+    jmp     .experts_done
+.serial_experts:
+%endif
     mov     rdi, r12
     mov     esi, ebp
     call    expert_cache_prepare_decode
@@ -774,6 +785,9 @@ record_qwen4_pass:
 %ifdef MOE_ACCOUNT
     mov     rdi, [rel g_stream]
     call    moe_gpu_end
+%endif
+%ifdef EXPERIMENTAL_DECODE_PAIR
+.experts_done:
 %endif
     ; --- 3f. Shared Expert + Sigmoid Gate (reuses g_d_x quantized for moe_gate_up) ---
     mov     rdi, [r12 + LD_SH_GATE_UP_WQ]

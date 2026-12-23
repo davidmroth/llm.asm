@@ -6,9 +6,9 @@
     menu: 'M3 5h18 M3 12h18 M3 19h18',
     close: 'M5 5l14 14 M19 5 5 19',
     '/dashboard': 'M2 12h5l3-9 4 18 3-9h5',
-    '/requests': 'M8 5h13 M8 12h13 M8 19h13 M3 5h.1 M3 12h.1 M3 19h.1',
-    '/model': 'M3 7l9-5 9 5-9 5z M3 12l9 5 9-5 M3 17l9 5 9-5',
-    '/metrics': 'M4 3v17h17 M9 15v-4 M14 15V5 M19 15V8'
+    '/dashboard/requests': 'M8 5h13 M8 12h13 M8 19h13 M3 5h.1 M3 12h.1 M3 19h.1',
+    '/dashboard/model': 'M3 7l9-5 9 5-9 5z M3 12l9 5 9-5 M3 17l9 5 9-5',
+    '/dashboard/metrics': 'M4 3v17h17 M9 15v-4 M14 15V5 M19 15V8'
   };
 
   function icon(name) {

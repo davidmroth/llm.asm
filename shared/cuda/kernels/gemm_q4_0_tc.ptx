@@ -15,7 +15,8 @@
 //    Quantizes X[B, nb * 32] (FP32) -> Xq[nb, pitch, 32] (s8)
 //    + Xmeta[nb, pitch, 2] (f32 sx, xbias). Round B up to a 32-token tile.
 //    Padding never contributes to a stored output.
-//    gridDim = (ceil(nb / warps), B, 1), blockDim = (32, warps, 1)
+//    gridDim = (ceil(nb / warps), gy, gz), blockDim = (32, warps, 1)
+//    row = ctaid.y + ctaid.z * gy, so B may exceed the 65,535 grid-Y limit.
 // ----------------------------------------------------------------------------
 .visible .entry quantize_q8_0_blockmajor(
     .param .u64 p_x,
@@ -27,7 +28,7 @@
 )
 {
     .reg .pred %p<3>;
-    .reg .u32  %lane, %blk, %tok, %B, %nb;
+    .reg .u32  %lane, %blk, %tok, %B, %nb, %gy, %gz;
     .reg .s32  %q, %qsum, %qtmp;
     .reg .u64  %px, %pxq, %pxm, %blk_idx, %off64, %addr;
     .reg .f32  %xf, %amax, %tmp, %sx, %inv_sx, %ax, %qsumf, %xbias;
@@ -45,7 +46,10 @@
     mad.lo.u32 %blk, %blk, %qtmp, %q;
     setp.ge.u32 %p0, %blk, %nb;
     @%p0 bra QR_DONE;
-    mov.u32 %tok,  %ctaid.y;
+    mov.u32 %gy, %nctaid.y;
+    mov.u32 %gz, %ctaid.z;
+    mov.u32 %tok, %ctaid.y;
+    mad.lo.u32 %tok, %gz, %gy, %tok;
 
     setp.ge.u32 %p0, %tok, %B;
     @%p0 bra QR_DONE;

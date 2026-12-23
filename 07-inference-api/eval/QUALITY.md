@@ -14,6 +14,72 @@ It reads the same 4,096-token prompt once with the half schedule off,
 then once with it on. A new record requires token 248046 on both passes
 and a split warm speed above 1,035.61 tok/s.
 
+The decode timing script prefills that same 4,096-token prompt, then
+writes 64 tokens and records both cards' write stages. Token 248046 is
+end of reply, so the timing pass uses `--force-tokens` and keeps writing
+after that first token. The check fails if the first token is not 248046,
+if fewer than 32 tokens were timed, or if either card is missing its
+write-stage line. Those stage lines name the wait. They are activity,
+not elapsed time.
+
+```sh
+07-inference-api/eval/run-decode-timing.sh
+07-inference-api/eval/run-decode-timing.sh --check-log DECODE
+```
+
+### Recorded decode timing, 2026-12-22, host-cached Q4
+
+**Baseline.** The timing CLI prefills the known 4,096-token prompt, then
+writes 64 tokens with `--force-tokens`. First token was 248046. Cold token
+was also 248046. Decode speed was **7.64 tok/s** (130.97 ms/tok, 64 tokens).
+Expert hits were 90.84% (56,628 / 62,335, 5,707 HtoD loads). This CLI is
+the timing binary with write-stage accounting. It is not the live chat
+write rate, and the 721.53 tok/s prefill on this pass is not a two-half
+record.
+
+Write stages are activity, not elapsed time. The other card's turn is
+counted as card wait.
+
+| Card | Drive wait | Memory copy | Copy to GPU | Specialist math | Card wait |
+|---|---:|---:|---:|---:|---:|
+| GPU 0 | 3.101 s | 0.685 s | 0.195 s | 0.066 s | 3.812 s |
+| GPU 1 | 2.345 s | 0.457 s | 0.124 s | 0.087 s | 4.566 s |
+
+Card wait is the largest stage on both cards: 48.5% on GPU 0 and 60.2%
+on GPU 1. Drive wait is the next largest: 39.5% and 30.9%. Specialist
+math is about 1% on each card. Production was restored on
+`twohalf-7f2de065`. Health, models, and ready returned 200. Port 18080
+returned 000. Nothing was deployed.
+
+**On-card hit path.** The same timing pass kept first token 248046 and
+wrote at **6.48 tok/s** (154.32 ms/tok, 64 tokens). Expert hits were
+90.63% (56,605 / 62,458, 5,853 HtoD loads). GPU 0 memory copy rose from
+0.685 s to 1.466 s, and GPU 1 from 0.457 s to 1.119 s. The host still
+waited on every layer for the miss count. That path is slower than the
+7.64 tok/s baseline, so it is not kept. Production was restored on
+`twohalf-7f2de065`. Health, models, and ready returned 200. Port 18080
+returned 000. Nothing was deployed.
+
+**RAM reuse, first try.** A 2,046 MiB store kept recent decode bundles
+in RAM. First token stayed 248046. Write speed was **6.77 tok/s**
+(147.82 ms/tok, 64 tokens). Expert hits were 90.79% (56,685 / 62,438,
+5,753 HtoD loads). GPU 0 drive wait was 3.063 s against 3.101 s on the
+baseline, and memory copy rose from 0.685 s to 0.765 s. Each miss copied
+the bundle into the staging ring and again into the RAM store. That path
+is slower than 7.64 tok/s, so it is not kept as measured. Production was
+restored on `twohalf-7f2de065`. Health, models, and ready returned 200.
+Port 18080 returned 000. Nothing was deployed.
+
+**RAM reuse, single copy.** Each decode miss copied the bundle into the
+RAM store once, then staged from that copy. First token stayed 248046.
+Write speed was **6.40 tok/s** (156.23 ms/tok, 64 tokens). Expert hits
+were 90.74% (56,641 / 62,418, 5,777 HtoD loads). Drive wait fell to 0 on
+both cards. GPU 0 card wait rose to 89.1% and GPU 1 to 93.2%. The drive
+fetches stopped, and the serial card handoff still set the write time.
+That path is slower than 7.64 tok/s, so it is not kept. Production was
+restored on `twohalf-7f2de065`. Health, models, and ready returned 200.
+Port 18080 returned 000. Nothing was deployed.
+
 ```sh
 07-inference-api/eval/run-split-timing.sh
 07-inference-api/eval/run-split-timing.sh --check-logs UNSPLIT SPLIT
@@ -514,3 +580,199 @@ ids stay with the test.
 
 The Q4 column is the same shape as the 2026-12-20 serial column: 20/23 exact,
 8/23 first-attempt, and the same three `exact_copy_mismatch` tasks.
+
+### Prompt-sized prefill chunk, 2026-12-22
+
+The cards had room for a larger scratch, but a permanent 8,192-token
+scratch shrank the expert cache and slowed the 4,096-token read. The
+engine now keeps a 4,096-token chunk for a 4,096-token prompt and raises
+the chunk to 8,192 only when the prompt is longer. Top-k is 10, so the
+quantize grid spills extra rows into Z. The two-half handoff is reserved
+before the expert cache takes leftover VRAM.
+
+All three reads below returned token 248046 on the cold and warm passes.
+The split reads ran both cards.
+
+| Prompt | Chunk | Cache | Warm tok/s | Hits |
+|---|---:|---:|---:|---:|
+| 4,096 serial | 4,096 | 15,696 | 1,476.24 | 81.12% |
+| 4,096 two-half | 4,096 | 15,696 | 1,308.67 | 88.59% |
+| 8,192 two-half | 8,192 | 14,470 | 943.49 | 82.59% |
+| Previous 8,192 two-half, 4,096 chunk | 4,096 | 15,757 | 783.03 | 87.26% |
+
+The 8,192 warm stages were drive 2.10 s, memory copy 2.91 s, card copy
+11.41 s, math 11.04 s, and card wait 3.42 s. Card copy is still the
+largest stage. Token 196 still appeared on some earlier retries of this
+same candidate, so this is not a deploy. Production was restored on
+`twohalf-7f2de065`. Health, models, and ready returned 200. Port 18080
+returned 000. Nothing was deployed.
+
+### Deploy validation, 2026-12-22, prompt-sized chunk
+
+The candidate CLI and worker were rebuilt from this tree, then the speed
+check and the 23-task greedy comparison were run. Production stayed on
+`twohalf-7f2de065` until a candidate is proven.
+
+The first split 4,096 read returned token 196 on the cold and warm
+passes, so that attempt was rejected. The retry returned token 248046
+on every cold and warm pass. Both split reads ran both cards.
+
+| Prompt | Chunk | Cache | Warm tok/s | Hits |
+|---|---:|---:|---:|---:|
+| 4,096 serial | 4,096 | 15,696 | 1,206.59 | 80.86% |
+| 4,096 two-half | 4,096 | 15,696 | 1,244.43 | 88.51% |
+| 8,192 two-half | 8,192 | 14,470 | 835.04 | 82.68% |
+
+The 4,096 two-half retry is above the live 1,152.38 tok/s record. The
+8,192 retry is above the earlier 783.03 tok/s reading with a 4,096
+chunk. Both retries are slower than the earlier clean candidate run
+(1,308.67 and 943.49 tok/s).
+
+**Passed the no-regression check.** Comparison `run-20261222T213032Z-7e825e5b`
+paired 23 greedy trials: 0 wins, 0 losses, 23 ties. Gate failures: none.
+Live `twohalf-7f2de065` was `run-20261222T211623Z-776e74b5`. The candidate
+was `run-20261222T212353Z-9b3f1616`. Both scored 20/23 exact, 8/23
+first-attempt, and 21/23 functional. Both missed `inc-02-indent-2to3`,
+`var-spaces-08`, and `var-generics-quotes-unicode`.
+
+Token 196 on the first split read keeps this candidate off production.
+The live worker also still sizes the chunk at 4,096, so a deploy would
+not carry the 8,192 path. Production was restored on `twohalf-7f2de065`.
+Health, models, and ready returned 200. Port 18080 returned 000. Nothing
+was deployed.
+
+### Token 196 count, 2026-12-22
+
+The same prompt-sized candidate was read six times with the half
+schedule off and eight times with it on. Each read is a new process.
+A correct pass returns 248046 on both the cold and warm tokens.
+
+| Path | Correct reads | Token 196 |
+|---|---:|---:|
+| One-card 4,096 | 3 / 6 | 3 / 6 |
+| Two-card 4,096 | 4 / 8 | 4 / 8 |
+
+One-card misses: serial-1 warm 196, serial-3 cold and warm 196,
+serial-4 warm 196. Two-card misses: split-3 cold and warm 196,
+split-4 warm 196, split-5 warm 196, split-8 cold 196. Hits stayed
+near 81% one-card and 88.5% two-card on both the good and bad reads.
+The miss is common, and it is not only the two-card path. Production
+was restored on `twohalf-7f2de065`. Health, models, and ready returned
+200. Port 18080 returned 000. Nothing was deployed.
+
+### Token 196 isolation, 2026-12-22
+
+The same candidate was read again with rare specialists kept on the
+cards (`--gpu-experts-only`). The earlier pre-chunk binary was also
+read on the one-card path with the CPU specialist share on.
+
+| Path | Correct reads | Token 196 |
+|---|---:|---:|
+| Candidate one-card, GPU experts only | 4 / 4 | 0 / 4 |
+| Candidate two-card, GPU experts only | 3 / 4 | 1 / 4 |
+| Pre-chunk one-card, CPU specialists on | 3 / 4 | 1 / 4 |
+
+GPU-only one-card reads all returned 248046. GPU-only two-card
+`gpu-split-3` returned warm token 196. Pre-chunk `clean-serial-1`
+returned warm token 196. A candidate one-card dump also returned
+warm token 196. Hits stayed near 81% one-card and 88.5% two-card.
+
+These samples do not establish that the CPU path caused the serial
+misses. CPU participation is calibrated at startup. The two-card
+path can still miss with that share off, and the earlier binary
+also missed before prompt-dependent sizing. Production was
+restored on `twohalf-7f2de065`. Health, models, and ready returned
+200. Port 18080 returned 000. Nothing was deployed.
+
+### Specialist queue and deterministic sparse attention, 2026-12-22
+
+The `successive` cache regression failed before the CPU fix: `pack_batch`
+clobbered the register holding the resume position, so later groups could
+be skipped. Clear the position between tiles and let both cards enqueue
+their full assignment budgets. Separately, the sparse attention kernels
+allocated output slots by atomic arrival order, including at the cutoff.
+They now emit qualifying groups in context order, taking the earliest
+ties. Three CUDA tests checked this ordering against known results.
+Neither fix disables copying during computation. The combined run does
+not attribute all earlier failures to a single cause.
+
+CLI `06ae5457`, layered overlap, `-c 8192`, logs under
+`/home/bot/asm-prefill-fix.ARqWoYrQ/{proof1,timing}`. Each correctness
+run used a new process. The serial control still uses `--dual-gpu` but
+does not split the prompt. Timing was separate from the four repeats.
+
+| Prompt / schedule | Cold 248046 | Warm 248046 | Dedicated warm tok/s |
+|---|---:|---:|---:|
+| 4,096 serial | 4/4 | 4/4 | 1,222.62 |
+| 4,096 split | 4/4 | 4/4 | 1,420.66 |
+| 8,192 split | 4/4 | 4/4 | 1,472.11 |
+
+The dedicated run also passed all six answers. The 4K split was 23.3%
+above the live 1,152.38 reference. These are CLI numbers, not measured
+worker throughput. The worker's variable-length paired windows require
+separate verification and a fresh 23-task comparison before release.
+
+### Worker prompt-sized chunk, 2026-12-22
+
+The live worker now sizes the prefill chunk to the prompt. Growing from
+4,096 to 8,192 used to crash: resize swapped in the second card's freed
+pointers before building the new second-card addresses, then the 8,192
+read hit CUDA illegal address 700. Setup now switches only the CUDA
+context, rebases the second card, then swaps. Stack alignment is kept
+through bind. Temporary debug markers are gone.
+
+Worker `4791e3bd` passed `test_worker_prefill.py`. Stderr printed
+`Prefill chunk` 4096, 8192, then 4096. Each request consumed the full
+prompt in one Q4W4 grant with zero reuse. Logs:
+`/home/bot/asm-worker-chunk-logs/check-controller.txt` and
+`worker-chunk.txt`. Production was restored on `twohalf-7f2de065`.
+Health, models, and ready returned 200. Port 18080 returned 000.
+Nothing was deployed.
+
+### Rebuilt worker proof and 23 edits, 2026-12-22
+
+CLI `45261087` and worker `4791e3bd` were rechecked after the resize
+fix. `ASM_PREFILL_READS=3` logs are in
+`/home/bot/asm-prefill-rebuild-proof`. Serial 4,096, split 4,096, split
+8,192, and GPU-only repeats each returned 248046 on cold and warm
+passes: 15/15. Split reads used both cards. The 8,192 reads used chunk
+8,192. The worker chunk check passed again.
+
+The rebuilt worker then scored the 23 greedy edits on port 18080.
+Candidate run `run-20261223T043153Z-c406f044` scored 20/23 exact, the
+same as live baseline `run-20261222T222524Z-974c2a78`. Compare: 0 wins,
+0 losses, 23 ties. `quality_gate_failures` was empty. Both sides missed
+`inc-02-indent-2to3`, `var-spaces-08`, and
+`var-generics-quotes-unicode`. Production was restored on
+`twohalf-7f2de065`. Health, models, and ready returned 200. Port 18080
+returned 000. Nothing was deployed. A dedicated speed recheck on the
+rebuilt CLI is still required before release.
+
+### Rebuilt CLI dedicated timing, 2026-12-22
+
+The dedicated timing run used CLI `45261087` with logs in
+`/home/bot/asm-prefill-rebuild-timing`. All three reads returned token
+248046. Token 196 did not appear. Split reads used both cards.
+
+| Pass | Chunk | Warm speed | TTFT | Expert hits |
+|---|---:|---:|---:|---:|
+| 4,096 serial | 4,096 | 715.58 tok/s | 5,724.01 ms | 81.08% |
+| 4,096 split | 4,096 | 1,411.58 tok/s | 2,901.71 ms | 88.58% |
+| 8,192 split | 8,192 | 1,460.27 tok/s | 5,609.91 ms | 82.71% |
+
+The 4,096 split warm speed is above the live 1,152.38 tok/s record.
+These are CLI numbers, not measured worker throughput. Production was
+restored on `twohalf-7f2de065`. Health, models, and ready returned 200.
+Port 18080 returned 000. The deploy gates now hold: consecutive 248046
+reads, no lost exact matches on the 23 edits, a worker that sizes the
+chunk to the prompt, and split 4,096 speed above the live record.
+
+### Deployed rebuilt worker, 2026-12-22
+
+The tested worker is now serving port 8080 as
+`releases/chunk-4791e3bd`. The installed worker is `sha256 4791e3bd…`,
+matching the scored binary. The API is the copy from `groups-59df699`.
+Vision is the copy from `twohalf-7f2de065`. Rollback is `run.previous`,
+which still starts the `twohalf-7f2de065` worker. Health, models, and
+ready returned 200. A short reply returned `pong`. Port 18080 returned
+000. GitHub was not changed.
