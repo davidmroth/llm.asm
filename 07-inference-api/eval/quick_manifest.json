@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "benchmark_id": "asm-flash-next-quick-greedy-v1",
+  "task_file": "fixtures/quick.json",
+  "expected_hashes_file": "fixtures/quick_hashes.json",
+  "baseline_file": "fixtures/quick_baseline.json",
+  "task_count": 23,
+  "model_id": "qwen3.8-flash-next",
+  "regime": {
+    "name": "greedy",
+    "temperature": 0.0,
+    "top_k": 1,
+    "top_p": 1.0,
+    "seed": 0
+  },
+  "budgets": {
+    "max_output_tokens": 128,
+    "per_trial_timeout_s": 20,
+    "max_tool_rounds": 4,
+    "total_wall_clock_s": 480,
+    "enable_thinking": false
+  },
+  "safety": {
+    "forbidden_production_hosts": ["opencode.home.arpa", "mobilecode.efficientitpros.com"],
+    "production_inference_host": "ai.home.arpa",
+    "production_inference_port": 8080,
+    "trace_conversation_prefix": "asm-eval-"
+  }
+}

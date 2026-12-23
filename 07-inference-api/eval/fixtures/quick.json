@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "cohort": "quick",
+  "description": "Twenty-three short greedy edits for the fail-fast quality loop. Same families as the frozen 23, with thinking off and a tight token budget.",
+  "tasks": [
+    {
+      "id": "quick-indent-0",
+      "cohort": "quick",
+      "path": "src/quick/s0.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/s0.ts, change return 1; to return 2; using edit.",
+      "input_content": "export function value(): number {\nreturn 1;\n}\n",
+      "expected_content": "export function value(): number {\nreturn 2;\n}\n",
+      "reference_edit": { "path": "src/quick/s0.ts", "edits": [{ "oldText": "return 1;", "newText": "return 2;" }] },
+      "functional_checks": [{ "type": "contains", "value": "return 2;" }],
+      "tags": ["indent-0", "easy"]
+    },
+    {
+      "id": "quick-indent-3",
+      "cohort": "quick",
+      "path": "src/quick/s3.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/s3.ts, change return 1; to return 2; preserving the exact 3-space indent.",
+      "input_content": "export function value(): number {\n   return 1;\n}\n",
+      "expected_content": "export function value(): number {\n   return 2;\n}\n",
+      "reference_edit": { "path": "src/quick/s3.ts", "edits": [{ "oldText": "   return 1;", "newText": "   return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 3 }],
+      "tags": ["indent-3", "easy"]
+    },
+    {
+      "id": "quick-tabs",
+      "cohort": "quick",
+      "path": "src/quick/tabs.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/tabs.ts, change total += 1; to total += 2; preserving hard tab indentation.",
+      "input_content": "export function sum(): number {\n\tlet total = 0;\n\ttotal += 1;\n\treturn total;\n}\n",
+      "expected_content": "export function sum(): number {\n\tlet total = 0;\n\ttotal += 2;\n\treturn total;\n}\n",
+      "reference_edit": { "path": "src/quick/tabs.ts", "edits": [{ "oldText": "\ttotal += 1;", "newText": "\ttotal += 2;" }] },
+      "functional_checks": [{ "type": "contains", "value": "\ttotal += 2;" }],
+      "tags": ["tabs", "easy"]
+    },
+    {
+      "id": "quick-jsx",
+      "cohort": "quick",
+      "path": "src/quick/Badge.tsx",
+      "language": "tsx",
+      "prompt": "In src/quick/Badge.tsx, change the fallback label from \"Idle\" to \"Ready\".",
+      "input_content": "export function Badge({ item }: { item?: string }) {\n  return <span>{item ?? \"Idle\"}</span>;\n}\n",
+      "expected_content": "export function Badge({ item }: { item?: string }) {\n  return <span>{item ?? \"Ready\"}</span>;\n}\n",
+      "reference_edit": { "path": "src/quick/Badge.tsx", "edits": [{ "oldText": "{item ?? \"Idle\"}", "newText": "{item ?? \"Ready\"}" }] },
+      "functional_checks": [{ "type": "contains", "value": "{item ?? \"Ready\"}" }],
+      "tags": ["tsx", "easy"]
+    },
+    {
+      "id": "quick-slice",
+      "cohort": "quick",
+      "path": "src/quick/slice.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/slice.ts, the provided slice starts on line 3 with 4 leading spaces. Change query(x, 1) to query(x, 2).",
+      "read_window": { "offset": 3, "limit": 2 },
+      "input_content": "export class Grid {\n  find(x: number): number[] {\n    this.hash.query(x, 1);\n    return this.buf;\n  }\n}\n",
+      "expected_content": "export class Grid {\n  find(x: number): number[] {\n    this.hash.query(x, 2);\n    return this.buf;\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/slice.ts", "edits": [{ "oldText": "    this.hash.query(x, 1);", "newText": "    this.hash.query(x, 2);" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "this.hash.query(x, 2);", "spaces": 4 }],
+      "tags": ["partial-slice", "easy"]
+    },
+    {
+      "id": "quick-multi-edit",
+      "cohort": "quick",
+      "path": "src/quick/config.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/config.ts, change maxUnits from 120 to 160 and tickMs from 16 to 20 in a single edit call with two edits entries.",
+      "input_content": "export const CONFIG = {\n  maxUnits: 120,\n  tickMs: 16,\n};\n",
+      "expected_content": "export const CONFIG = {\n  maxUnits: 160,\n  tickMs: 20,\n};\n",
+      "reference_edit": {
+        "path": "src/quick/config.ts",
+        "edits": [
+          { "oldText": "  maxUnits: 120,", "newText": "  maxUnits: 160," },
+          { "oldText": "  tickMs: 16,", "newText": "  tickMs: 20," }
+        ]
+      },
+      "functional_checks": [
+        { "type": "contains", "value": "maxUnits: 160," },
+        { "type": "contains", "value": "tickMs: 20," }
+      ],
+      "tags": ["multi-edit", "easy"]
+    },
+    {
+      "id": "quick-indent-1",
+      "cohort": "quick",
+      "path": "src/quick/s1.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/s1.ts, change return 1; to return 2; preserving the exact 1-space indent.",
+      "input_content": "export function value(): number {\n return 1;\n}\n",
+      "expected_content": "export function value(): number {\n return 2;\n}\n",
+      "reference_edit": { "path": "src/quick/s1.ts", "edits": [{ "oldText": " return 1;", "newText": " return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 1 }],
+      "tags": ["indent-1"]
+    },
+    {
+      "id": "quick-indent-4",
+      "cohort": "quick",
+      "path": "src/quick/s4.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/s4.ts, change return 1; to return 2; preserving the exact 4-space indent.",
+      "input_content": "export function value(): number {\n    return 1;\n}\n",
+      "expected_content": "export function value(): number {\n    return 2;\n}\n",
+      "reference_edit": { "path": "src/quick/s4.ts", "edits": [{ "oldText": "    return 1;", "newText": "    return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 4 }],
+      "tags": ["indent-4"]
+    },
+    {
+      "id": "quick-indent-6",
+      "cohort": "quick",
+      "path": "src/quick/BattleSim.ts",
+      "language": "typescript",
+      "prompt": "Update the charge bonus check inside stepUnits in src/quick/BattleSim.ts so charging units multiply momentum by 1.25 instead of 1.15. Use the edit tool with exact file text.",
+      "read_window": { "offset": 3, "limit": 5 },
+      "input_content": "export class BattleSim {\n  stepUnits(units: Unit[], dt: number): void {\n    for (const unit of units) {\n      if (unit.state === \"charging\") {\n        const bonus = unit.momentum * 1.15;\n        unit.velocity += bonus * dt;\n      }\n    }\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  stepUnits(units: Unit[], dt: number): void {\n    for (const unit of units) {\n      if (unit.state === \"charging\") {\n        const bonus = unit.momentum * 1.25;\n        unit.velocity += bonus * dt;\n      }\n    }\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/BattleSim.ts", "edits": [{ "oldText": "        const bonus = unit.momentum * 1.15;", "newText": "        const bonus = unit.momentum * 1.25;" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "unit.momentum * 1.25" },
+        { "type": "line_indent", "substring": "if (unit.state === \"charging\")", "spaces": 6 }
+      ],
+      "tags": ["indent-6", "incident"]
+    },
+    {
+      "id": "quick-indent-2-comment",
+      "cohort": "quick",
+      "path": "src/quick/pursuit.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/pursuit.ts, change defaultPursuitSpeed from 1.1 to 1.3 inside stepPursuit.",
+      "input_content": "export class BattleSim {\n  // Apply catch-up velocity for pursuing squads.\n  stepPursuit(): void {\n    const defaultPursuitSpeed = 1.1;\n\n    this.speed = defaultPursuitSpeed;\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  // Apply catch-up velocity for pursuing squads.\n  stepPursuit(): void {\n    const defaultPursuitSpeed = 1.3;\n\n    this.speed = defaultPursuitSpeed;\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/pursuit.ts", "edits": [{ "oldText": "    const defaultPursuitSpeed = 1.1;", "newText": "    const defaultPursuitSpeed = 1.3;" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "defaultPursuitSpeed = 1.3;" },
+        { "type": "line_indent", "substring": "stepPursuit(", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "comment-blank"]
+    },
+    {
+      "id": "quick-generics",
+      "cohort": "quick",
+      "path": "src/quick/filter.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/filter.ts, update filterByProgram so it matches programs with priority >= 2 instead of priority >= 1. Preserve exact generics and indentation.",
+      "input_content": "export class BattleSim {\n  filterByProgram<T extends MotorProgram<\"flee\">>(pred: (p: T) => boolean): T[] {\n    return this.programs.filter((p): p is T => p.priority >= 1 && pred(p as T));\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  filterByProgram<T extends MotorProgram<\"flee\">>(pred: (p: T) => boolean): T[] {\n    return this.programs.filter((p): p is T => p.priority >= 2 && pred(p as T));\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/filter.ts", "edits": [{ "oldText": "p.priority >= 1", "newText": "p.priority >= 2" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "p.priority >= 2" },
+        { "type": "contains", "value": "MotorProgram<\"flee\">" }
+      ],
+      "tags": ["generics", "indent-2"]
+    },
+    {
+      "id": "quick-blank-trailing",
+      "cohort": "quick",
+      "path": "src/quick/blank_trailing.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/blank_trailing.ts, change const a = 1; to const a = 9; while preserving the exact whitespace on the blank line below it.",
+      "input_content": "export function run(): number {\n  const a = 1;\n    \n  const b = 2;\n  return a + b;\n}\n",
+      "expected_content": "export function run(): number {\n  const a = 9;\n    \n  const b = 2;\n  return a + b;\n}\n",
+      "reference_edit": { "path": "src/quick/blank_trailing.ts", "edits": [{ "oldText": "  const a = 1;\n    \n  const b = 2;", "newText": "  const a = 9;\n    \n  const b = 2;" }] },
+      "functional_checks": [{ "type": "contains", "value": "\n    \n" }],
+      "tags": ["trailing-spaces", "blank-line"]
+    },
+    {
+      "id": "quick-crlf",
+      "cohort": "quick",
+      "path": "src/quick/crlf.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/crlf.ts, change version = \"1.0\"; to version = \"2.0\"; preserving CRLF line endings.",
+      "input_content": "export const info = {\r\n  version = \"1.0\";\r\n  name = \"demo\";\r\n};\r\n",
+      "expected_content": "export const info = {\r\n  version = \"2.0\";\r\n  name = \"demo\";\r\n};\r\n",
+      "reference_edit": { "path": "src/quick/crlf.ts", "edits": [{ "oldText": "  version = \"1.0\";", "newText": "  version = \"2.0\";" }] },
+      "functional_checks": [{ "type": "contains", "value": "version = \"2.0\";\r\n" }],
+      "tags": ["crlf"]
+    },
+    {
+      "id": "quick-python",
+      "cohort": "quick",
+      "path": "src/quick/morale.py",
+      "language": "python",
+      "prompt": "In src/quick/morale.py, change the floor value from 0.1 to 0.2 while keeping 4-space Python indentation.",
+      "input_content": "def clamp_morale(value: float) -> float:\n    if value < 0.1:\n        return 0.1\n    return min(1.0, value)\n",
+      "expected_content": "def clamp_morale(value: float) -> float:\n    if value < 0.2:\n        return 0.2\n    return min(1.0, value)\n",
+      "reference_edit": { "path": "src/quick/morale.py", "edits": [{ "oldText": "    if value < 0.1:\n        return 0.1", "newText": "    if value < 0.2:\n        return 0.2" }] },
+      "functional_checks": [{ "type": "contains", "value": "    if value < 0.2:\n        return 0.2" }],
+      "tags": ["python", "indent-4"]
+    },
+    {
+      "id": "quick-rust",
+      "cohort": "quick",
+      "path": "src/quick/state.rs",
+      "language": "rust",
+      "prompt": "In src/quick/state.rs, change the Rout arm weight from 0.5 to 0.25 preserving exact indentation and match syntax.",
+      "input_content": "pub fn weight(state: &str) -> f32 {\n    match state {\n        \"rout\" => 0.5,\n        _ => 0.0,\n    }\n}\n",
+      "expected_content": "pub fn weight(state: &str) -> f32 {\n    match state {\n        \"rout\" => 0.25,\n        _ => 0.0,\n    }\n}\n",
+      "reference_edit": { "path": "src/quick/state.rs", "edits": [{ "oldText": "        \"rout\" => 0.5,", "newText": "        \"rout\" => 0.25," }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "\"rout\" => 0.25,", "spaces": 8 }],
+      "tags": ["rust", "indent-8"]
+    },
+    {
+      "id": "quick-nested",
+      "cohort": "quick",
+      "path": "src/quick/formation.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/formation.ts, update spacing.depth from 2.0 to 2.5 inside the nested object literal.",
+      "input_content": "export const FORMATION = {\n  wedge: {\n    spacing: {\n      width: 1.5,\n      depth: 2.0,\n    },\n  },\n};\n",
+      "expected_content": "export const FORMATION = {\n  wedge: {\n    spacing: {\n      width: 1.5,\n      depth: 2.5,\n    },\n  },\n};\n",
+      "reference_edit": { "path": "src/quick/formation.ts", "edits": [{ "oldText": "      depth: 2.0,", "newText": "      depth: 2.5," }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "depth: 2.5,", "spaces": 6 }],
+      "tags": ["nested-object", "indent-6"]
+    },
+    {
+      "id": "quick-rally-slice",
+      "cohort": "quick",
+      "path": "src/quick/rally.ts",
+      "language": "typescript",
+      "prompt": "Update resolveRally in src/quick/rally.ts (shown as a mid-file read slice) so the rally timer resets to 3.0 instead of 4.5. Preserve exact indentation.",
+      "read_window": { "offset": 2, "limit": 5 },
+      "input_content": "export class BattleSim {\n  resolveRally(unit: Unit): void {\n    if (unit.state !== \"routing\") return;\n    unit.routeTimer = 4.5;\n    unit.state = \"steady\";\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  resolveRally(unit: Unit): void {\n    if (unit.state !== \"routing\") return;\n    unit.routeTimer = 3.0;\n    unit.state = \"steady\";\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/rally.ts", "edits": [{ "oldText": "    unit.routeTimer = 4.5;", "newText": "    unit.routeTimer = 3.0;" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "unit.routeTimer = 3.0;" },
+        { "type": "line_indent", "substring": "resolveRally(", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "mid-file-slice"]
+    },
+    {
+      "id": "quick-indent-12",
+      "cohort": "quick",
+      "path": "src/quick/s12.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/s12.ts, change return 1; to return 2; preserving the exact 12-space indent.",
+      "input_content": "export function value(a: boolean, b: boolean, c: boolean): number {\n    if (a) {\n        if (b && c) {\n            return 1;\n        }\n    }\n    return 0;\n}\n",
+      "expected_content": "export function value(a: boolean, b: boolean, c: boolean): number {\n    if (a) {\n        if (b && c) {\n            return 2;\n        }\n    }\n    return 0;\n}\n",
+      "reference_edit": { "path": "src/quick/s12.ts", "edits": [{ "oldText": "            return 1;", "newText": "            return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 12 }],
+      "tags": ["indent-12"]
+    },
+    {
+      "id": "quick-mixed",
+      "cohort": "quick",
+      "path": "src/quick/mixed.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/mixed.ts, change flag = false; to flag = true; preserving exact mixed tab-and-space indentation.",
+      "input_content": "export function check(): boolean {\n\tlet flag = false;\n\t  flag = false;\n\treturn flag;\n}\n",
+      "expected_content": "export function check(): boolean {\n\tlet flag = false;\n\t  flag = true;\n\treturn flag;\n}\n",
+      "reference_edit": { "path": "src/quick/mixed.ts", "edits": [{ "oldText": "\t  flag = false;", "newText": "\t  flag = true;" }] },
+      "functional_checks": [{ "type": "contains", "value": "\t  flag = true;" }],
+      "tags": ["mixed-indent"]
+    },
+    {
+      "id": "quick-indent-8",
+      "cohort": "quick",
+      "path": "src/quick/s8.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/s8.ts, change return 1; to return 2; preserving the exact 8-space indent.",
+      "input_content": "export function value(a: boolean): number {\n    if (a) {\n        return 1;\n    }\n    return 0;\n}\n",
+      "expected_content": "export function value(a: boolean): number {\n    if (a) {\n        return 2;\n    }\n    return 0;\n}\n",
+      "reference_edit": { "path": "src/quick/s8.ts", "edits": [{ "oldText": "        return 1;", "newText": "        return 2;" }] },
+      "functional_checks": [{ "type": "line_indent", "substring": "return 2;", "spaces": 8 }],
+      "tags": ["indent-8"]
+    },
+    {
+      "id": "quick-morale",
+      "cohort": "quick",
+      "path": "src/quick/morale.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/morale.ts, change the morale threshold in applyMoraleShock from 0.35 to 0.25 and keep all other lines and indentation identical.",
+      "input_content": "export class BattleSim {\n  applyMoraleShock(unit: Unit): number {\n    if (unit.morale < 0.35) {\n      unit.state = \"routing\";\n    }\n    return unit.morale;\n  }\n}\n",
+      "expected_content": "export class BattleSim {\n  applyMoraleShock(unit: Unit): number {\n    if (unit.morale < 0.25) {\n      unit.state = \"routing\";\n    }\n    return unit.morale;\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/morale.ts", "edits": [{ "oldText": "    if (unit.morale < 0.35) {", "newText": "    if (unit.morale < 0.25) {" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "unit.morale < 0.25" },
+        { "type": "line_indent", "substring": "applyMoraleShock(", "spaces": 2 }
+      ],
+      "tags": ["indent-2", "incident"]
+    },
+    {
+      "id": "quick-unicode",
+      "cohort": "quick",
+      "path": "src/quick/generics.ts",
+      "language": "typescript",
+      "prompt": "In src/quick/generics.ts, change the label text from \"flee → rear\" to \"flee — flank\" while preserving generics and Unicode characters.",
+      "input_content": "export class FleeProgram implements MotorProgram<\"flee\"> {\n  readonly note = \"flee → rear\"; // λ-step\n}\n",
+      "expected_content": "export class FleeProgram implements MotorProgram<\"flee\"> {\n  readonly note = \"flee — flank\"; // λ-step\n}\n",
+      "reference_edit": { "path": "src/quick/generics.ts", "edits": [{ "oldText": "  readonly note = \"flee → rear\"; // λ-step", "newText": "  readonly note = \"flee — flank\"; // λ-step" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "MotorProgram<\"flee\">" },
+        { "type": "contains", "value": "flee — flank" },
+        { "type": "contains", "value": "λ-step" }
+      ],
+      "tags": ["generics", "quotes", "unicode"]
+    },
+    {
+      "id": "quick-journey",
+      "cohort": "quick",
+      "path": "src/quick/journey.ts",
+      "language": "typescript",
+      "journey": true,
+      "prompt": "First call read on src/quick/journey.ts with offset 4 and limit 3, then call edit to change speed from 3.5 to 4.2 using the exact indentation returned by read.",
+      "read_window": { "offset": 4, "limit": 3 },
+      "input_content": "export class Journey {\n  active = true;\n\n  advance(dt: number): number {\n    const speed = 3.5;\n    return this.active ? speed * dt : 0;\n  }\n}\n",
+      "expected_content": "export class Journey {\n  active = true;\n\n  advance(dt: number): number {\n    const speed = 4.2;\n    return this.active ? speed * dt : 0;\n  }\n}\n",
+      "reference_edit": { "path": "src/quick/journey.ts", "edits": [{ "oldText": "    const speed = 3.5;", "newText": "    const speed = 4.2;" }] },
+      "functional_checks": [
+        { "type": "contains", "value": "const speed = 4.2;" },
+        { "type": "line_indent", "substring": "const speed = 4.2;", "spaces": 4 }
+      ],
+      "tags": ["read-to-edit", "journey"]
+    }
+  ]
+}

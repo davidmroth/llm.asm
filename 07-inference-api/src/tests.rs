@@ -303,6 +303,10 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
         "/dashboard",
         "/dashboard/requests",
         "/dashboard/model",
+        "/dashboard/scorecard",
+        "/dashboard/scorecard/data",
+        "/dashboard/scorecard.css",
+        "/dashboard/scorecard.js",
         "/dashboard/metrics",
         "/dashboard/data",
         "/dashboard/model/data",
@@ -324,6 +328,9 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
     let model = http_get(addr, "/dashboard/model").await;
     assert!(model.contains("/dashboard/model/view.js"), "{model}");
     assert!(model.contains("href=\"/dashboard/requests\""), "{model}");
+    let scorecard = http_get(addr, "/dashboard/scorecard").await;
+    assert!(scorecard.contains("/dashboard/scorecard.js"), "{scorecard}");
+    assert!(scorecard.contains("href=\"/dashboard/scorecard\""), "{scorecard}");
 
     for (from, to) in [
         ("/requests", "/dashboard/requests"),
@@ -344,6 +351,57 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
     }
 
     server.abort();
+}
+
+#[tokio::test]
+async fn scorecard_ingest_updates_the_live_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Queue::open(1, 256, &dir.path().join("dashboard.sqlite")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            routes(
+                App {
+                    queue,
+                    model: "mock",
+                    adapter: &model::PlainText,
+                },
+                dashboard::Runtime::default(),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    let body = r#"{"suite_id":"fast","run_id":"run-1","kind":"test_finished","test_id":"quick-mixed","name":"quick-mixed","status":"failed","reason":"whitespace_indent_mismatch"}"#;
+    let posted = http_post(addr, "/dashboard/scorecard/events", body).await;
+    assert!(posted.starts_with("HTTP/1.1 200"), "{posted}");
+    let snapshot = http_get(addr, "/dashboard/scorecard/data").await;
+    assert!(snapshot.contains("quick-mixed"), "{snapshot}");
+    assert!(snapshot.contains("whitespace_indent_mismatch"), "{snapshot}");
+    assert!(snapshot.contains("\"failed\":1") || snapshot.contains("\"failed\": 1"), "{snapshot}");
+
+    server.abort();
+}
+
+async fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8(response).unwrap()
 }
 
 #[tokio::test(start_paused = true)]

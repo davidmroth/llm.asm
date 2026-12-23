@@ -22,6 +22,21 @@ The greedy script restores the live service before it exits. While the
 candidate half runs, port 8080 is down and the new worker listens on port
 18080. Expect about half an hour for both halves.
 
+The fail-fast loop runs the cheap checks first, then the quick 23 greedy
+edits. Thinking stays off. A read is fed back so the model can edit on
+the next turn. The live scorecard page is `/dashboard/scorecard`.
+
+```sh
+07-inference-api/eval/run-fast-suite.sh
+07-inference-api/eval/run-quick-greedy.sh
+```
+
+## Quick 23 greedy check
+
+Recorded on the live worker, 2026-12-23, thinking off, read-then-edit
+loop: **22/23 exact in 232.6 s**. The miss is `quick-mixed`
+(`whitespace_indent_mismatch`). Production stayed on port 8080.
+
 The split timing script is the speed check for the two-half schedule.
 It reads the same 4,096-token prompt once with the half schedule off,
 then once with it on. A new record requires token 248046 on both passes

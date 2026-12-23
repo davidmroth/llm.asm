@@ -1,5 +1,6 @@
 mod engine;
 mod gpu;
+pub(crate) mod scorecard;
 mod view;
 
 use crate::App;
@@ -15,6 +16,7 @@ pub async fn page() -> Html<&'static str> {
 pub struct Runtime {
     engine: Option<engine::Engine>,
     monitor: Option<gpu::Monitor>,
+    scorecard: scorecard::Hub,
 }
 
 impl Runtime {
@@ -25,7 +27,12 @@ impl Runtime {
         Self {
             engine,
             monitor: Some(gpu::Monitor::new(devices)),
+            scorecard: scorecard::Hub::default(),
         }
+    }
+
+    pub(crate) fn scorecard(&self) -> &scorecard::Hub {
+        &self.scorecard
     }
 }
 

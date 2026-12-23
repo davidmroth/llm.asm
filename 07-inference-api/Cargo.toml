@@ -14,7 +14,7 @@ async-stream = "0.3"
 blake3 = { version = "1", features = ["serde"] }
 rmp-serde = "1"
 tempfile = "3"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process", "sync", "time", "signal"] }

@@ -400,6 +400,8 @@ async fn openapi() -> Json<Value> {
         "/dashboard/data",
         "/dashboard/model",
         "/dashboard/model/data",
+        "/dashboard/scorecard",
+        "/dashboard/scorecard/data",
         "/dashboard/metrics",
         "/openapi.json",
     ] {
@@ -465,7 +467,18 @@ fn dashboard_routes(runtime: dashboard::Runtime) -> Router<App> {
         .route("/nav.js", get(|| async {
             ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("nav.js"))
         }))
-        .route("/data", get(dashboard::data).layer(axum::Extension(runtime)))
+        .route("/scorecard", get(dashboard::scorecard::page))
+        .route("/scorecard/data", get(dashboard::scorecard::data))
+        .route("/scorecard/events", post(dashboard::scorecard::ingest))
+        .route("/scorecard/ws", get(dashboard::scorecard::ws))
+        .route("/scorecard.css", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("dashboard/scorecard.css"))
+        }))
+        .route("/scorecard.js", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("dashboard/scorecard.browser.js"))
+        }))
+        .route("/data", get(dashboard::data))
+        .layer(axum::Extension(runtime))
 }
 
 fn redirect_to(path: &'static str) -> impl Fn() -> std::future::Ready<Redirect> + Clone {

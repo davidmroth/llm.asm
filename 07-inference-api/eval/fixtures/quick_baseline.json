@@ -1,0 +1,32 @@
+{
+  "exact_pass_count": 22,
+  "known_misses": [
+    "quick-mixed"
+  ],
+  "required_exact": [
+    "quick-indent-0",
+    "quick-indent-3",
+    "quick-tabs",
+    "quick-jsx",
+    "quick-slice",
+    "quick-multi-edit",
+    "quick-indent-1",
+    "quick-indent-4",
+    "quick-indent-6",
+    "quick-indent-2-comment",
+    "quick-generics",
+    "quick-blank-trailing",
+    "quick-crlf",
+    "quick-python",
+    "quick-rust",
+    "quick-nested",
+    "quick-rally-slice",
+    "quick-indent-12",
+    "quick-indent-8",
+    "quick-morale",
+    "quick-unicode",
+    "quick-journey"
+  ],
+  "run_id": "quick-20261223T163126Z-9086df18",
+  "task_count": 23
+}

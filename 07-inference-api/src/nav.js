@@ -8,6 +8,7 @@
     '/dashboard': 'M2 12h5l3-9 4 18 3-9h5',
     '/dashboard/requests': 'M8 5h13 M8 12h13 M8 19h13 M3 5h.1 M3 12h.1 M3 19h.1',
     '/dashboard/model': 'M3 7l9-5 9 5-9 5z M3 12l9 5 9-5 M3 17l9 5 9-5',
+    '/dashboard/scorecard': 'M9 11l3 3L22 4 M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
     '/dashboard/metrics': 'M4 3v17h17 M9 15v-4 M14 15V5 M19 15V8'
   };
 

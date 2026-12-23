@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scorecard · llm.asm</title>
+  <link rel="stylesheet" href="/dashboard/nav.css">
+  <link rel="stylesheet" href="/dashboard/scorecard.css">
+  <script defer src="/dashboard/nav.js"></script>
+  <script defer src="/dashboard/scorecard.js"></script>
+</head>
+<body>
+  <main>
+    <header class="site-header">
+      <strong>llm.asm</strong>
+      <div class="site-panel" id="page-links">
+        <nav aria-label="Pages">
+          <a href="/dashboard">Inference health</a>
+          <a href="/dashboard/requests">Recent requests</a>
+          <a href="/dashboard/model">Inside the model</a>
+          <a href="/dashboard/scorecard">Scorecard</a>
+          <a href="/dashboard/metrics">Raw metrics</a>
+        </nav>
+      </div>
+    </header>
+    <div class="toolbar">
+      <div>
+        <h1>Scorecard</h1>
+        <p class="lede">Live pass and fail results as the current test run moves.</p>
+      </div>
+      <div class="controls">
+        <span id="live-status" role="status">Connecting…</span>
+      </div>
+    </div>
+    <section class="summary" aria-label="Run summary">
+      <div><span>Suite</span><strong id="suite-id">—</strong></div>
+      <div><span>Run</span><strong id="run-id">—</strong></div>
+      <div><span>Status</span><strong id="run-status">idle</strong></div>
+      <div><span>Passed</span><strong id="passed-count">0</strong></div>
+      <div><span>Failed</span><strong id="failed-count">0</strong></div>
+      <div><span>Running</span><strong id="running-count">0</strong></div>
+    </section>
+    <section>
+      <table>
+        <thead>
+          <tr>
+            <th>Test</th>
+            <th>Status</th>
+            <th>Time</th>
+            <th>Why</th>
+          </tr>
+        </thead>
+        <tbody id="score-rows">
+          <tr class="empty"><td colspan="4">No tests have reported yet.</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>
