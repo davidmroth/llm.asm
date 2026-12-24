@@ -5,6 +5,7 @@ mod disk;
 mod model;
 mod moe;
 mod pretokenize;
+mod q4w4;
 mod qwen;
 mod scheduler;
 #[cfg(test)]

@@ -28,7 +28,7 @@ from harness.runner import TOOL_SCHEMAS, _slice_lines
 from harness.safety import check_endpoint_safe
 from harness.scorer import score_trial
 from harness.storage import RunStore, generate_run_id
-from scorecard import ScoreEvent, ScoreSink, default_sink
+from scorecard import ScoreEvent, ScoreSink, default_sink, test_description, test_title
 
 
 QUICK_MANIFEST = "quick_manifest.json"
@@ -441,7 +441,8 @@ def publish_trial(
             unique_id=unique_id,
             kind="test_started" if started else "test_finished",
             test_id=trial.task_id,
-            name=trial.task_id,
+            name=test_title(trial.task_id),
+            description=test_description(trial.task_id),
             group=group,
             status=status,
             reason=None if started else trial_reason(trial),
@@ -559,7 +560,8 @@ def run_quick_score(
                 unique_id=scorecard_unique_id or store.run_id,
                 kind="test_started",
                 test_id=task.id,
-                name=task.id,
+                name=test_title(task.id),
+                description=test_description(task.id),
                 group=scorecard_group,
                 status="running",
             )

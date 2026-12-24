@@ -311,6 +311,20 @@ impl Job {
         }
         kind
     }
+    /// Choose the next wrap-up token, but only after the worker session is
+    /// ready to write. Prefill must finish before any forced token is sent.
+    pub fn forced_token_for_phase(
+        &mut self,
+        ready_to_write: bool,
+        generated: u32,
+        utf8_complete: bool,
+    ) -> Option<u32> {
+        if !ready_to_write {
+            return None;
+        }
+        self.forced_token(generated, utf8_complete)
+    }
+
     pub fn forced_token(&mut self, generated: u32, utf8_complete: bool) -> Option<u32> {
         if let Some(token) = self.forced_tokens.pop_front() {
             return Some(token);

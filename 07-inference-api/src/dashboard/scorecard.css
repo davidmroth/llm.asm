@@ -30,7 +30,7 @@ body {
 main { max-width: 1340px; margin: auto; padding: 20px 3.5vw 48px; }
 h1, h2, p { margin: 0; }
 h1 { font-size: clamp(24px, 3vw, 28px); letter-spacing: -.03em; }
-h1.suite-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: clamp(19px, 2.4vw, 24px); letter-spacing: -.02em; overflow-wrap: anywhere; margin-top: 8px; }
+h1.suite-title { font-size: clamp(19px, 2.4vw, 24px); letter-spacing: -.02em; overflow-wrap: anywhere; margin-top: 8px; }
 code { font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .lede { margin-top: 4px; color: var(--dim); font-size: 13.5px; }
 .muted { color: var(--muted); font-size: 12.5px; }
@@ -327,6 +327,7 @@ input[type="search"]::placeholder { color: var(--muted); }
   background: rgba(9, 15, 23, 0.45);
 }
 .detail-grid { display: grid; gap: 10px; padding-top: 12px; }
+.test-description { margin: 0; color: var(--ink); font-size: 13.5px; line-height: 1.5; }
 .detail-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .detail-chip {
   padding: 3px 9px;

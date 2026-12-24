@@ -70,18 +70,18 @@ run_step() {
   local name="$2"
   shift 2
   echo "=== $name ==="
-  publish --kind test_started --group "$group" --test-id "$name" --name "$name" --status running
+  publish --kind test_started --group "$group" --test-id "$name" --status running
   local started elapsed
   started="$(date +%s%3N)"
   if "$@"; then
     elapsed=$(( $(date +%s%3N) - started ))
     echo "$name: pass"
-    publish --kind test_finished --group "$group" --test-id "$name" --name "$name" --status passed --reason passed --elapsed-ms "$elapsed"
+    publish --kind test_finished --group "$group" --test-id "$name" --status passed --reason passed --elapsed-ms "$elapsed"
   else
     local status=$?
     elapsed=$(( $(date +%s%3N) - started ))
     echo "$name: fail ($status)"
-    publish --kind test_finished --group "$group" --test-id "$name" --name "$name" --status failed --reason "exit $status" --elapsed-ms "$elapsed"
+    publish --kind test_finished --group "$group" --test-id "$name" --status failed --reason "exit $status" --elapsed-ms "$elapsed"
     publish --kind suite_finished --status failed --reason "$name failed" --elapsed-ms $(( $(date +%s%3N) - SUITE_STARTED_MS ))
     exit "$status"
   fi

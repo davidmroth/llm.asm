@@ -87,10 +87,21 @@
 
   function suiteDisplayName(item) {
     if (item.suite_name) return item.suite_name;
-    const parts = [item.suite_id || 'suite'];
-    if (item.label) parts.push(item.label);
-    parts.push(item.unique_id || item.run_id || '');
-    return parts.filter(Boolean).join('-');
+    if (item.name) return item.name;
+    return item.suite_id || 'Test suite';
+  }
+
+  function testDisplayName(test) {
+    return test.name || test.test_id || 'Test';
+  }
+
+  function testDescription(test) {
+    return (test.description || (test.details && test.details.description) || '').trim();
+  }
+
+  function groupDisplayName(groupId, items) {
+    const named = (items || []).find(item => item.group_name);
+    return (named && named.group_name) || groupId;
   }
 
   function suiteStatusKey(item) {
@@ -237,7 +248,7 @@
           'span',
           { className: 'suite-id-cell' },
           el('span', { className: 'suite-id-main', textContent: suiteDisplayName(run) }),
-          el('span', { className: 'suite-id-sub', textContent: `${run.name || run.suite_id} · ${total} test${total === 1 ? '' : 's'}` }),
+          el('span', { className: 'suite-id-sub', textContent: `${run.description || run.name || `${total} test${total === 1 ? '' : 's'}`}` }),
         ),
         el(
           'span',
@@ -342,7 +353,8 @@
 
     $('detail-suite-name').textContent = suiteDisplayName(board);
     const contextParts = [];
-    if (board.name) contextParts.push(board.name);
+    if (board.description) contextParts.push(board.description);
+    else if (board.name && board.name !== suiteDisplayName(board)) contextParts.push(board.name);
     if (board.started_at_ms) contextParts.push(formatDateTime(board.started_at_ms));
     $('detail-context').textContent = contextParts.join(' · ') || 'Saved test suite';
 
@@ -407,7 +419,7 @@
     const banner = $('active-banner');
     if (active) {
       banner.hidden = false;
-      $('active-test-name').textContent = active.name || active.test_id;
+      $('active-test-name').textContent = testDisplayName(active);
       $('active-elapsed').textContent = formatDuration(active.started_at_ms ? Math.max(0, Date.now() - active.started_at_ms) : 0);
     } else {
       banner.hidden = true;
@@ -419,7 +431,7 @@
   function hasDetails(test) {
     const details = test.details || {};
     return Boolean(
-      test.reason || details.diff || details.error || details.attempts != null
+      testDescription(test) || test.reason || details.diff || details.error || details.attempts != null
       || details.completion_tokens != null || details.failure_class || details.known_miss
     );
   }
@@ -448,6 +460,10 @@
     if (details.prompt_tokens != null) chips.push(el('span', { className: 'detail-chip' }, 'Prompt', el('strong', { textContent: `${details.prompt_tokens} tok` })));
 
     const items = [];
+    const description = testDescription(test);
+    if (description) {
+      items.push(el('p', { className: 'test-description', textContent: description }));
+    }
     if (chips.length) items.push(el('div', { className: 'detail-chips' }, ...chips));
     if (details.diff) {
       items.push(
@@ -492,7 +508,7 @@
     const visible = tests.filter(test => {
       if (state.filter !== 'all' && test.status !== state.filter) return false;
       if (!query) return true;
-      const hay = `${test.name || ''} ${test.test_id || ''} ${test.group || ''} ${test.reason || ''}`.toLowerCase();
+      const hay = `${testDisplayName(test)} ${test.test_id || ''} ${test.group || ''} ${test.group_name || ''} ${testDescription(test)} ${test.reason || ''}`.toLowerCase();
       return hay.includes(query);
     });
 
@@ -550,7 +566,7 @@
             },
           },
           el('span', { className: 'status-badge', 'data-tone': tone }, svgIcon(test.status), LABELS[test.status] || test.status),
-          el('span', { className: 'test-name', textContent: test.name || test.test_id }),
+          el('span', { className: 'test-name', textContent: testDisplayName(test) }),
           el('span', { className: 'test-summary', textContent: summaryText(test) }),
           el(
             'span',
@@ -571,7 +587,7 @@
           el(
             'div',
             { className: 'group-head' },
-            el('span', { className: 'group-name', textContent: groupName }),
+            el('span', { className: 'group-name', textContent: groupDisplayName(groupName, items) }),
             el(
               'div',
               { className: 'group-meta' },

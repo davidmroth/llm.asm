@@ -1,5 +1,6 @@
 //! Live scorecard board: ingest events, persist run history in SQLite, and fan out updates.
 
+mod catalog;
 mod store;
 
 use axum::{
@@ -44,6 +45,8 @@ pub struct ScoreEvent {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
@@ -62,7 +65,11 @@ pub struct TestRow {
     pub test_id: String,
     pub name: String,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub group_name: Option<String>,
     pub status: String,
     pub reason: Option<String>,
     pub elapsed_ms: Option<u64>,
@@ -86,6 +93,8 @@ pub struct Snapshot {
     pub suite_name: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     pub status: String,
     #[serde(default)]
     pub reason: Option<String>,
@@ -120,6 +129,7 @@ impl Default for Snapshot {
             unique_id: None,
             suite_name: String::new(),
             name: None,
+            description: None,
             status: "idle".into(),
             reason: None,
             passed: 0,
@@ -146,6 +156,8 @@ pub struct RunSummary {
     pub unique_id: Option<String>,
     pub suite_name: String,
     pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     pub status: String,
     pub reason: Option<String>,
     pub passed: usize,
@@ -229,8 +241,12 @@ impl Hub {
 
     pub fn board(&self) -> BoardResponse {
         let board = self.inner.lock().expect("scorecard lock");
-        let snapshot = board.snapshot.clone();
-        let runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+        let mut snapshot = board.snapshot.clone();
+        catalog::enrich_snapshot(&mut snapshot);
+        let mut runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+        for run in &mut runs {
+            catalog::enrich_run(run);
+        }
         let previous =
             find_previous_run(&runs, snapshot.run_id.as_deref(), snapshot.suite_id.as_deref());
         BoardResponse {
@@ -241,18 +257,27 @@ impl Hub {
     }
 
     pub fn runs(&self) -> Vec<RunSummary> {
-        self.inner
+        let mut runs = self
+            .inner
             .lock()
             .expect("scorecard lock")
             .store
             .list_runs(HISTORY_LIMIT)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for run in &mut runs {
+            catalog::enrich_run(run);
+        }
+        runs
     }
 
     pub fn run_detail(&self, run_id: &str) -> Option<RunDetailResponse> {
         let board = self.inner.lock().expect("scorecard lock");
-        let run = board.store.load_run(run_id).ok().flatten()?;
-        let runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+        let mut run = board.store.load_run(run_id).ok().flatten()?;
+        catalog::enrich_snapshot(&mut run);
+        let mut runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+        for item in &mut runs {
+            catalog::enrich_run(item);
+        }
         let previous = find_previous_run(&runs, run.run_id.as_deref(), run.suite_id.as_deref());
         Some(RunDetailResponse { run, previous })
     }
@@ -278,13 +303,17 @@ impl Hub {
             } else {
                 board.snapshot.clone()
             };
-            let next = apply_event_at(&base, &event, now_ms, self.engine_sha.as_deref());
+            let mut next = apply_event_at(&base, &event, now_ms, self.engine_sha.as_deref());
+            catalog::enrich_snapshot(&mut next);
             board
                 .store
                 .record(&event, &next, now_ms)
                 .map_err(|err| format!("failed to persist scorecard event: {err}"))?;
             board.snapshot = next.clone();
-            let runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+            let mut runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+            for run in &mut runs {
+                catalog::enrich_run(run);
+            }
             (next, runs)
         };
         let _ = self.tx.send(BroadcastFrame {
@@ -353,16 +382,8 @@ pub fn format_suite_name(
     unique_id: Option<&str>,
     run_id: &str,
 ) -> String {
-    let suite = suite_id.trim();
-    let tag = label.map(str::trim).filter(|value| !value.is_empty());
-    let uid = unique_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| run_id.trim());
-    match tag {
-        Some(label) => format!("{suite}-{label}-{uid}"),
-        None => format!("{suite}-{uid}"),
-    }
+    let _ = (label, unique_id, run_id);
+    catalog::suite_title(suite_id.trim())
 }
 
 pub fn validate_event(event: &ScoreEvent) -> Result<(), String> {
@@ -507,10 +528,12 @@ fn normalize_test_status(event: &ScoreEvent) -> String {
 
 fn upsert_test(board: &mut Snapshot, event: &ScoreEvent, status: &str, now_ms: u64) {
     let test_id = event.test_id.clone().unwrap_or_default();
-    let incoming_name = event.name.clone().unwrap_or_else(|| test_id.clone());
+    let incoming_name = catalog::test_title(&test_id, event.name.as_deref());
+    let incoming_description = catalog::test_description(&test_id, event.description.as_deref());
     if let Some(existing) = board.tests.iter_mut().find(|item| item.test_id == test_id) {
-        if incoming_name != test_id {
-            existing.name = incoming_name;
+        existing.name = incoming_name;
+        if incoming_description.is_some() {
+            existing.description = incoming_description;
         }
         if event.group.is_some() {
             existing.group = event.group.clone();
@@ -535,8 +558,10 @@ fn upsert_test(board: &mut Snapshot, event: &ScoreEvent, status: &str, now_ms: u
     }
     board.tests.push(TestRow {
         name: incoming_name,
+        description: incoming_description,
         test_id,
         group: event.group.clone(),
+        group_name: event.group.as_deref().map(catalog::group_title),
         status: status.into(),
         reason: event.reason.clone(),
         elapsed_ms: event.elapsed_ms,
@@ -669,6 +694,7 @@ mod tests {
             unique_id: Some(format!("id-{run_id}")),
             test_id: test_id.map(str::to_string),
             name: test_id.map(str::to_string),
+            description: None,
             group: Some("quick-greedy".into()),
             status: status.map(str::to_string),
             reason: None,
@@ -679,14 +705,33 @@ mod tests {
     }
 
     #[test]
+    fn catalog_renames_the_crash_test() {
+        assert_eq!(
+            catalog::test_title(
+                "exhausted_turn_budget_does_not_force_token_before_prefill",
+                None
+            ),
+            "Spent thinking budget does not crash the next request"
+        );
+        assert!(
+            catalog::test_description(
+                "exhausted_turn_budget_does_not_force_token_before_prefill",
+                None
+            )
+            .unwrap()
+            .contains("thinking budget")
+        );
+    }
+
+    #[test]
     fn formats_suite_name_from_parts() {
         assert_eq!(
             format_suite_name("fast-suite", Some("baseline"), Some("a8f31c"), "run-1"),
-            "fast-suite-baseline-a8f31c"
+            "Fast suite"
         );
         assert_eq!(
             format_suite_name("fast-suite", None, None, "20261223T173030Z"),
-            "fast-suite-20261223T173030Z"
+            "Fast suite"
         );
     }
 
@@ -698,7 +743,7 @@ mod tests {
         let snapshot = apply_event(&Snapshot::default(), &started);
         let snapshot = apply_event(&snapshot, &finish);
         assert_eq!(snapshot.failed, 1);
-        assert_eq!(snapshot.suite_name, "fast-suite-baseline-id-run-1");
+        assert_eq!(snapshot.suite_name, "Fast suite");
         assert_eq!(
             snapshot.tests[0].reason.as_deref(),
             Some("whitespace_indent_mismatch")
@@ -740,12 +785,12 @@ mod tests {
         let reopened = Hub::open_db(&db, Some("4791e3bd12345678".into())).unwrap();
         let board = reopened.board();
         assert_eq!(board.snapshot.run_id.as_deref(), Some("run-1"));
-        assert_eq!(board.snapshot.suite_name, "fast-suite-baseline-id-run-1");
+        assert_eq!(board.snapshot.suite_name, "Fast suite");
         assert_eq!(board.snapshot.label.as_deref(), Some("baseline"));
         assert_eq!(board.snapshot.passed, 1);
         assert_eq!(board.snapshot.engine_sha.as_deref(), Some("4791e3bd"));
         assert_eq!(board.runs.len(), 1);
-        assert_eq!(board.runs[0].suite_name, "fast-suite-baseline-id-run-1");
+        assert_eq!(board.runs[0].suite_name, "Fast suite");
         assert_eq!(board.runs[0].pass_rate_pct, Some(100.0));
     }
 
@@ -801,7 +846,7 @@ mod tests {
         let hub = Hub::open_db(&db, None).unwrap();
         let runs = hub.runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].suite_name, "fast-suite-fast-20261223T173030Z");
+        assert_eq!(runs[0].suite_name, "Fast suite");
         assert_eq!(runs[0].passed, 24);
         assert_eq!(runs[0].known_failed, 1);
     }

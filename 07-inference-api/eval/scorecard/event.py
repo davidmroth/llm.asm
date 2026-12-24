@@ -28,6 +28,7 @@ class ScoreEvent:
     unique_id: str | None = None
     test_id: str | None = None
     name: str | None = None
+    description: str | None = None
     group: str | None = None
     status: str | None = None
     reason: str | None = None
@@ -63,6 +64,7 @@ def parse_event(raw: dict[str, Any]) -> ScoreEvent:
         unique_id=None if raw.get("unique_id") is None else str(raw["unique_id"]),
         test_id=None if raw.get("test_id") is None else str(raw["test_id"]),
         name=None if raw.get("name") is None else str(raw["name"]),
+        description=None if raw.get("description") is None else str(raw["description"]),
         group=None if raw.get("group") is None else str(raw["group"]),
         status=None if status is None else str(status),
         reason=None if raw.get("reason") is None else str(raw["reason"]),

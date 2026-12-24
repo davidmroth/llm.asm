@@ -1,0 +1,239 @@
+{
+  "suites": {
+    "fast-suite": {
+      "name": "Fast suite",
+      "description": "Cheap checks first, then the quick 23 greedy edits. The full 23-edit compare runs only when asked."
+    },
+    "quick-greedy": {
+      "name": "Quick 23 greedy",
+      "description": "Twenty-three short code edits with thinking off. Each task must keep the exact file text."
+    },
+    "crash-safeguards": {
+      "name": "Crash safeguards",
+      "description": "Checks that a spent thinking budget, an early wrap-up token, or a bad grant cannot stop the worker."
+    }
+  },
+  "groups": {
+    "checks": "Cheap checks",
+    "quick-greedy": "Quick 23 greedy",
+    "full": "Full compare",
+    "crash-safeguards": "Crash safeguards",
+    "incidents": "Production incidents",
+    "variants": "Whitespace variants",
+    "heldout": "Held-out edits"
+  },
+  "tests": {
+    "unit-tests": {
+      "name": "Eval unit tests",
+      "description": "Runs the Python eval tests and the CPU prefill replay. These checks do not use the GPUs."
+    },
+    "harness-ci": {
+      "name": "Harness checks",
+      "description": "Runs the deterministic handoff, mutation, and mocked-worker checks for the edit harness."
+    },
+    "greedy-2way": {
+      "name": "Full 23-edit compare",
+      "description": "Scores the live worker and the candidate worker on the frozen 23 greedy edits, then restores production."
+    },
+    "exhausted_turn_budget_does_not_force_token_before_prefill": {
+      "name": "Spent thinking budget does not crash the next request",
+      "description": "A tool round uses up the shared thinking budget. The next request starts with no thinking left. The server must still answer, and the worker must stay up."
+    },
+    "wrap_up_tokens_wait_until_the_session_is_ready_to_write": {
+      "name": "Wrap-up waits until the prompt is fully read",
+      "description": "Thinking wrap-up tokens must wait until the worker has finished reading the prompt. Sending them earlier is the crash that produced HTTP 502."
+    },
+    "force_grant_during_prompt_reading_does_not_stop_the_worker": {
+      "name": "A bad grant does not stop the worker",
+      "description": "If a wrap-up token arrives while the prompt is still being read, the worker rejects that request and stays ready for the next one."
+    },
+    "live_exhausted_budget_next_request_stays_up": {
+      "name": "Live GPU worker survives a spent thinking budget",
+      "description": "The same spent-budget case, run against the real GPU worker. The next request must return 200, and the worker must stay loaded."
+    },
+    "quick-indent-0": {
+      "name": "Change a return value with no indent",
+      "description": "Edit a TypeScript return from 1 to 2 on a line that starts at column 0."
+    },
+    "quick-indent-3": {
+      "name": "Keep a 3-space indent",
+      "description": "Change return 1 to return 2 and keep the exact 3-space indent."
+    },
+    "quick-tabs": {
+      "name": "Keep hard-tab indent",
+      "description": "Change total += 1 to total += 2 and keep the hard tab in front of the line."
+    },
+    "quick-jsx": {
+      "name": "Change a JSX fallback label",
+      "description": "In a TSX badge, change the fallback label from Idle to Ready."
+    },
+    "quick-slice": {
+      "name": "Edit from a mid-file slice",
+      "description": "The model sees only a slice of the file, then must change query(x, 1) to query(x, 2) with 4-space indent."
+    },
+    "quick-multi-edit": {
+      "name": "Change two config values in one edit",
+      "description": "Update maxUnits and tickMs in one edit call with two replacements."
+    },
+    "quick-indent-1": {
+      "name": "Keep a 1-space indent",
+      "description": "Change return 1 to return 2 and keep the exact 1-space indent."
+    },
+    "quick-indent-4": {
+      "name": "Keep a 4-space indent",
+      "description": "Change return 1 to return 2 and keep the exact 4-space indent."
+    },
+    "quick-indent-6": {
+      "name": "Keep a 6-space indent in a nested if",
+      "description": "Change the charging bonus from 1.15 to 1.25 and keep the 6-space indent inside stepUnits."
+    },
+    "quick-indent-2-comment": {
+      "name": "Edit under a comment and blank line",
+      "description": "Change defaultPursuitSpeed from 1.1 to 1.3 and keep the 2-space indent under the comment."
+    },
+    "quick-generics": {
+      "name": "Keep generics while changing a filter",
+      "description": "Change priority >= 1 to priority >= 2 and keep the generic type text exactly."
+    },
+    "quick-blank-trailing": {
+      "name": "Keep trailing spaces on a blank line",
+      "description": "Change const a = 1 to const a = 9 and leave the spaces on the blank line below it."
+    },
+    "quick-crlf": {
+      "name": "Keep Windows line endings",
+      "description": "Change version 1.0 to 2.0 and keep CRLF line endings."
+    },
+    "quick-python": {
+      "name": "Keep 4-space Python indent",
+      "description": "Change the Python morale floor from 0.1 to 0.2 and keep 4-space indent."
+    },
+    "quick-rust": {
+      "name": "Keep Rust match indent",
+      "description": "Change the rout arm weight from 0.5 to 0.25 and keep the match-arm indent."
+    },
+    "quick-nested": {
+      "name": "Edit a nested object value",
+      "description": "Change spacing.depth from 2.0 to 2.5 inside a nested object and keep the 6-space indent."
+    },
+    "quick-rally-slice": {
+      "name": "Edit a rally timer from a slice",
+      "description": "From a mid-file slice, change the rally timer from 4.5 to 3.0 and keep the indent."
+    },
+    "quick-indent-12": {
+      "name": "Keep a 12-space indent",
+      "description": "Change return 1 to return 2 inside three nested blocks and keep the 12-space indent."
+    },
+    "quick-mixed": {
+      "name": "Edit only the mixed-indent line",
+      "description": "Change only the assignment that uses a tab plus two spaces. Leave the other flag line unchanged."
+    },
+    "quick-indent-8": {
+      "name": "Keep an 8-space indent",
+      "description": "Change return 1 to return 2 inside an if block and keep the 8-space indent."
+    },
+    "quick-morale": {
+      "name": "Change a morale threshold",
+      "description": "Change the morale cutoff from 0.35 to 0.25 and keep every other line and indent."
+    },
+    "quick-unicode": {
+      "name": "Keep generics and Unicode text",
+      "description": "Change the label from flee → rear to flee — flank and keep the generic and Unicode characters."
+    },
+    "quick-journey": {
+      "name": "Read a file, then edit it",
+      "description": "First read the file, then change speed from 3.5 to 4.2 using the exact indent from that read."
+    },
+    "var-spaces-00": {
+      "name": "Variant: no indent",
+      "description": "Change return 1 to return 2 on a line with no leading spaces."
+    },
+    "var-spaces-01": {
+      "name": "Variant: 1-space indent",
+      "description": "Change return 1 to return 2 and keep a 1-space indent."
+    },
+    "var-spaces-03": {
+      "name": "Variant: 3-space indent",
+      "description": "Change return 1 to return 2 and keep a 3-space indent."
+    },
+    "var-spaces-04": {
+      "name": "Variant: 4-space indent",
+      "description": "Change return 1 to return 2 and keep a 4-space indent."
+    },
+    "var-spaces-08": {
+      "name": "Variant: 8-space indent",
+      "description": "Change return 1 to return 2 and keep an 8-space indent."
+    },
+    "var-spaces-12": {
+      "name": "Variant: 12-space indent",
+      "description": "Change return 1 to return 2 and keep a 12-space indent."
+    },
+    "var-tabs": {
+      "name": "Variant: hard tabs",
+      "description": "Change total += 1 to total += 2 and keep hard-tab indent."
+    },
+    "var-mixed": {
+      "name": "Variant: mixed tabs and spaces",
+      "description": "Change flag = false to flag = true and keep the mixed tab-and-space indent."
+    },
+    "var-blank-trailing": {
+      "name": "Variant: trailing spaces on a blank line",
+      "description": "Change const a = 1 to const a = 9 and keep the spaces on the blank line."
+    },
+    "var-crlf": {
+      "name": "Variant: CRLF line endings",
+      "description": "Change version 1.0 to 2.0 and keep CRLF line endings."
+    },
+    "var-partial-read-slice": {
+      "name": "Variant: mid-file slice",
+      "description": "From a file slice, change query(x, 1) to query(x, 2) and keep the indent."
+    },
+    "var-generics-quotes-unicode": {
+      "name": "Variant: generics, quotes, and Unicode",
+      "description": "Change the flee label and keep generics, quotes, and Unicode characters."
+    },
+    "inc-01-indent-6to7": {
+      "name": "Incident: 6-space indent became 7",
+      "description": "Replay of a live miss where a 6-space charging line came back with 7 spaces. The bonus must become 1.25 and stay at 6 spaces."
+    },
+    "inc-02-indent-2to3": {
+      "name": "Incident: 2-space method became 3",
+      "description": "Replay of a live miss where a 2-space method came back with 3 spaces. The morale cutoff must become 0.25."
+    },
+    "inc-03-indent-2to3-after-inspect": {
+      "name": "Incident: indent broke after a file read",
+      "description": "Replay of a live miss after a mid-file read. The rally timer must become 3.0 and stay at 2-space indent."
+    },
+    "inc-04-indent-2to3-adjacent": {
+      "name": "Incident: indent broke beside a comment",
+      "description": "Replay of a live miss next to a comment and blank line. defaultPursuitSpeed must become 1.3."
+    },
+    "inc-05-indent-2to4-generics": {
+      "name": "Incident: generic method indent doubled",
+      "description": "Replay of a live miss on a generic method. The priority check must become >= 2 and keep 2-space indent."
+    },
+    "held-jsx-angles": {
+      "name": "Held-out: JSX fallback label",
+      "description": "Change a generic TSX fallback label from Idle to Ready and keep the angle-bracket markup."
+    },
+    "held-python-block": {
+      "name": "Held-out: Python morale floor",
+      "description": "Change the Python morale floor from 0.1 to 0.2 and keep 4-space indent."
+    },
+    "held-rust-match": {
+      "name": "Held-out: Rust match arm",
+      "description": "Change the rout arm weight from 0.5 to 0.25 and keep the match syntax."
+    },
+    "held-multi-edit": {
+      "name": "Held-out: two config values",
+      "description": "Change maxUnits and tickMs in one edit call."
+    },
+    "held-nested-object": {
+      "name": "Held-out: nested object depth",
+      "description": "Change spacing.depth from 2.0 to 2.5 and keep the nested indent."
+    },
+    "held-read-to-edit-journey": {
+      "name": "Held-out: read, then edit",
+      "description": "Read the file first, then change speed from 3.5 to 4.2 using that exact indent."
+    }
+  }
+}

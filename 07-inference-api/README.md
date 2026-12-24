@@ -475,5 +475,9 @@ Send 1 per greedy step, 1+K for sampling or 0 to cancel. For sampled
 decode the worker sends `0xfffffffd` and K descending (f32 logit, u32 ID)
 pairs. The API returns the zero-based selected rank before the normal reply.
 Replies: `0xffffffff` for prefill progress,
+`0xfffffffb` when the prompt is fully read and writing may begin,
+`0xfffffffa` when the current grant is illegal for this phase,
 zero for end, otherwise length plus one followed by token bytes. After the
 last permitted token send cancel before the next request.
+Forced tokens (`id | 0x80000000`) are legal only after ready-to-write.
+A grant sent in the wrong phase ends that request. The worker stays up.

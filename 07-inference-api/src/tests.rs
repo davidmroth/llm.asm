@@ -1251,6 +1251,313 @@ async fn tool_rounds_share_one_turn_thinking_budget() {
     assert_eq!(stats["exhausted"], true);
 }
 
+// Mirrors shared/cuda/worker_main.asm after the phase contract: reading
+// replies progress, the last prompt chunk replies ready-to-write, and a
+// forced token during reading is rejected without exiting the process.
+const FAKE_Q4W4_PREFILL_WORKER: &str = r#"
+import os, struct, sys
+
+PROMPT_LEN = 16
+TARGET = PROMPT_LEN - 1
+CLOSE_THINK = 248069
+CTX = 524288
+PROGRESS = 0xFFFFFFFF
+READY = 0xFFFFFFFB
+PROTOCOL_ERROR = 0xFFFFFFFA
+TOOL_CALL = (
+    b"<tool_call>\n<function=lookup>\n<parameter=key>\nfw\n</parameter>\n</function>\n</tool_call>"
+)
+
+def read_exact(n):
+    out = bytearray()
+    while len(out) < n:
+        chunk = os.read(0, n - len(out))
+        if not chunk:
+            sys.exit(0)
+        out.extend(chunk)
+    return bytes(out)
+
+def read_u32():
+    return struct.unpack("<I", read_exact(4))[0]
+
+def write_exact(data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(1, view):]
+
+def write_u32(val):
+    write_exact(struct.pack("<I", val))
+
+def emit_token(data):
+    write_u32(len(data) + 1)
+    write_exact(data)
+
+write_exact(b"Q4W4")
+write_u32(CTX)
+req = 0
+while True:
+    _limit = read_u32()
+    while True:
+        word = read_u32()
+        if word == 0:
+            break
+        if (word & 0x80000000) == 0:
+            read_exact(word)
+    req += 1
+    write_u32(PROMPT_LEN)
+    write_u32(0)
+    cursor = 0
+    closed = False
+    finished = False
+    while True:
+        grant = read_u32()
+        if grant == 0:
+            break
+        if finished:
+            write_u32(0)
+            break
+        if grant & 0x80000000:
+            if cursor < TARGET:
+                write_u32(PROTOCOL_ERROR)
+                break
+            if (grant & 0x7fffffff) == CLOSE_THINK:
+                closed = True
+                emit_token(b"</think>")
+            else:
+                emit_token(b"wrap")
+            continue
+        if cursor < TARGET:
+            cursor = TARGET
+            write_u32(READY)
+            continue
+        if req == 1:
+            if not closed:
+                emit_token(b"loop ")
+            else:
+                emit_token(TOOL_CALL)
+                finished = True
+        else:
+            emit_token(b"done")
+            finished = True
+"#;
+
+#[tokio::test]
+async fn exhausted_turn_budget_does_not_force_token_before_prefill() {
+    let command = vec![
+        std::ffi::OsString::from("/usr/bin/python3"),
+        std::ffi::OsString::from("-c"),
+        std::ffi::OsString::from(FAKE_Q4W4_PREFILL_WORKER),
+    ];
+    let backend = worker::Worker::start(command, qwen::Profile::FlashNextQ4)
+        .await
+        .expect("start fake Q4W4 worker");
+    let queue = Queue::new(1, 16_384);
+    tokio::spawn(queue.clone().run(backend));
+    let app = App {
+        queue: queue.clone(),
+        model: qwen::MODEL,
+        adapter: &qwen::Profile::FlashNextQ4,
+    };
+    let first = serde_json::from_value(json!({
+        "model": "qwen3.8-flash-next-low",
+        "conversation_id": "exhausted-turn-budget-crash",
+        "messages": [{"role": "user", "content": "Look it up."}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 16384
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app.clone()), Ok(Json(first))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let first_history = queue.history();
+    let first_row = first_history.back().unwrap();
+    assert_eq!(first_row["status"], "ok");
+    assert_eq!(first_row["calls"], 1);
+    assert_eq!(first_row["reasoning"]["budget"], 2048);
+    assert_eq!(first_row["reasoning"]["tokens"], 2048);
+    assert_eq!(first_row["reasoning"]["exhausted"], true);
+
+    let second = serde_json::from_value(json!({
+        "model": "qwen3.8-flash-next-low",
+        "conversation_id": "exhausted-turn-budget-crash",
+        "messages": [
+            {"role": "user", "content": "Look it up."},
+            {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{\"key\":\"fw\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 16384
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app), Ok(Json(second))).await;
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let second_history = queue.history();
+    let second_row = second_history.back().unwrap();
+    assert_eq!(
+        status,
+        200,
+        "round 2 failed with {status}: {} (history={second_row})",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(second_row["status"], "ok");
+}
+
+struct WrapUpPhaseBackend;
+
+impl scheduler::Backend for WrapUpPhaseBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        let mut generated = 0u32;
+        while generated < 96 {
+            assert!(
+                job.forced_token_for_phase(false, generated, true)
+                    .is_none(),
+                "wrap-up must wait until the prompt is fully read"
+            );
+            generated += 1;
+            job.record_token(b"loop ", tokio::time::Instant::now());
+            job.emit(Event::Text("loop ".into())).await;
+        }
+        assert!(
+            job.forced_token_for_phase(false, generated, true)
+                .is_none(),
+            "spent budget must not emit wrap-up during prompt reading"
+        );
+        let mut closed = false;
+        while generated < job.limit {
+            if let Some(forced) = job.forced_token_for_phase(true, generated, true) {
+                generated += 1;
+                emit_forced_thinking_token(job, forced);
+                let text = if forced == 248069 { "</think>" } else { "wrap" };
+                job.emit(Event::Text(text.into())).await;
+                if forced == 248069 {
+                    closed = true;
+                }
+                continue;
+            }
+            generated += 1;
+            if !closed {
+                job.record_token(b"loop ", tokio::time::Instant::now());
+                job.emit(Event::Text("loop ".into())).await;
+            } else {
+                let call = "<tool_call>\n<function=lookup>\n<parameter=key>\nfw\n</parameter>\n</function>\n</tool_call>";
+                job.record_token(call.as_bytes(), tokio::time::Instant::now());
+                job.emit(Event::Text(call.into())).await;
+                break;
+            }
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 0,
+            prompt: 16,
+            generated,
+            length: generated == job.limit,
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn wrap_up_tokens_wait_until_the_session_is_ready_to_write() {
+    let queue = Queue::new(1, 4096);
+    tokio::spawn(queue.clone().run(WrapUpPhaseBackend));
+    let app = App {
+        queue: queue.clone(),
+        model: qwen::MODEL,
+        adapter: &qwen::Qwen,
+    };
+    let request = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b-low",
+        "messages": [{"role": "user", "content": "Deploy the new firmware."}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 128
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app), Ok(Json(request))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let history = queue.history();
+    let stats = &history.back().unwrap()["reasoning"];
+    assert_eq!(stats["budget"], 96);
+    assert_eq!(stats["exhausted"], true);
+}
+
+async fn start_fake_q4w4_worker() -> (tokio::process::Child, tokio::net::UnixStream) {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream as Socket};
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    let (server, worker) = Socket::pair().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let mut socket = tokio::net::UnixStream::from_std(server).unwrap();
+    let process = Command::new("/usr/bin/python3")
+        .args(["-c", FAKE_Q4W4_PREFILL_WORKER])
+        .stdin(std::process::Stdio::from(OwnedFd::from(
+            worker.try_clone().unwrap(),
+        )))
+        .stdout(std::process::Stdio::from(OwnedFd::from(worker)))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut version = [0; 4];
+    socket.read_exact(&mut version).await.unwrap();
+    assert_eq!(&version, b"Q4W4");
+    let _context = socket.read_u32_le().await.unwrap();
+    (process, socket)
+}
+
+async fn write_fake_prompt(socket: &mut tokio::net::UnixStream) {
+    use tokio::io::AsyncWriteExt;
+    socket.write_u32_le(8).await.unwrap();
+    socket.write_u32_le(1 | 0x8000_0000).await.unwrap();
+    socket.write_u32_le(0).await.unwrap();
+}
+
+#[tokio::test]
+async fn force_grant_during_prompt_reading_does_not_stop_the_worker() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut process, mut socket) = start_fake_q4w4_worker().await;
+    write_fake_prompt(&mut socket).await;
+    assert_eq!(socket.read_u32_le().await.unwrap(), 16);
+    assert_eq!(socket.read_u32_le().await.unwrap(), 0);
+    socket
+        .write_u32_le(248069 | 0x8000_0000)
+        .await
+        .unwrap();
+    assert_eq!(
+        socket.read_u32_le().await.unwrap(),
+        crate::q4w4::PROTOCOL_ERROR
+    );
+    assert!(
+        process.try_wait().unwrap().is_none(),
+        "illegal grant must not exit the worker"
+    );
+
+    write_fake_prompt(&mut socket).await;
+    assert_eq!(socket.read_u32_le().await.unwrap(), 16);
+    assert_eq!(socket.read_u32_le().await.unwrap(), 0);
+    socket.write_u32_le(1).await.unwrap();
+    assert_eq!(
+        socket.read_u32_le().await.unwrap(),
+        crate::q4w4::READY_TO_WRITE
+    );
+    socket.write_u32_le(1).await.unwrap();
+    let size = socket.read_u32_le().await.unwrap();
+    assert!(size > 1 && size <= 65537);
+    let mut bytes = vec![0; (size - 1) as usize];
+    socket.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"done");
+    socket.write_u32_le(0).await.unwrap();
+    assert!(
+        process.try_wait().unwrap().is_none(),
+        "worker must stay in the request loop after a rejected grant"
+    );
+}
+
 #[test]
 fn flash_next_medium_gets_an_effort_instruction() {
     let request: model::Request = serde_json::from_value(json!({

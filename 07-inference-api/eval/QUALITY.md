@@ -865,3 +865,38 @@ The four recovered misses were `inc-01-indent-6to7`,
 `releases/thinking-limit/inference-api` and worker `4791e3bd`. Health,
 models, and ready returned 200. Port 18080 returned 000. Nothing was
 deployed.
+
+## API and engine crash safeguards, 2026-12-24
+
+The wrap-up crash had two faults. After a tool round spent the shared
+thinking budget, the API sent a forced wrap-up token before the worker
+had finished reading the next prompt. The worker treated that decode-only
+grant as fatal and exited, which produced `worker error: unexpected end
+of file` and HTTP 502.
+
+The Q4W4 contract now has two phases. While the prompt is being read,
+the API may send a normal grant or cancel. After the last prompt chunk,
+the engine replies ready-to-write `0xfffffffb`. Only then may the API
+send a decode grant or a forced token. An illegal grant replies
+`0xfffffffa`, ends that request, and leaves the worker in the request
+loop.
+
+The API worker session tracks that phase and will not send a force grant
+during prompt reading. The thinking policy still chooses wrap-up tokens
+and `</think>`, and it emits them only after the session is ready to
+write. The engine request session rejects a bad grant instead of calling
+`fail`.
+
+| Check | Result |
+|---|---|
+| `exhausted_turn_budget_does_not_force_token_before_prefill` | Passed. Round 2 with budget 0 returned 200 |
+| `force_grant_during_prompt_reading_does_not_stop_the_worker` | Passed. Early force grant returned protocol error; next request still worked |
+| `wrap_up_tokens_wait_until_the_session_is_ready_to_write` | Passed. Wrap-up stayed gated until writing |
+| Existing thinking-limit tests | Passed, including wrap-up, re-arm, and shared turn budget |
+| `cargo test --locked` | 106 passed, 1 ignored |
+
+These checks ran in Docker against a fake Q4W4 worker and the Rust
+suite. The CUDA worker source now sends ready-to-write and rejects a bad
+grant, but that binary was not rebuilt or deployed. Production stayed on
+`releases/thinking-limit/inference-api` and worker `4791e3bd`. Port 8080
+was left running.

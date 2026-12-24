@@ -11,7 +11,7 @@ from pathlib import Path
 EVAL_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(EVAL_DIR))
 
-from scorecard import ScoreEvent, default_sink
+from scorecard import ScoreEvent, default_sink, test_description, test_title
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kind", required=True)
     parser.add_argument("--test-id")
     parser.add_argument("--name")
+    parser.add_argument("--description")
     parser.add_argument("--group")
     parser.add_argument("--status")
     parser.add_argument("--reason")
@@ -43,7 +44,8 @@ def main(argv: list[str] | None = None) -> int:
             unique_id=args.unique_id,
             kind=args.kind,
             test_id=args.test_id,
-            name=args.name,
+            name=args.name or (test_title(args.test_id) if args.test_id else None),
+            description=args.description or (test_description(args.test_id) if args.test_id else None),
             group=args.group,
             status=args.status,
             reason=args.reason,

@@ -20,6 +20,8 @@ from scorecard import (
     empty_snapshot,
     format_suite_name,
     parse_event,
+    test_description,
+    test_title,
 )
 
 
@@ -103,11 +105,11 @@ class ScorecardBoardTests(unittest.TestCase):
     def test_suite_name_is_formatted_from_structured_fields(self) -> None:
         self.assertEqual(
             format_suite_name("fast-suite", "baseline", "20261223T173030Z-a1b2c3", "fallback"),
-            "fast-suite-baseline-20261223T173030Z-a1b2c3",
+            "Fast suite",
         )
         self.assertEqual(
             format_suite_name("fast-suite", None, None, "fast-20261223T173030Z"),
-            "fast-suite-fast-20261223T173030Z",
+            "Fast suite",
         )
         snapshot = apply_event(
             empty_snapshot(),
@@ -121,7 +123,7 @@ class ScorecardBoardTests(unittest.TestCase):
         )
         self.assertEqual(snapshot["label"], "chunk4791")
         self.assertEqual(snapshot["unique_id"], "a8f31c")
-        self.assertEqual(snapshot["suite_name"], "fast-suite-chunk4791-a8f31c")
+        self.assertEqual(snapshot["suite_name"], "Fast suite")
 
 
 class ScorecardSinkTests(unittest.TestCase):

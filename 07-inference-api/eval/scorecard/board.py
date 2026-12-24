@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .catalog import enrich_snapshot, suite_title, test_description, test_title
 from .event import ScoreEvent
 
 
@@ -13,12 +14,9 @@ def format_suite_name(
     unique_id: str | None,
     run_id: str | None,
 ) -> str:
-    """Build `<suite>-<label>-<unique-id>` from separate structured fields."""
-    suite = (suite_id or "").strip()
-    clean_label = (label or "").strip()
-    suffix = (unique_id or "").strip() or (run_id or "").strip()
-    parts = [part for part in (suite, clean_label, suffix) if part]
-    return "-".join(parts)
+    """Return the human suite title. Label, unique id, and run id stay separate fields."""
+    del label, unique_id, run_id
+    return suite_title(suite_id)
 
 
 def empty_snapshot() -> dict[str, Any]:
@@ -89,7 +87,7 @@ def apply_event(snapshot: dict[str, Any], event: ScoreEvent) -> dict[str, Any]:
         if event.reason is not None:
             board["reason"] = event.reason
         board["status"] = event.status or ("failed" if _count(board, "failed") else "passed")
-    return _with_counts(board)
+    return enrich_snapshot(_with_counts(board))
 
 
 def _normalize_status(event: ScoreEvent) -> str:
@@ -103,7 +101,8 @@ def _upsert_test(board: dict[str, Any], event: ScoreEvent, *, status: str) -> No
     rows = board["tests"]
     row = {
         "test_id": event.test_id,
-        "name": event.name or event.test_id,
+        "name": test_title(event.test_id, event.name),
+        "description": test_description(event.test_id, event.description),
         "group": event.group,
         "status": status,
         "reason": event.reason,
