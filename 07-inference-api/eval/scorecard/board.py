@@ -7,47 +7,96 @@ from typing import Any
 from .event import ScoreEvent
 
 
+def format_suite_name(
+    suite_id: str | None,
+    label: str | None,
+    unique_id: str | None,
+    run_id: str | None,
+) -> str:
+    """Build `<suite>-<label>-<unique-id>` from separate structured fields."""
+    suite = (suite_id or "").strip()
+    clean_label = (label or "").strip()
+    suffix = (unique_id or "").strip() or (run_id or "").strip()
+    parts = [part for part in (suite, clean_label, suffix) if part]
+    return "-".join(parts)
+
+
 def empty_snapshot() -> dict[str, Any]:
     return {
         "suite_id": None,
+        "label": None,
+        "unique_id": None,
+        "suite_name": None,
         "run_id": None,
+        "name": None,
         "status": "idle",
+        "reason": None,
         "passed": 0,
         "failed": 0,
+        "known_failed": 0,
         "running": 0,
+        "skipped": 0,
+        "total": 0,
         "tests": [],
     }
 
 
 def apply_event(snapshot: dict[str, Any], event: ScoreEvent) -> dict[str, Any]:
-    board = {
-        "suite_id": snapshot.get("suite_id"),
-        "run_id": snapshot.get("run_id"),
-        "status": snapshot.get("status") or "idle",
-        "tests": [dict(row) for row in snapshot.get("tests") or []],
-    }
+    reset = event.kind == "suite_started" or (
+        snapshot.get("run_id") not in {None, event.run_id}
+    )
+    if reset:
+        board: dict[str, Any] = {
+            "suite_id": event.suite_id,
+            "label": event.label,
+            "unique_id": event.unique_id,
+            "run_id": event.run_id,
+            "name": event.name,
+            "status": "running",
+            "reason": event.reason,
+            "total": event.expected_total or 0,
+            "tests": [],
+        }
+    else:
+        board = {
+            "suite_id": snapshot.get("suite_id") or event.suite_id,
+            "label": event.label if event.label is not None else snapshot.get("label"),
+            "unique_id": event.unique_id if event.unique_id is not None else snapshot.get("unique_id"),
+            "run_id": snapshot.get("run_id") or event.run_id,
+            "name": snapshot.get("name"),
+            "status": snapshot.get("status") or "idle",
+            "reason": snapshot.get("reason"),
+            "total": int(snapshot.get("total") or 0),
+            "tests": [dict(row) for row in snapshot.get("tests") or []],
+        }
+        if event.expected_total and event.expected_total > board["total"]:
+            board["total"] = event.expected_total
+    board["suite_name"] = format_suite_name(
+        board.get("suite_id"),
+        board.get("label"),
+        board.get("unique_id"),
+        board.get("run_id"),
+    )
+
     if event.kind == "suite_started":
-        board = {
-            "suite_id": event.suite_id,
-            "run_id": event.run_id,
-            "status": "running",
-            "tests": [],
-        }
-    elif event.run_id and board.get("run_id") not in {None, event.run_id}:
-        board = {
-            "suite_id": event.suite_id,
-            "run_id": event.run_id,
-            "status": "running",
-            "tests": [],
-        }
-    if event.kind == "test_started":
+        board["status"] = "running"
+    elif event.kind == "test_started":
         _upsert_test(board, event, status="running")
         board["status"] = "running"
     elif event.kind == "test_finished":
-        _upsert_test(board, event, status=event.status or "failed")
+        _upsert_test(board, event, status=_normalize_status(event))
     elif event.kind == "suite_finished":
+        if event.reason is not None:
+            board["reason"] = event.reason
         board["status"] = event.status or ("failed" if _count(board, "failed") else "passed")
     return _with_counts(board)
+
+
+def _normalize_status(event: ScoreEvent) -> str:
+    raw = event.status or "failed"
+    if raw == "failed" and bool((event.details or {}).get("known_miss")):
+        return "known_miss"
+    return raw
 
 
 def _upsert_test(board: dict[str, Any], event: ScoreEvent, *, status: str) -> None:
@@ -55,6 +104,7 @@ def _upsert_test(board: dict[str, Any], event: ScoreEvent, *, status: str) -> No
     row = {
         "test_id": event.test_id,
         "name": event.name or event.test_id,
+        "group": event.group,
         "status": status,
         "reason": event.reason,
         "elapsed_ms": event.elapsed_ms,
@@ -62,7 +112,14 @@ def _upsert_test(board: dict[str, Any], event: ScoreEvent, *, status: str) -> No
     }
     for index, existing in enumerate(rows):
         if existing.get("test_id") == event.test_id:
-            rows[index] = {**existing, **{key: value for key, value in row.items() if value is not None}}
+            merged = dict(existing)
+            for key, value in row.items():
+                if key == "details":
+                    if value:
+                        merged["details"] = value
+                elif value is not None:
+                    merged[key] = value
+            rows[index] = merged
             return
     rows.append(row)
 
@@ -74,5 +131,8 @@ def _count(board: dict[str, Any], status: str) -> int:
 def _with_counts(board: dict[str, Any]) -> dict[str, Any]:
     board["passed"] = _count(board, "passed")
     board["failed"] = _count(board, "failed")
+    board["known_failed"] = _count(board, "known_miss")
     board["running"] = _count(board, "running")
+    board["skipped"] = _count(board, "skipped")
+    board["total"] = max(int(board.get("total") or 0), len(board.get("tests") or []))
     return board

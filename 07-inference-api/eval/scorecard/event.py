@@ -12,7 +12,7 @@ EVENT_KINDS = (
     "test_finished",
     "suite_finished",
 )
-TEST_STATUSES = ("running", "passed", "failed", "skipped")
+TEST_STATUSES = ("running", "passed", "failed", "known_miss", "skipped")
 
 
 class ScorecardError(ValueError):
@@ -24,11 +24,15 @@ class ScoreEvent:
     suite_id: str
     run_id: str
     kind: str
+    label: str | None = None
+    unique_id: str | None = None
     test_id: str | None = None
     name: str | None = None
+    group: str | None = None
     status: str | None = None
     reason: str | None = None
     elapsed_ms: int | None = None
+    expected_total: int | None = None
     details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -50,14 +54,19 @@ def parse_event(raw: dict[str, Any]) -> ScoreEvent:
     if kind in {"test_started", "test_finished"} and not raw.get("test_id"):
         raise ScorecardError(f"{kind} needs a test_id")
     elapsed = raw.get("elapsed_ms")
+    expected_total = raw.get("expected_total")
     return ScoreEvent(
         suite_id=suite_id,
         run_id=run_id,
         kind=kind,
+        label=None if raw.get("label") is None else str(raw["label"]),
+        unique_id=None if raw.get("unique_id") is None else str(raw["unique_id"]),
         test_id=None if raw.get("test_id") is None else str(raw["test_id"]),
         name=None if raw.get("name") is None else str(raw["name"]),
+        group=None if raw.get("group") is None else str(raw["group"]),
         status=None if status is None else str(status),
         reason=None if raw.get("reason") is None else str(raw["reason"]),
         elapsed_ms=None if elapsed is None else int(elapsed),
+        expected_total=None if expected_total is None else int(expected_total),
         details=dict(raw.get("details") or {}),
     )

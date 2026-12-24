@@ -18,6 +18,7 @@ from scorecard import (
     ScorecardError,
     apply_event,
     empty_snapshot,
+    format_suite_name,
     parse_event,
 )
 
@@ -70,6 +71,57 @@ class ScorecardBoardTests(unittest.TestCase):
         )
         self.assertEqual(snapshot["run_id"], "run-2")
         self.assertEqual(snapshot["tests"], [])
+
+    def test_known_miss_is_tracked_separately_from_regressions(self) -> None:
+        snapshot = apply_event(
+            empty_snapshot(),
+            ScoreEvent(
+                suite_id="fast-suite",
+                run_id="run-1",
+                kind="suite_started",
+                expected_total=25,
+            ),
+        )
+        snapshot = apply_event(
+            snapshot,
+            ScoreEvent(
+                suite_id="fast-suite",
+                run_id="run-1",
+                kind="test_finished",
+                test_id="quick-mixed",
+                group="quick-greedy",
+                status="failed",
+                details={"known_miss": True},
+            ),
+        )
+        self.assertEqual(snapshot["failed"], 0)
+        self.assertEqual(snapshot["known_failed"], 1)
+        self.assertEqual(snapshot["total"], 25)
+        self.assertEqual(snapshot["tests"][0]["group"], "quick-greedy")
+        self.assertEqual(snapshot["tests"][0]["status"], "known_miss")
+
+    def test_suite_name_is_formatted_from_structured_fields(self) -> None:
+        self.assertEqual(
+            format_suite_name("fast-suite", "baseline", "20261223T173030Z-a1b2c3", "fallback"),
+            "fast-suite-baseline-20261223T173030Z-a1b2c3",
+        )
+        self.assertEqual(
+            format_suite_name("fast-suite", None, None, "fast-20261223T173030Z"),
+            "fast-suite-fast-20261223T173030Z",
+        )
+        snapshot = apply_event(
+            empty_snapshot(),
+            ScoreEvent(
+                suite_id="fast-suite",
+                label="chunk4791",
+                unique_id="a8f31c",
+                run_id="fast-suite-chunk4791-a8f31c",
+                kind="suite_started",
+            ),
+        )
+        self.assertEqual(snapshot["label"], "chunk4791")
+        self.assertEqual(snapshot["unique_id"], "a8f31c")
+        self.assertEqual(snapshot["suite_name"], "fast-suite-chunk4791-a8f31c")
 
 
 class ScorecardSinkTests(unittest.TestCase):

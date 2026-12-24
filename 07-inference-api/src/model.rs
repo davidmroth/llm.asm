@@ -28,6 +28,9 @@ pub trait Adapter: Sync {
     fn close_thinking_token(&self) -> Option<u32> {
         None
     }
+    fn thinking_wrap_up_tokens(&self) -> &'static [u32] {
+        &[]
+    }
     fn classify_token(&self, _bytes: &[u8]) -> TokenKind {
         TokenKind::Text
     }
@@ -130,6 +133,16 @@ impl Effort {
         }
         let reserve = (limit / 4).clamp(2, 2_048);
         cap.min(limit - reserve)
+    }
+
+    /// Hard thinking-token ceiling for one user turn, shared across tool rounds.
+    pub fn turn_budget(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 2_048,
+            Self::Medium | Self::High => 8_192,
+            Self::Xhigh => 24_576,
+        }
     }
 }
 

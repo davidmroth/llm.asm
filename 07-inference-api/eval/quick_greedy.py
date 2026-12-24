@@ -389,24 +389,71 @@ def trial_reason(trial: TrialRecord) -> str:
     diff = trial.first_diff or {}
     if diff:
         parts.append(
-            f"line {diff.get('line')}: expected {diff.get('expected')!r}, got {diff.get('actual')!r}"
+            f"line {diff.get('line')}: expected {diff.get('expected')} got {diff.get('actual')}"
         )
     elif trial.error_message:
         parts.append(trial.error_message)
     return "; ".join(parts)
 
 
-def publish_trial(sink: ScoreSink, *, suite_id: str, run_id: str, trial: TrialRecord, started: bool) -> None:
+def trial_details(trial: TrialRecord, *, group: str | None, known_miss: bool) -> dict[str, Any]:
+    details: dict[str, Any] = {
+        "failure_class": trial.failure_class.value,
+        "attempts": trial.attempts,
+        "first_attempt_exact": trial.first_attempt_exact,
+        "completion_tokens": trial.completion_tokens,
+        "prompt_tokens": trial.prompt_tokens,
+        "cached_tokens": trial.cached_tokens,
+        "known_miss": known_miss,
+    }
+    if group:
+        details["group"] = group
+    diff = trial.first_diff or {}
+    if diff:
+        details["diff"] = {
+            "line": diff.get("line"),
+            "expected": diff.get("expected"),
+            "actual": diff.get("actual"),
+        }
+    elif trial.error_message and not trial.exact_pass:
+        details["error"] = trial.error_message
+    return details
+
+
+def publish_trial(
+    sink: ScoreSink,
+    *,
+    suite_id: str,
+    run_id: str,
+    label: str | None = None,
+    unique_id: str | None = None,
+    group: str | None = None,
+    known_miss: bool = False,
+    trial: TrialRecord,
+    started: bool,
+) -> None:
+    if started:
+        status = "running"
+    elif trial.exact_pass:
+        status = "passed"
+    elif known_miss:
+        status = "known_miss"
+    else:
+        status = "failed"
     sink.publish(
         ScoreEvent(
             suite_id=suite_id,
             run_id=run_id,
+            label=label,
+            unique_id=unique_id,
             kind="test_started" if started else "test_finished",
             test_id=trial.task_id,
             name=trial.task_id,
-            status="running" if started else ("passed" if trial.exact_pass else "failed"),
+            group=group,
+            status=status,
             reason=None if started else trial_reason(trial),
             elapsed_ms=None if started else int(trial.latency_ms),
+            details={} if started else trial_details(trial, group=group, known_miss=known_miss),
         )
     )
 
@@ -439,11 +486,19 @@ def run_quick_score(
     chat_fn: ChatFn | None = None,
     oracle_fn: OracleFn | None = None,
     sink: ScoreSink | None = None,
+    scorecard_suite_id: str = "quick-greedy",
+    scorecard_run_id: str | None = None,
+    scorecard_label: str | None = None,
+    scorecard_unique_id: str | None = None,
+    scorecard_group: str = "quick-greedy",
+    emit_suite_events: bool = True,
+    expected_total: int | None = None,
 ) -> dict[str, Any]:
     manifest = load_quick_manifest(eval_dir)
     tasks = load_quick_tasks(eval_dir, verify_hashes=True)
     baseline = load_baseline(eval_dir)
     required_exact = [str(item) for item in baseline.get("required_exact") or []]
+    known_misses = {str(item) for item in baseline.get("known_misses") or []}
     budgets = manifest["budgets"]
     regime_cfg = manifest["regime"]
     regime = Regime(
@@ -483,14 +538,19 @@ def run_quick_score(
     )
 
     publisher = sink or default_sink()
-    publisher.publish(
-        ScoreEvent(
-            suite_id="quick-greedy",
-            run_id=store.run_id,
-            kind="suite_started",
-            name="Quick 23 greedy",
+    event_run_id = scorecard_run_id or store.run_id
+    if emit_suite_events:
+        publisher.publish(
+            ScoreEvent(
+                suite_id=scorecard_suite_id,
+                run_id=event_run_id,
+                label=scorecard_label,
+                unique_id=scorecard_unique_id or store.run_id,
+                kind="suite_started",
+                name="Quick 23 greedy",
+                expected_total=expected_total or len(tasks),
+            )
         )
-    )
     trials: list[TrialRecord] = []
     stopped_early = False
     deadline = time.monotonic() + int(budgets["total_wall_clock_s"])
@@ -500,11 +560,14 @@ def run_quick_score(
             break
         publisher.publish(
             ScoreEvent(
-                suite_id="quick-greedy",
-                run_id=store.run_id,
+                suite_id=scorecard_suite_id,
+                run_id=event_run_id,
+                label=scorecard_label,
+                unique_id=scorecard_unique_id or store.run_id,
                 kind="test_started",
                 test_id=task.id,
                 name=task.id,
+                group=scorecard_group,
                 status="running",
             )
         )
@@ -527,7 +590,18 @@ def run_quick_score(
         )
         store.append_trial(trial)
         trials.append(trial)
-        publish_trial(publisher, suite_id="quick-greedy", run_id=store.run_id, trial=trial, started=False)
+        is_known_miss = (not trial.exact_pass) and (trial.task_id in known_misses)
+        publish_trial(
+            publisher,
+            suite_id=scorecard_suite_id,
+            run_id=event_run_id,
+            label=scorecard_label,
+            unique_id=scorecard_unique_id or store.run_id,
+            group=scorecard_group,
+            known_miss=is_known_miss,
+            trial=trial,
+            started=False,
+        )
         if should_stop_after(trial, fail_fast=fail_fast, required_exact=required_exact):
             stopped_early = True
             break
@@ -559,16 +633,19 @@ def run_quick_score(
         "table": format_trial_table(trials),
     }
     store.write_outcome(outcome, summary, details)
-    publisher.publish(
-        ScoreEvent(
-            suite_id="quick-greedy",
-            run_id=store.run_id,
-            kind="suite_finished",
-            status="failed" if failures else "passed",
-            reason="; ".join(failures) if failures else summary,
-            elapsed_ms=int(elapsed * 1000),
+    if emit_suite_events:
+        publisher.publish(
+            ScoreEvent(
+                suite_id=scorecard_suite_id,
+                run_id=event_run_id,
+                label=scorecard_label,
+                unique_id=scorecard_unique_id or store.run_id,
+                kind="suite_finished",
+                status="failed" if failures else "passed",
+                reason="; ".join(failures) if failures else summary,
+                elapsed_ms=int(elapsed * 1000),
+            )
         )
-    )
     return {
         "run_id": store.run_id,
         "run_dir": str(store.run_dir),
@@ -590,6 +667,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-fail-fast", action="store_false", dest="fail_fast")
     parser.add_argument("--record-baseline", action="store_true")
     parser.add_argument("--oracle-mode", choices=("auto", "docker", "node"), default="auto")
+    parser.add_argument("--suite-id", default="quick-greedy")
+    parser.add_argument("--run-id")
+    parser.add_argument("--label")
+    parser.add_argument("--unique-id")
+    parser.add_argument("--group", default="quick-greedy")
+    parser.add_argument("--no-suite-events", action="store_true")
+    parser.add_argument("--expected-total", type=int)
     return parser
 
 
@@ -605,6 +689,13 @@ def main(argv: list[str] | None = None) -> int:
             fail_fast=fail_fast,
             record_baseline=args.record_baseline,
             oracle_mode=args.oracle_mode,
+            scorecard_suite_id=args.suite_id,
+            scorecard_run_id=args.run_id,
+            scorecard_label=args.label,
+            scorecard_unique_id=args.unique_id,
+            scorecard_group=args.group,
+            emit_suite_events=not args.no_suite_events,
+            expected_total=args.expected_total,
         )
     except (QuickGreedyError, EvalConfigError) as exc:
         print(str(exc), file=sys.stderr)

@@ -20,14 +20,36 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn for_db(db_path: &Path) -> Self {
+        let scorecard = scorecard::Hub::open_db(db_path, None)
+            .inspect_err(|err| eprintln!("Scorecard persistence unavailable: {err}"))
+            .unwrap_or_default();
+        Self {
+            engine: None,
+            monitor: None,
+            scorecard,
+        }
+    }
+
     pub fn for_worker(worker: &Path, devices: usize) -> Self {
+        Self::for_worker_with_db(worker, devices, None)
+    }
+
+    pub fn for_worker_with_db(worker: &Path, devices: usize, db_path: Option<&Path>) -> Self {
         let engine = engine::Engine::identify(worker)
             .inspect_err(|err| eprintln!("Worker identity unavailable: {err}"))
             .ok();
+        let engine_sha = engine.as_ref().map(|item| item.sha256().to_owned());
+        let scorecard = match db_path {
+            Some(path) => scorecard::Hub::open_db(path, engine_sha)
+                .inspect_err(|err| eprintln!("Scorecard persistence unavailable: {err}"))
+                .unwrap_or_default(),
+            None => scorecard::Hub::default(),
+        };
         Self {
             engine,
             monitor: Some(gpu::Monitor::new(devices)),
-            scorecard: scorecard::Hub::default(),
+            scorecard,
         }
     }
 

@@ -240,6 +240,15 @@ impl Adapter for Profile {
         Some(248069)
     }
 
+    fn thinking_wrap_up_tokens(&self) -> &'static [u32] {
+        // Official Qwen wrap-up, tokenized with the Flash Next / Qwen4 vocab:
+        // "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now."
+        &[
+            271, 79939, 279, 6973, 854, 539, 279, 1156, 11, 353, 599, 310, 2873, 279, 6093, 3018,
+            383, 279, 7047, 5774, 1381, 13,
+        ]
+    }
+
     fn classify_token(&self, bytes: &[u8]) -> TokenKind {
         match bytes {
             b"<think>" => TokenKind::ThinkStart,
@@ -299,6 +308,9 @@ impl Adapter for Profile {
             }
             let instruction = match effort {
                 Effort::Off if flash => "",
+                Effort::Medium if flash => {
+                    "Reasoning effort is set to medium. Think through the task, then answer or call a tool without unnecessary extra steps."
+                }
                 Effort::Medium => "",
                 Effort::Low if flash => {
                     "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."

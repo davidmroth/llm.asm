@@ -402,6 +402,7 @@ async fn openapi() -> Json<Value> {
         "/dashboard/model/data",
         "/dashboard/scorecard",
         "/dashboard/scorecard/data",
+        "/dashboard/scorecard/runs",
         "/dashboard/metrics",
         "/openapi.json",
     ] {
@@ -469,6 +470,8 @@ fn dashboard_routes(runtime: dashboard::Runtime) -> Router<App> {
         }))
         .route("/scorecard", get(dashboard::scorecard::page))
         .route("/scorecard/data", get(dashboard::scorecard::data))
+        .route("/scorecard/runs", get(dashboard::scorecard::runs))
+        .route("/scorecard/runs/{run_id}", get(dashboard::scorecard::run_by_id))
         .route("/scorecard/events", post(dashboard::scorecard::ingest))
         .route("/scorecard/ws", get(dashboard::scorecard::ws))
         .route("/scorecard.css", get(|| async {
@@ -535,11 +538,12 @@ async fn main() -> io::Result<()> {
     };
     let db = env::var_os("DASHBOARD_DB").unwrap_or_else(|| default_db.into());
     let batch = batch::BatchConfig::from_env().map_err(io::Error::other)?;
+    let db_path = std::path::Path::new(&db);
     let queue = Queue::open_with_max_batch(
         setting("QUEUE_CAPACITY", 256)?,
         setting("QUEUE_BYTES", 4 * 1024 * 1024 * 1024)?,
         batch.max_batch,
-        std::path::Path::new(&db),
+        db_path,
     )?;
     let port =
         u16::try_from(setting("PORT", 8080)?).map_err(|_| io::Error::other("invalid PORT"))?;
@@ -574,7 +578,7 @@ async fn main() -> io::Result<()> {
             } else {
                 tokio::spawn(queue.clone().run(worker::Mock(delay)));
             }
-            ("mock", &model::PlainText, dashboard::Runtime::default())
+            ("mock", &model::PlainText, dashboard::Runtime::for_db(db_path))
         }
         [worker, _, _] => {
             if batch.max_batch > 1 {
@@ -582,7 +586,7 @@ async fn main() -> io::Result<()> {
                     "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
                 ));
             }
-            let runtime = dashboard::Runtime::for_worker(worker.as_ref(), 1);
+            let runtime = dashboard::Runtime::for_worker_with_db(worker.as_ref(), 1, Some(db_path));
             let backend = worker::Worker::start(args, qwen::Qwen).await?;
             tokio::spawn(queue.clone().run(backend));
             (qwen::MODEL, &qwen::Qwen, runtime)
@@ -604,7 +608,7 @@ async fn main() -> io::Result<()> {
             (
                 "qwen3.8-flash-next",
                 profile,
-                dashboard::Runtime::for_worker(worker.as_ref(), 2),
+                dashboard::Runtime::for_worker_with_db(worker.as_ref(), 2, Some(db_path)),
             )
         }
         [worker, model, ple, flag] if flag == "--dual-gpu" => {
@@ -619,7 +623,7 @@ async fn main() -> io::Result<()> {
             (
                 "qwen3.8-flash-next",
                 &qwen::Profile::FlashNextQ4,
-                dashboard::Runtime::for_worker(worker.as_ref(), 2),
+                dashboard::Runtime::for_worker_with_db(worker.as_ref(), 2, Some(db_path)),
             )
         }
         _ => {

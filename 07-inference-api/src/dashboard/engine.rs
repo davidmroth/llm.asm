@@ -37,6 +37,10 @@ impl Engine {
         };
         Ok(Self { sha256, release })
     }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
 }
 
 fn read_release(worker: &Path, sha256: &str) -> io::Result<Release> {

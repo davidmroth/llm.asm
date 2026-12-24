@@ -43,6 +43,7 @@ pub enum ServiceCode {
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeCode {
     Ok,
+    CapHit,
     Cancelled,
     Interrupted,
     Error,
@@ -195,7 +196,7 @@ impl Filter {
             Self::Hits => s.cached > 0,
             Self::Cold => s.cached == 0,
             Self::Tools => s.calls > 0,
-            Self::Issues => s.status != "ok",
+            Self::Issues => s.status != "ok" || s.exhausted,
         }
     }
 }
@@ -234,6 +235,7 @@ struct Sample {
     prefill_us: u64,
     decode_us: u64,
     decode_tokens: u64,
+    exhausted: bool,
 }
 
 impl Sample {
@@ -252,6 +254,7 @@ impl Sample {
             prefill_us: u64_at(v, "prefill_us"),
             decode_us: u64_at(v, "decode_us"),
             decode_tokens: u64_at(v, "decode_tokens"),
+            exhausted: v["reasoning"]["exhausted"].as_bool().unwrap_or(false),
         }
     }
 
@@ -399,8 +402,14 @@ fn classify_banner(ready: bool, busy: bool, active: Option<u64>) -> ServiceBanne
     }
 }
 
-fn classify_outcome(status: &str) -> OutcomeBadge {
+fn classify_outcome(status: &str, exhausted: bool) -> OutcomeBadge {
     match status {
+        "ok" if exhausted => OutcomeBadge {
+            code: OutcomeCode::CapHit,
+            icon: "warning",
+            tone: Tone::Warning,
+            label: "Cap hit",
+        },
         "ok" => OutcomeBadge {
             code: OutcomeCode::Ok,
             icon: "ok",
@@ -994,7 +1003,7 @@ fn build_request_row(
     (ttft_med, ttft_count): (Option<f64>, usize),
     (gen_med, gen_count, gen_peak): (Option<f64>, usize, Option<f64>),
 ) -> RequestRowView {
-    let outcome = classify_outcome(&s.status);
+    let outcome = classify_outcome(&s.status, s.exhausted);
     let reuse_pct = s.reuse_pct();
     let total_tok = s.prompt + s.generated;
     let (context_pct, context_kind) = match context_limit {

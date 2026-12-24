@@ -1,6 +1,6 @@
 use crate::model::TokenKind;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -31,6 +31,9 @@ pub struct Job {
     conversation_id: Option<String>,
     thinking: Option<bool>,
     close_thinking_token: Option<u32>,
+    force_armed: bool,
+    forcing: bool,
+    forced_tokens: VecDeque<u32>,
     had_reasoning: bool,
     answered: bool,
     pub anchor_reports: Vec<crate::anchors::Report>,
@@ -291,10 +294,16 @@ impl Job {
             }
             TokenKind::ThinkStart => {
                 t.thinking_since.get_or_insert(now);
+                if self.forced_tokens.is_empty() {
+                    self.force_armed = self.close_thinking_token.is_some();
+                    self.forcing = false;
+                }
             }
             _ if active => {
                 t.thinking_since.get_or_insert(now);
-                t.reasoning_tokens += 1;
+                if !self.forcing {
+                    t.reasoning_tokens += 1;
+                }
             }
             _ => {
                 t.output_tokens += 1;
@@ -303,18 +312,31 @@ impl Job {
         kind
     }
     pub fn forced_token(&mut self, generated: u32, utf8_complete: bool) -> Option<u32> {
+        if let Some(token) = self.forced_tokens.pop_front() {
+            return Some(token);
+        }
         if self.thinking != Some(true)
+            || !self.force_armed
             || self.telemetry.reasoning_tokens < self.telemetry.budget
             || generated >= self.limit
         {
             return None;
         }
-        if !utf8_complete && generated + 2 < self.limit {
+        let wrap_up = self.adapter.thinking_wrap_up_tokens();
+        let close_cost = 1 + wrap_up.len() as u32;
+        if !utf8_complete && generated + close_cost < self.limit {
             return None;
         }
-        let token = self.close_thinking_token.take()?;
+        let close = self.close_thinking_token?;
+        self.force_armed = false;
+        self.forcing = true;
         self.telemetry.exhausted = true;
-        Some(token)
+        let remaining = self.limit.saturating_sub(generated);
+        if remaining > wrap_up.len() as u32 {
+            self.forced_tokens.extend(wrap_up.iter().copied());
+        }
+        self.forced_tokens.push_back(close);
+        self.forced_tokens.pop_front()
     }
     pub fn timings(&mut self, prefill: Duration, decode: Duration, decode_tokens: u32) {
         self.telemetry.prefill_us += prefill.as_micros() as u64;
@@ -370,6 +392,7 @@ impl Job {
                 TokenKind::ThinkEnd => {
                     *active = false;
                     self.had_reasoning = true;
+                    self.forcing = false;
                     return true;
                 }
                 TokenKind::ToolCallStart if *active && tools_enabled => {
@@ -645,6 +668,7 @@ impl State {
 pub struct Queue {
     state: Mutex<State>,
     reports: Mutex<crate::moe::Reports>,
+    turns: Mutex<HashMap<String, u32>>,
     wake: Notify,
     pub ready: AtomicBool,
     capacity: usize,
@@ -715,6 +739,7 @@ impl Queue {
         Arc::new(Self {
             state: Mutex::default(),
             reports: Mutex::default(),
+            turns: Mutex::default(),
             wake: Notify::new(),
             ready: AtomicBool::new(true),
             capacity,
@@ -772,7 +797,19 @@ impl Queue {
             queued_at_s,
             cancelled: Arc::default(),
         };
-        let budget = thinking.map_or(0, |effort| effort.reasoning_budget(limit));
+        let mut budget = thinking.map_or(0, |effort| effort.reasoning_budget(limit));
+        if let (Some(id), Some(effort)) = (conversation_id.as_ref(), thinking)
+            && effort != crate::model::Effort::Off
+        {
+            let spent = self
+                .turns
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .unwrap_or(0);
+            budget = budget.min(effort.turn_budget().saturating_sub(spent));
+        }
         let close_thinking_token = thinking
             .filter(|&effort| effort != crate::model::Effort::Off && limit >= 3)
             .and_then(|_| adapter.close_thinking_token());
@@ -793,6 +830,9 @@ impl Queue {
             conversation_id,
             thinking: thinking.map(|e| e != crate::model::Effort::Off),
             close_thinking_token,
+            force_armed: close_thinking_token.is_some(),
+            forcing: false,
+            forced_tokens: VecDeque::new(),
             had_reasoning: false,
             answered: false,
             telemetry: Telemetry {
@@ -929,6 +969,22 @@ impl Queue {
         self.reports.lock().unwrap().latest.clone()
     }
 
+    fn record_turn_thinking(&self, job: &Job) {
+        let Some(id) = job.conversation_id.as_ref() else {
+            return;
+        };
+        let mut turns = self.turns.lock().unwrap();
+        let thinking_on = job
+            .telemetry
+            .effort
+            .is_some_and(|effort| effort != crate::model::Effort::Off);
+        if thinking_on && job.telemetry.calls > 0 {
+            *turns.entry(id.clone()).or_insert(0) += job.telemetry.reasoning_tokens;
+        } else {
+            turns.remove(id);
+        }
+    }
+
     fn persist_model_account(&self) {
         let document = self.reports.lock().unwrap().document();
         let state = self.state.lock().unwrap();
@@ -941,6 +997,7 @@ impl Queue {
     }
 
     fn record_completion(&self, mut job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
+        self.record_turn_thinking(&job);
         let t = &job.telemetry;
         if result.is_ok() && t.complete && !t.failed {
             self.reports.lock().unwrap().publish(

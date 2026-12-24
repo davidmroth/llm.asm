@@ -228,6 +228,58 @@ class QuickScoreTests(unittest.TestCase):
         self.assertTrue(result["details"]["stopped_early"])
         self.assertEqual(tasks[0].id, "quick-indent-0")
 
+    def test_score_joins_outer_suite_without_emitting_suite_boundaries(self) -> None:
+        def chat(_endpoint: str, _payload: dict, _timeout: int) -> tuple[dict, str | None]:
+            arguments = {"path": "src/quick/s0.ts", "edits": [{"oldText": "return 1;", "newText": "return 9;"}]}
+            return (
+                {
+                    "choices": [{"message": {"tool_calls": [{"id": "call_1", "function": {"name": "edit", "arguments": json.dumps(arguments)}}]}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 8},
+                },
+                "req-1",
+            )
+
+        def oracle(request: dict, **_kwargs) -> OracleResult:
+            content = request["initial_content"]
+            parsed = json.loads(request["calls"][0]["raw_arguments"])
+            for edit in parsed["edits"]:
+                content = content.replace(edit["oldText"], edit["newText"], 1)
+            return OracleResult(True, "edit", False, None, content, "ok")
+
+        sink = MemorySink()
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_copy = Path(tmp) / "eval"
+            (eval_copy / "fixtures").mkdir(parents=True)
+            (eval_copy / "quick_manifest.json").write_text((EVAL_DIR / "quick_manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+            for name in ("quick.json", "quick_hashes.json"):
+                (eval_copy / "fixtures" / name).write_text((EVAL_DIR / "fixtures" / name).read_text(encoding="utf-8"), encoding="utf-8")
+            (eval_copy / "fixtures" / "quick_baseline.json").write_text(
+                json.dumps({"required_exact": ["quick-indent-0"], "known_misses": []}),
+                encoding="utf-8",
+            )
+            run_quick_score(
+                eval_dir=eval_copy,
+                out_root=Path(tmp) / "runs",
+                target_url="http://127.0.0.1:18080",
+                fail_fast=True,
+                chat_fn=chat,
+                oracle_fn=oracle,
+                sink=sink,
+                scorecard_suite_id="fast-suite",
+                scorecard_run_id="fast-joined-1",
+                scorecard_group="quick-greedy",
+                emit_suite_events=False,
+            )
+        kinds = [event.kind for event in sink.events]
+        self.assertNotIn("suite_started", kinds)
+        self.assertNotIn("suite_finished", kinds)
+        finished = sink.events[-1]
+        self.assertEqual(finished.run_id, "fast-joined-1")
+        self.assertEqual(finished.suite_id, "fast-suite")
+        self.assertEqual(finished.group, "quick-greedy")
+        self.assertIn("diff", finished.details)
+        self.assertEqual(finished.details["attempts"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -305,6 +305,7 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
         "/dashboard/model",
         "/dashboard/scorecard",
         "/dashboard/scorecard/data",
+        "/dashboard/scorecard/runs",
         "/dashboard/scorecard.css",
         "/dashboard/scorecard.js",
         "/dashboard/metrics",
@@ -382,6 +383,14 @@ async fn scorecard_ingest_updates_the_live_snapshot() {
     assert!(snapshot.contains("quick-mixed"), "{snapshot}");
     assert!(snapshot.contains("whitespace_indent_mismatch"), "{snapshot}");
     assert!(snapshot.contains("\"failed\":1") || snapshot.contains("\"failed\": 1"), "{snapshot}");
+
+    let runs = http_get(addr, "/dashboard/scorecard/runs").await;
+    assert!(runs.contains("run-1"), "{runs}");
+    let detail = http_get(addr, "/dashboard/scorecard/runs/run-1").await;
+    assert!(detail.starts_with("HTTP/1.1 200"), "{detail}");
+    assert!(detail.contains("quick-mixed"), "{detail}");
+    let missing = http_get(addr, "/dashboard/scorecard/runs/does-not-exist").await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 
     server.abort();
 }
@@ -957,6 +966,14 @@ struct RunawayThinkingBackend {
     split_utf8: bool,
 }
 
+fn emit_forced_thinking_token(job: &mut scheduler::Job, token: u32) {
+    if token == 248069 {
+        job.record_token(b"</think>", tokio::time::Instant::now());
+    } else {
+        job.record_token(b"wrap", tokio::time::Instant::now());
+    }
+}
+
 impl scheduler::Backend for RunawayThinkingBackend {
     async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
         let mut generated = 0u32;
@@ -964,17 +981,22 @@ impl scheduler::Backend for RunawayThinkingBackend {
         let mut utf8_complete = true;
         while generated < job.limit {
             if let Some(forced) = job.forced_token(generated, utf8_complete) {
-                assert_eq!(forced, 248069);
-                assert!(!closed);
-                closed = true;
+                if forced == 248069 {
+                    assert!(!closed);
+                    closed = true;
+                } else {
+                    assert!(!closed);
+                    assert!(qwen::Qwen.thinking_wrap_up_tokens().contains(&forced));
+                }
                 generated += 1;
-                job.record_token(b"</think>", tokio::time::Instant::now());
-                job.emit(Event::Text("</think>".into())).await;
+                emit_forced_thinking_token(job, forced);
+                let text = if forced == 248069 { "</think>" } else { "wrap" };
+                job.emit(Event::Text(text.into())).await;
                 continue;
             }
             generated += 1;
             if !closed {
-                if self.split_utf8 && generated == 12 {
+                if self.split_utf8 && generated == 96 {
                     utf8_complete = false;
                     job.record_token(&[0xc3], tokio::time::Instant::now());
                     continue;
@@ -1020,13 +1042,13 @@ async fn enforced_reasoning_budget_forces_close_and_completes_tool_call() {
                 model: qwen::MODEL,
                 adapter: &qwen::Qwen,
             };
-            // max_tokens=16 => reserve=4, reasoning budget=12
+            // max_tokens=128 => reserve=32, low budget=96, enough room for wrap-up
             let request = serde_json::from_value(json!({
                 "model": "qwen4-35b-a3b-low",
                 "messages": [{"role": "user", "content": "Deploy the new firmware."}],
                 "tools": [{"type": "function", "function": {"name": "lookup"}}],
                 "stream": stream,
-                "max_tokens": 16
+                "max_tokens": 128
             }))
             .unwrap();
             let response = generate::<true>(State(app), Ok(Json(request))).await;
@@ -1041,12 +1063,233 @@ async fn enforced_reasoning_budget_forces_close_and_completes_tool_call() {
             assert_eq!(row["calls"], 1);
             let stats = &row["reasoning"];
             assert_eq!(stats["effort"], "low");
-            assert_eq!(stats["budget"], 12);
-            assert_eq!(stats["tokens"], if split_utf8 { 13 } else { 12 });
+            assert_eq!(stats["budget"], 96);
+            assert_eq!(stats["tokens"], if split_utf8 { 97 } else { 96 });
             assert_eq!(stats["output_tokens"], 1);
             assert_eq!(stats["exhausted"], true);
         }
     }
+}
+
+struct RearmThinkingBackend;
+
+impl scheduler::Backend for RearmThinkingBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        let mut generated = 0u32;
+        let mut closes = 0u32;
+        let mut reopened = false;
+        while generated < job.limit {
+            if let Some(forced) = job.forced_token(generated, true) {
+                generated += 1;
+                emit_forced_thinking_token(job, forced);
+                let text = if forced == 248069 { "</think>" } else { "wrap" };
+                job.emit(Event::Text(text.into())).await;
+                if forced == 248069 {
+                    closes += 1;
+                }
+                continue;
+            }
+            generated += 1;
+            if closes == 0 || (closes == 1 && reopened) {
+                job.record_token(b"loop ", tokio::time::Instant::now());
+                job.emit(Event::Text("loop ".into())).await;
+            } else if closes == 1 {
+                reopened = true;
+                job.record_token(b"<think>", tokio::time::Instant::now());
+                job.emit(Event::Text("<think>".into())).await;
+            } else {
+                job.record_token(b"answer", tokio::time::Instant::now());
+                job.emit(Event::Text("answer".into())).await;
+                break;
+            }
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 12,
+            prompt: 24,
+            generated,
+            length: generated == job.limit,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn thinking_budget_rearms_when_think_opens_again() {
+    let queue = Queue::new(1, 4096);
+    tokio::spawn(queue.clone().run(RearmThinkingBackend));
+    let app = App {
+        queue: queue.clone(),
+        model: qwen::MODEL,
+        adapter: &qwen::Qwen,
+    };
+    let request = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b-low",
+        "messages": [{"role": "user", "content": "Keep going."}],
+        "max_tokens": 512
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app), Ok(Json(request))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let history = queue.history();
+    let stats = &history.back().unwrap()["reasoning"];
+    assert_eq!(stats["exhausted"], true);
+    let generated = history.back().unwrap()["generated"].as_u64().unwrap();
+    let wrap_up = qwen::Qwen.thinking_wrap_up_tokens().len() as u64;
+    assert!(
+        generated > stats["budget"].as_u64().unwrap() + wrap_up + 2,
+        "re-armed thinking should force a second wrap-up, generated={generated}"
+    );
+}
+
+struct TurnBudgetBackend {
+    calls: u8,
+}
+
+impl scheduler::Backend for TurnBudgetBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        self.calls += 1;
+        let mut generated = 0u32;
+        if self.calls == 1 {
+            for _ in 0..10 {
+                generated += 1;
+                job.record_token(b"loop ", tokio::time::Instant::now());
+                job.emit(Event::Text("loop ".into())).await;
+            }
+            job.record_token(b"</think>", tokio::time::Instant::now());
+            job.emit(Event::Text("</think>".into())).await;
+            generated += 1;
+            let call = "<tool_call>\n<function=lookup>\n<parameter=key>\nfw\n</parameter>\n</function>\n</tool_call>";
+            job.record_token(call.as_bytes(), tokio::time::Instant::now());
+            job.emit(Event::Text(call.into())).await;
+            generated += 1;
+        } else {
+            let mut closed = false;
+            while generated < job.limit {
+                if let Some(forced) = job.forced_token(generated, true) {
+                    generated += 1;
+                    emit_forced_thinking_token(job, forced);
+                    let text = if forced == 248069 { "</think>" } else { "wrap" };
+                    job.emit(Event::Text(text.into())).await;
+                    if forced == 248069 {
+                        closed = true;
+                    }
+                    continue;
+                }
+                generated += 1;
+                if !closed {
+                    job.record_token(b"loop ", tokio::time::Instant::now());
+                    job.emit(Event::Text("loop ".into())).await;
+                } else {
+                    job.record_token(b"done", tokio::time::Instant::now());
+                    job.emit(Event::Text("done".into())).await;
+                    break;
+                }
+            }
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 8,
+            prompt: 16,
+            generated,
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn tool_rounds_share_one_turn_thinking_budget() {
+    let queue = Queue::new(1, 8192);
+    tokio::spawn(queue.clone().run(TurnBudgetBackend { calls: 0 }));
+    let app = App {
+        queue: queue.clone(),
+        model: qwen::MODEL,
+        adapter: &qwen::Qwen,
+    };
+    let first = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b-low",
+        "conversation_id": "turn-budget",
+        "messages": [{"role": "user", "content": "Look it up."}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 16384
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app.clone()), Ok(Json(first))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let first_history = queue.history();
+    assert_eq!(first_history.back().unwrap()["conversation_id"], "turn-budget");
+    assert_eq!(first_history.back().unwrap()["reasoning"]["budget"], 2048);
+    assert_eq!(first_history.back().unwrap()["reasoning"]["tokens"], 10);
+    assert_eq!(first_history.back().unwrap()["calls"], 1);
+
+    let second = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b-low",
+        "conversation_id": "turn-budget",
+        "messages": [
+            {"role": "user", "content": "Look it up."},
+            {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{\"key\":\"fw\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 16384
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app), Ok(Json(second))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let second_history = queue.history();
+    let stats = &second_history.back().unwrap()["reasoning"];
+    assert_eq!(stats["budget"], 2038);
+    assert_eq!(stats["exhausted"], true);
+}
+
+#[test]
+fn flash_next_medium_gets_an_effort_instruction() {
+    let request: model::Request = serde_json::from_value(json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .unwrap();
+    let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
+    assert_eq!(prepared.thinking, Some(model::Effort::Medium));
+    assert!(
+        decode_prompt_text(&prepared.input)
+            .contains("Reasoning effort is set to medium.")
+    );
+}
+
+#[tokio::test]
+async fn dashboard_marks_exhausted_thinking_as_cap_hit() {
+    let queue = Queue::new(1, 4096);
+    tokio::spawn(queue.clone().run(RunawayThinkingBackend { split_utf8: false }));
+    let app = App {
+        queue: queue.clone(),
+        model: qwen::MODEL,
+        adapter: &qwen::Qwen,
+    };
+    let request = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b-low",
+        "messages": [{"role": "user", "content": "Deploy the new firmware."}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 128
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app.clone()), Ok(Json(request))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
+    let latest = &snapshot["view"]["requests"][0];
+    assert_eq!(latest["outcome"]["code"], "cap_hit");
+    assert_eq!(latest["outcome"]["label"], "Cap hit");
+    assert_eq!(latest["is_issue"], true);
+    assert_eq!(snapshot["view"]["filter_counts"]["issues"], 1);
 }
 
 impl scheduler::Backend for ThinkingBackend {
