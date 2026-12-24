@@ -1168,28 +1168,17 @@ impl scheduler::Backend for TurnBudgetBackend {
             job.emit(Event::Text(call.into())).await;
             generated += 1;
         } else {
-            let mut closed = false;
-            while generated < job.limit {
-                if let Some(forced) = job.forced_token(generated, true) {
-                    generated += 1;
-                    emit_forced_thinking_token(job, forced);
-                    let text = if forced == 248069 { "</think>" } else { "wrap" };
-                    job.emit(Event::Text(text.into())).await;
-                    if forced == 248069 {
-                        closed = true;
-                    }
-                    continue;
-                }
+            for _ in 0..10 {
                 generated += 1;
-                if !closed {
-                    job.record_token(b"loop ", tokio::time::Instant::now());
-                    job.emit(Event::Text("loop ".into())).await;
-                } else {
-                    job.record_token(b"done", tokio::time::Instant::now());
-                    job.emit(Event::Text("done".into())).await;
-                    break;
-                }
+                job.record_token(b"loop ", tokio::time::Instant::now());
+                job.emit(Event::Text("loop ".into())).await;
             }
+            job.record_token(b"</think>", tokio::time::Instant::now());
+            job.emit(Event::Text("</think>".into())).await;
+            generated += 1;
+            job.record_token(b"done", tokio::time::Instant::now());
+            job.emit(Event::Text("done".into())).await;
+            generated += 1;
         }
         job.emit(Event::Done {
             timings: Default::default(),
@@ -1207,7 +1196,7 @@ impl scheduler::Backend for TurnBudgetBackend {
 }
 
 #[tokio::test]
-async fn tool_rounds_share_one_turn_thinking_budget() {
+async fn tool_rounds_get_a_fresh_thinking_budget() {
     let queue = Queue::new(1, 8192);
     tokio::spawn(queue.clone().run(TurnBudgetBackend { calls: 0 }));
     let app = App {
@@ -1247,14 +1236,18 @@ async fn tool_rounds_share_one_turn_thinking_budget() {
     assert_eq!(response.status().as_u16(), 200);
     let second_history = queue.history();
     let stats = &second_history.back().unwrap()["reasoning"];
-    assert_eq!(stats["budget"], 2038);
-    assert_eq!(stats["exhausted"], true);
+    assert_eq!(stats["budget"], 2048);
+    assert_eq!(stats["tokens"], 10);
+    assert_eq!(stats["exhausted"], false);
 }
 
 // Mirrors shared/cuda/worker_main.asm after the phase contract: reading
 // replies progress, the last prompt chunk replies ready-to-write, and a
 // forced token during reading is rejected without exiting the process.
-const FAKE_Q4W4_PREFILL_WORKER: &str = r#"
+macro_rules! fake_q4w4_prefill_worker {
+    ($later_round:literal) => {
+        concat!(
+            r#"
 import os, struct, sys
 
 PROMPT_LEN = 16
@@ -1337,16 +1330,39 @@ while True:
                 emit_token(TOOL_CALL)
                 finished = True
         else:
+"#,
+            $later_round
+        )
+    };
+}
+
+const FAKE_Q4W4_PREFILL_WORKER: &str = fake_q4w4_prefill_worker!(
+    r#"
             emit_token(b"done")
             finished = True
-"#;
+"#
+);
+
+// Round 2 still has thinking open after a fresh per-call budget, so this
+// worker closes thinking before answering. Otherwise "done" is reasoning
+// and the HTTP request can fail with no visible reply.
+const FAKE_Q4W4_FRESH_THINKING_WORKER: &str = fake_q4w4_prefill_worker!(
+    r#"
+            if not closed:
+                emit_token(b"</think>")
+                closed = True
+            else:
+                emit_token(b"done")
+                finished = True
+"#
+);
 
 #[tokio::test]
 async fn exhausted_turn_budget_does_not_force_token_before_prefill() {
     let command = vec![
         std::ffi::OsString::from("/usr/bin/python3"),
         std::ffi::OsString::from("-c"),
-        std::ffi::OsString::from(FAKE_Q4W4_PREFILL_WORKER),
+        std::ffi::OsString::from(FAKE_Q4W4_FRESH_THINKING_WORKER),
     ];
     let backend = worker::Worker::start(command, qwen::Profile::FlashNextQ4)
         .await
@@ -1400,6 +1416,170 @@ async fn exhausted_turn_budget_does_not_force_token_before_prefill() {
         String::from_utf8_lossy(&body)
     );
     assert_eq!(second_row["status"], "ok");
+    assert_eq!(second_row["reasoning"]["budget"], 2048);
+    assert_eq!(second_row["reasoning"]["exhausted"], false);
+}
+
+fn prompt_tokens(bytes: &[u8]) -> Vec<u32> {
+    let mut tokens = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= bytes.len() {
+        let word = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if word == 0 {
+            break;
+        }
+        if word & 0x8000_0000 != 0 {
+            tokens.push(word & 0x7fff_ffff);
+        } else {
+            pos += word as usize;
+        }
+    }
+    tokens
+}
+
+fn generation_thinking_closed(bytes: &[u8]) -> bool {
+    prompt_tokens(bytes).last() == Some(&248069)
+}
+
+#[test]
+fn spent_turn_budget_closes_open_generation_thinking() {
+    let mut request = post_tool_request(false);
+    request.enable_thinking = Some(true);
+    request.reasoning_effort = Some(model::Effort::Low);
+    for profile in [qwen::Profile::FlashNextQ4, qwen::Qwen] {
+        let mut prepared = profile.prepare(&request, true).unwrap();
+        assert!(!generation_thinking_closed(&prepared.input));
+        profile.close_generation_thinking(&mut prepared.input);
+        assert!(generation_thinking_closed(&prepared.input));
+        let before = prepared.input.clone();
+        profile.close_generation_thinking(&mut prepared.input);
+        assert_eq!(prepared.input, before);
+    }
+}
+
+#[derive(Default)]
+struct SpentRoundObservation {
+    prompt_closed: bool,
+    forced: bool,
+}
+
+struct SpentTurnBudgetBackend {
+    calls: u8,
+    observed: std::sync::Arc<std::sync::Mutex<SpentRoundObservation>>,
+}
+
+impl scheduler::Backend for SpentTurnBudgetBackend {
+    async fn generate(&mut self, job: &mut scheduler::Job) -> io::Result<()> {
+        self.calls += 1;
+        let mut generated = 0u32;
+        if self.calls == 1 {
+            while generated < job.limit {
+                if let Some(forced) = job.forced_token(generated, true) {
+                    generated += 1;
+                    emit_forced_thinking_token(job, forced);
+                    let text = if forced == 248069 { "</think>" } else { "wrap" };
+                    job.emit(Event::Text(text.into())).await;
+                    if forced == 248069 {
+                        break;
+                    }
+                    continue;
+                }
+                generated += 1;
+                job.record_token(b"loop ", tokio::time::Instant::now());
+                job.emit(Event::Text("loop ".into())).await;
+            }
+            let call = "<tool_call>\n<function=lookup>\n<parameter=key>\nfw\n</parameter>\n</function>\n</tool_call>";
+            job.record_token(call.as_bytes(), tokio::time::Instant::now());
+            job.emit(Event::Text(call.into())).await;
+            generated += 1;
+        } else {
+            {
+                let mut observed = self.observed.lock().unwrap();
+                observed.prompt_closed = generation_thinking_closed(&job.input);
+                observed.forced = job.forced_token(generated, true).is_some();
+            }
+            job.record_token(b"loop ", tokio::time::Instant::now());
+            job.emit(Event::Text("loop ".into())).await;
+            generated += 1;
+            job.record_token(b"</think>", tokio::time::Instant::now());
+            job.emit(Event::Text("</think>".into())).await;
+            generated += 1;
+            let call = "<tool_call>\n<function=lookup>\n<parameter=key>\nfw\n</parameter>\n</function>\n</tool_call>";
+            job.record_token(call.as_bytes(), tokio::time::Instant::now());
+            job.emit(Event::Text(call.into())).await;
+            generated += 1;
+        }
+        job.emit(Event::Done {
+            timings: Default::default(),
+            cached: 8,
+            prompt: 16,
+            generated,
+            length: false,
+        })
+        .await;
+        Ok(())
+    }
+    async fn recover(&mut self) -> io::Result<()> {
+        panic!("unexpected restart")
+    }
+}
+
+#[tokio::test]
+async fn capped_call_gives_the_next_round_a_fresh_thinking_budget() {
+    let queue = Queue::new(1, 8192);
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(SpentRoundObservation::default()));
+    let backend = SpentTurnBudgetBackend {
+        calls: 0,
+        observed: observed.clone(),
+    };
+    tokio::spawn(queue.clone().run(backend));
+    let app = App {
+        queue: queue.clone(),
+        model: qwen::MODEL,
+        adapter: &qwen::Profile::FlashNextQ4,
+    };
+    let first = serde_json::from_value(json!({
+        "model": "qwen3.8-flash-next-low",
+        "conversation_id": "spent-turn-budget",
+        "messages": [{"role": "user", "content": "Look it up."}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 16384
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app.clone()), Ok(Json(first))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let first_history = queue.history();
+    assert_eq!(first_history.back().unwrap()["reasoning"]["exhausted"], true);
+    assert_eq!(first_history.back().unwrap()["calls"], 1);
+
+    let second = serde_json::from_value(json!({
+        "model": "qwen3.8-flash-next-low",
+        "conversation_id": "spent-turn-budget",
+        "messages": [
+            {"role": "user", "content": "Look it up."},
+            {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{\"key\":\"fw\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "max_tokens": 16384
+    }))
+    .unwrap();
+    let response = generate::<true>(State(app), Ok(Json(second))).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.contains(r#""finish_reason":"tool_calls""#));
+    assert!(!body.contains("Considering the limited time by the user"));
+    let second_history = queue.history();
+    let stats = &second_history.back().unwrap()["reasoning"];
+    assert_eq!(stats["effort"], "low");
+    assert_eq!(stats["budget"], 2048);
+    assert_eq!(stats["tokens"], 1);
+    assert_eq!(stats["exhausted"], false);
+    let observed = observed.lock().unwrap();
+    assert!(!observed.prompt_closed, "next round must open thinking again");
+    assert!(!observed.forced, "fresh budget must not inject wrap-up");
 }
 
 struct WrapUpPhaseBackend;
@@ -1680,6 +1860,49 @@ async fn reasoning_is_separate_before_tool_parsing() {
     }
 }
 
+#[tokio::test]
+async fn chat_usage_reports_reasoning_tokens() {
+    for stream in [false, true] {
+        let queue = Queue::new(1, 4096);
+        tokio::spawn(queue.clone().run(ThinkingBackend(true, false)));
+        let app = App {
+            queue: queue.clone(),
+            model: "test",
+            adapter: &qwen::Qwen,
+        };
+        let mut body = json!({
+            "model":"test",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"lookup"}}],
+            "stream":stream,
+            "enable_thinking":true,
+            "max_tokens":3
+        });
+        if stream {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        let request = serde_json::from_value(body).unwrap();
+        let response = generate::<true>(State(app), Ok(Json(request))).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let usage = if stream {
+            let line = body
+                .lines()
+                .find(|line| line.contains("\"usage\""))
+                .expect("stream usage chunk");
+            serde_json::from_str::<Value>(line.strip_prefix("data: ").unwrap()).unwrap()["usage"]
+                .clone()
+        } else {
+            serde_json::from_slice::<Value>(&bytes).unwrap()["usage"].clone()
+        };
+        let history_tokens = queue.history().back().unwrap()["reasoning"]["tokens"].clone();
+        assert_eq!(history_tokens, 1);
+        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], history_tokens);
+        assert_eq!(usage["completion_tokens"], 3);
+    }
+}
+
 struct ImplicitCloseBackend {
     prior_reasoning: bool,
 }
@@ -1877,6 +2100,7 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
             assert_eq!(parsed["usage"]["prompt_tokens"], 20);
             assert_eq!(parsed["usage"]["prompt_tokens_details"]["cached_tokens"], 10);
             assert_eq!(parsed["usage"]["completion_tokens"], 6);
+            assert_eq!(parsed["usage"]["completion_tokens_details"]["reasoning_tokens"], 0);
             assert_eq!(parsed["usage"]["total_tokens"], 26);
         }
         assert_eq!(queue.stats()["finished"], 1);

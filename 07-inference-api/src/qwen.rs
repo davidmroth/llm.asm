@@ -201,6 +201,58 @@ impl Prompt {
     }
 }
 
+const THINK_START: u32 = 248068;
+const THINK_END: u32 = 248069;
+const NEWLINE: u32 = 198;
+
+fn special_token(word: u32) -> Option<u32> {
+    (word & 0x8000_0000 != 0).then_some(word & 0x7fff_ffff)
+}
+
+fn trailing_token(input: &[u8]) -> Option<u32> {
+    let bytes = input.get(input.len().checked_sub(4)?..)?;
+    special_token(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn pop_token(input: &mut Vec<u8>, expected: u32) -> bool {
+    if trailing_token(input) != Some(expected) {
+        return false;
+    }
+    input.truncate(input.len() - 4);
+    true
+}
+
+fn pop_terminator(input: &mut Vec<u8>) -> bool {
+    if input.len() < 4 || input[input.len() - 4..] != 0u32.to_le_bytes() {
+        return false;
+    }
+    input.truncate(input.len() - 4);
+    true
+}
+
+fn push_token(input: &mut Vec<u8>, id: u32) {
+    input.extend((id | 0x8000_0000).to_le_bytes());
+}
+
+fn close_generation_thinking(input: &mut Vec<u8>, flash: bool) {
+    let had_terminator = pop_terminator(input);
+    if flash {
+        let opened_with_newline = pop_token(input, NEWLINE);
+        if opened_with_newline && pop_token(input, THINK_START) {
+            let mut closed = Prompt::default();
+            closed.thinking(Some(""));
+            input.extend(closed.0);
+        } else if opened_with_newline {
+            push_token(input, NEWLINE);
+        }
+    } else if trailing_token(input) == Some(THINK_START) {
+        push_token(input, THINK_END);
+    }
+    if had_terminator {
+        input.extend(0u32.to_le_bytes());
+    }
+}
+
 impl Adapter for Profile {
     fn flash_next(&self) -> bool {
         !matches!(self, Self::Qwen)
@@ -247,6 +299,10 @@ impl Adapter for Profile {
             271, 79939, 279, 6973, 854, 539, 279, 1156, 11, 353, 599, 310, 2873, 279, 6093, 3018,
             383, 279, 7047, 5774, 1381, 13,
         ]
+    }
+
+    fn close_generation_thinking(&self, input: &mut Vec<u8>) {
+        close_generation_thinking(input, self.flash_next());
     }
 
     fn classify_token(&self, bytes: &[u8]) -> TokenKind {

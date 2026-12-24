@@ -1,6 +1,6 @@
 use crate::model::TokenKind;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -84,6 +84,9 @@ impl Telemetry {
             "predicted_ms": self.decode_us as f64 / 1000.0,
             "predicted_per_second": rate(self.decode_tokens, self.decode_us),
             "ttft_ms": self.first_ms,
+            "reasoning_tokens": self.reasoning_tokens,
+            "reasoning_budget": self.budget,
+            "reasoning_exhausted": self.exhausted,
         })
     }
 }
@@ -682,7 +685,6 @@ impl State {
 pub struct Queue {
     state: Mutex<State>,
     reports: Mutex<crate::moe::Reports>,
-    turns: Mutex<HashMap<String, u32>>,
     wake: Notify,
     pub ready: AtomicBool,
     capacity: usize,
@@ -753,7 +755,6 @@ impl Queue {
         Arc::new(Self {
             state: Mutex::default(),
             reports: Mutex::default(),
-            turns: Mutex::default(),
             wake: Notify::new(),
             ready: AtomicBool::new(true),
             capacity,
@@ -788,11 +789,17 @@ impl Queue {
             sampling,
             images,
             thinking,
-            input,
+            mut input,
             limit,
             tools: specs,
         } = prepared;
         let mut s = self.state.lock().unwrap();
+        let budget = thinking.map_or(0, |effort| effort.reasoning_budget(limit));
+        let thinking_enabled = thinking.is_some_and(|effort| effort != crate::model::Effort::Off);
+        let thinking_budget_spent = thinking_enabled && budget == 0;
+        if thinking_budget_spent {
+            adapter.close_generation_thinking(&mut input);
+        }
         let queued_bytes =
             input.capacity() + images.iter().map(|i| i.as_raw().capacity()).sum::<usize>();
         if s.pending.len() >= self.capacity || queued_bytes > self.memory - s.bytes {
@@ -811,19 +818,6 @@ impl Queue {
             queued_at_s,
             cancelled: Arc::default(),
         };
-        let mut budget = thinking.map_or(0, |effort| effort.reasoning_budget(limit));
-        if let (Some(id), Some(effort)) = (conversation_id.as_ref(), thinking)
-            && effort != crate::model::Effort::Off
-        {
-            let spent = self
-                .turns
-                .lock()
-                .unwrap()
-                .get(id)
-                .copied()
-                .unwrap_or(0);
-            budget = budget.min(effort.turn_budget().saturating_sub(spent));
-        }
         let close_thinking_token = thinking
             .filter(|&effort| effort != crate::model::Effort::Off && limit >= 3)
             .and_then(|_| adapter.close_thinking_token());
@@ -842,9 +836,11 @@ impl Queue {
                 previous: None,
             }),
             conversation_id,
-            thinking: thinking.map(|e| e != crate::model::Effort::Off),
+            thinking: thinking.map(|effort| {
+                effort != crate::model::Effort::Off && !thinking_budget_spent
+            }),
             close_thinking_token,
-            force_armed: close_thinking_token.is_some(),
+            force_armed: close_thinking_token.is_some() && !thinking_budget_spent,
             forcing: false,
             forced_tokens: VecDeque::new(),
             had_reasoning: false,
@@ -852,6 +848,7 @@ impl Queue {
             telemetry: Telemetry {
                 effort: thinking,
                 budget,
+                exhausted: thinking_budget_spent,
                 ..Telemetry::default()
             },
             anchor_reports: Vec::new(),
@@ -983,22 +980,6 @@ impl Queue {
         self.reports.lock().unwrap().latest.clone()
     }
 
-    fn record_turn_thinking(&self, job: &Job) {
-        let Some(id) = job.conversation_id.as_ref() else {
-            return;
-        };
-        let mut turns = self.turns.lock().unwrap();
-        let thinking_on = job
-            .telemetry
-            .effort
-            .is_some_and(|effort| effort != crate::model::Effort::Off);
-        if thinking_on && job.telemetry.calls > 0 {
-            *turns.entry(id.clone()).or_insert(0) += job.telemetry.reasoning_tokens;
-        } else {
-            turns.remove(id);
-        }
-    }
-
     fn persist_model_account(&self) {
         let document = self.reports.lock().unwrap().document();
         let state = self.state.lock().unwrap();
@@ -1011,7 +992,6 @@ impl Queue {
     }
 
     fn record_completion(&self, mut job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
-        self.record_turn_thinking(&job);
         let t = &job.telemetry;
         if result.is_ok() && t.complete && !t.failed {
             self.reports.lock().unwrap().publish(

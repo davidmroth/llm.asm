@@ -37,7 +37,7 @@
     },
     "exhausted_turn_budget_does_not_force_token_before_prefill": {
       "name": "Spent thinking budget does not crash the next request",
-      "description": "A tool round uses up the shared thinking budget. The next request starts with no thinking left. The server must still answer, and the worker must stay up."
+      "description": "A tool round uses up its own thinking budget. The next request gets a fresh budget. The server must still answer, and the worker must stay up."
     },
     "wrap_up_tokens_wait_until_the_session_is_ready_to_write": {
       "name": "Wrap-up waits until the prompt is fully read",

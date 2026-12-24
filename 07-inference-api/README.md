@@ -21,8 +21,11 @@ reserving up to 2048 tokens or one quarter of smaller limits for the answer
 when `max_tokens >= 3`), forcing Qwen's wrap-up sentence and then `</think>`
 when the cap is reached so the model can emit its answer or tool call. If the
 model opens `<think>` again after that forced close, the same budget re-arms
-and can force another wrap-up. Tool rounds that share a `conversation_id` also
-share one turn budget, so a later round cannot spend a fresh 8,192. When
+and can force another wrap-up. Each tool round gets that same per-call
+thinking budget, so the next round can think about the latest tool result.
+When a single request's own thinking budget is 0, that round starts with
+thinking closed and does not inject the wrap-up sentence. Wrap-up still fires
+if that round opens `<think>` again. When
 function tools are enabled, a `<tool_call>` control token emitted before
 `</think>` implicitly closes the thinking block and parses the tool call.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
