@@ -24,7 +24,8 @@ candidate half runs, port 8080 is down and the new worker listens on port
 
 The fail-fast loop runs the cheap checks first, then the quick 23 greedy
 edits. Thinking stays off. A read is fed back so the model can edit on
-the next turn. The live scorecard page is `/dashboard/scorecard`.
+the next turn. A missed edit is fed back with the current file text.
+The live scorecard page is `/dashboard/scorecard`.
 
 ```sh
 07-inference-api/eval/run-fast-suite.sh
@@ -33,9 +34,15 @@ the next turn. The live scorecard page is `/dashboard/scorecard`.
 
 ## Quick 23 greedy check
 
-Recorded on the live worker, 2026-12-23, thinking off, read-then-edit
-loop: **22/23 exact in 232.6 s**. The miss is `quick-mixed`
-(`whitespace_indent_mismatch`). Production stayed on port 8080.
+Recorded on the live worker, 2026-12-24, thinking off, read-then-edit
+loop: **23/23 exact in 249.9 s**. Run `quick-20261224T015159Z-85da84ad`.
+`quick-mixed` now names the assignment indented with a tab followed by
+two spaces, and asks to leave `let flag = false;` unchanged. The earlier
+prompt said only `flag = false;`, and the model edited both matching
+lines. Production stayed on port 8080.
+
+The 2026-12-23 recording was **22/23 exact in 232.6 s**. The miss was
+`quick-mixed` (`whitespace_indent_mismatch`).
 
 The split timing script is the speed check for the two-half schedule.
 It reads the same 4,096-token prompt once with the half schedule off,
@@ -824,3 +831,37 @@ had just read, and its thinking also entered the same phrase loop.
 
 The agent-loop scorer fails all three turns of that transcript and
 request 2538. The 23 edits stay in place for short exact copies.
+
+### Live 23-edit recovery, 2026-12-24, retry feedback
+
+**Passed.** Live score `run-20261224T014304Z-e5d956f8` finished
+**23/23 exact** on worker `4791e3bd` with the thinking-limit API still
+serving port 8080. Thinking stayed on. After a missed edit, the harness
+now returns the current file text, or the exact path when the file is
+unchanged. Each trial also stores the tool name, path, and arguments.
+
+The previous live score on the same worker was 19/23. Those four misses
+kept reading because a retry only said `edited file did not match
+expected bytes`. A four-task replay after the feedback change passed
+4/4, then the full live run passed 23/23. The medium thinking sentence
+was left unchanged: the traces showed stalled reads, not extra thinking.
+
+| Metric | Live 19/23 before retry feedback | Live 23/23 after |
+|---|---:|---:|
+| Run ID | `run-20261223T222633Z-78104c5f` | `run-20261224T014304Z-e5d956f8` |
+| Final exact | 19/23 | 23/23 |
+| First-attempt exact | 12/23 | 12/23 |
+| Recovered exact | 7 | 11 |
+| Functional | 20/23 | 23/23 |
+| Held-out exact | 5/6 | 6/6 |
+| Latency p50 / p95 | 14.12 s / 32.79 s | 11.65 s / 25.71 s |
+| Prompt / cached / generated tokens | 32,035 / 17,664 / 7,766 | 23,920 / 13,824 / 6,262 |
+
+The four recovered misses were `inc-01-indent-6to7`,
+`inc-04-indent-2to3-adjacent`, `var-blank-trailing`, and
+`held-read-to-edit-journey`. The older 20/23 misses
+`inc-02-indent-2to3`, `var-spaces-08`, and
+`var-generics-quotes-unicode` also passed. Production stayed on
+`releases/thinking-limit/inference-api` and worker `4791e3bd`. Health,
+models, and ready returned 200. Port 18080 returned 000. Nothing was
+deployed.

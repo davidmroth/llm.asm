@@ -1,8 +1,6 @@
 {
-  "exact_pass_count": 22,
-  "known_misses": [
-    "quick-mixed"
-  ],
+  "exact_pass_count": 23,
+  "known_misses": [],
   "required_exact": [
     "quick-indent-0",
     "quick-indent-3",
@@ -22,11 +20,12 @@
     "quick-nested",
     "quick-rally-slice",
     "quick-indent-12",
+    "quick-mixed",
     "quick-indent-8",
     "quick-morale",
     "quick-unicode",
     "quick-journey"
   ],
-  "run_id": "quick-20261223T163126Z-9086df18",
+  "run_id": "quick-20261224T015159Z-85da84ad",
   "task_count": 23
 }

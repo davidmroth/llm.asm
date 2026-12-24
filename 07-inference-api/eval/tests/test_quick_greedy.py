@@ -70,6 +70,23 @@ class QuickFixtureTests(unittest.TestCase):
         self.assertEqual(manifest["budgets"]["per_trial_timeout_s"], 20)
         self.assertEqual(manifest["budgets"]["max_tool_rounds"], 4)
 
+    def test_mixed_prompt_names_the_tab_and_two_space_assignment(self) -> None:
+        tasks = {task.id: task for task in load_quick_tasks(EVAL_DIR)}
+        mixed = tasks["quick-mixed"]
+        self.assertIn("tab followed by two spaces", mixed.prompt)
+        self.assertIn("Leave let flag = false; unchanged", mixed.prompt)
+        self.assertEqual(mixed.reference_edit["edits"][0]["oldText"], "\t  flag = false;")
+        self.assertIn("\tlet flag = false;", mixed.expected_content)
+        self.assertIn("\t  flag = true;", mixed.expected_content)
+
+    def test_baseline_requires_every_quick_task_including_mixed(self) -> None:
+        tasks = load_quick_tasks(EVAL_DIR)
+        baseline = json.loads((EVAL_DIR / "fixtures" / "quick_baseline.json").read_text(encoding="utf-8"))
+        self.assertEqual(baseline["known_misses"], [])
+        self.assertEqual(baseline["exact_pass_count"], 23)
+        self.assertEqual(set(baseline["required_exact"]), {task.id for task in tasks})
+        self.assertIn("quick-mixed", baseline["required_exact"])
+
 
 class QuickPayloadTests(unittest.TestCase):
     def test_chat_payload_disables_thinking(self) -> None:

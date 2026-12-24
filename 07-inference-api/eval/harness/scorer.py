@@ -153,6 +153,7 @@ def score_trial(
     no_tool_call: bool = False,
     http_error: bool = False,
     timed_out: bool = False,
+    tool_calls: list[dict[str, Any]] | None = None,
 ) -> TrialRecord:
     actual = oracle_result.final_content if oracle_result else None
     exact_pass = compare_exact_bytes(actual, task.expected_content) and not (
@@ -194,6 +195,7 @@ def score_trial(
         cached_tokens=cached_tokens,
         completion_tokens=completion_tokens,
         corrections=corrections,
+        tool_calls=list(tool_calls or []),
     )
 
 

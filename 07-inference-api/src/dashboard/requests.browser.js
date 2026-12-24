@@ -10,6 +10,32 @@ async (page) => {
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       `Page overflows at ${width}px`
     );
+    const onRequests = await page.getByRole('heading', {name: 'Recent requests', level: 1}).isVisible();
+    if (width >= 1280 && onRequests) {
+      await visible(page.getByRole('columnheader', {name: 'Output'}));
+      const tableFit = await page.evaluate(() => {
+        const scroller = document.querySelector('#requests-panel .scroll');
+        const output = document.querySelector('#requests-panel th:last-child');
+        if (!scroller || !output) return {ok: false, reason: 'missing table'};
+        const scrollerBox = scroller.getBoundingClientRect();
+        const outputBox = output.getBoundingClientRect();
+        const clippedHeaders = [...document.querySelectorAll('#requests-panel th')]
+          .filter(header => header.scrollWidth > header.clientWidth + 1)
+          .map(header => header.innerText.replace(/\s+/g, ' ').trim());
+        return {
+          ok: scroller.scrollWidth <= scroller.clientWidth + 1
+            && outputBox.right <= scrollerBox.right + 1
+            && outputBox.width > 0
+            && clippedHeaders.length === 0,
+          scrollWidth: scroller.scrollWidth,
+          clientWidth: scroller.clientWidth,
+          outputRight: outputBox.right,
+          scrollerRight: scrollerBox.right,
+          clippedHeaders,
+        };
+      });
+      requireState(tableFit.ok, `Request table clips Output at ${width}px: ${JSON.stringify(tableFit)}`);
+    }
   };
   const snapshot = await page.evaluate(async () => (await fetch('/dashboard/data')).json());
   requireState(snapshot.model === 'mock', 'Requires --mock');
@@ -38,7 +64,7 @@ async (page) => {
       await page.getByRole('region', {name: 'Key performance trends'}).count() === 0,
       'Health cards are still on the request page'
     );
-    for (const width of [1280, 390, 320]) await fits(width);
+    for (const width of [1440, 1280, 1200, 1100, 900, 390, 320]) await fits(width);
     await visible(page.getByRole('combobox', {name: 'Filter requests'}));
     await visible(page.getByRole('button', {name: 'Next', exact: true}));
     await follow('Inference health');
