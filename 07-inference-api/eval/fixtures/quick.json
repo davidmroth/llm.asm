@@ -248,7 +248,7 @@
       "cohort": "quick",
       "path": "src/quick/mixed.ts",
       "language": "typescript",
-      "prompt": "In src/quick/mixed.ts, change flag = false; to flag = true; preserving exact mixed tab-and-space indentation.",
+      "prompt": "In src/quick/mixed.ts, change only the assignment indented with a tab followed by two spaces, from flag = false; to flag = true;. Leave let flag = false; unchanged. Preserve the exact mixed indentation.",
       "input_content": "export function check(): boolean {\n\tlet flag = false;\n\t  flag = false;\n\treturn flag;\n}\n",
       "expected_content": "export function check(): boolean {\n\tlet flag = false;\n\t  flag = true;\n\treturn flag;\n}\n",
       "reference_edit": { "path": "src/quick/mixed.ts", "edits": [{ "oldText": "\t  flag = false;", "newText": "\t  flag = true;" }] },

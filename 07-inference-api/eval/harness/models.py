@@ -138,6 +138,7 @@ class TrialRecord:
     cached_tokens: int
     completion_tokens: int
     corrections: int = 0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -148,6 +149,7 @@ class TrialRecord:
     def from_dict(cls, raw: dict[str, Any]) -> "TrialRecord":
         copy = dict(raw)
         copy["failure_class"] = FailureClass(copy["failure_class"])
+        copy.setdefault("tool_calls", [])
         return cls(**copy)
 
 

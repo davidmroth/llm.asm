@@ -18,6 +18,8 @@ from .config import (
     load_regimes,
     load_tasks,
 )
+from .calls import oracle_call, recorded_call
+from .feedback import round_feedback
 from .handoff import run_handoff_suite
 from .models import Outcome, Regime, RunMode, Task, TrialRecord
 from .oracle import DEFAULT_PI_IMAGE, run_oracle_single
@@ -156,6 +158,7 @@ def _run_live_trial(
     timed_out = False
     attempts = 0
     prior_calls: list[dict[str, Any]] = []
+    saved_calls: list[dict[str, Any]] = []
 
     for attempt in range(1, max_recovery_attempts + 2):
         attempts = attempt
@@ -196,11 +199,8 @@ def _run_live_trial(
             last_error = "model returned no tool_calls"
             break
 
-        batch_calls = []
-        for tc in tool_calls:
-            fn = tc.get("function") or {}
-            raw_args = fn.get("arguments")
-            batch_calls.append({"name": fn.get("name", ""), "raw_arguments": raw_args if isinstance(raw_args, str) else json.dumps(raw_args)})
+        batch_calls = [oracle_call(tc) for tc in tool_calls]
+        saved_calls.extend(recorded_call(tc) for tc in tool_calls)
         prior_calls.extend(batch_calls)
         last_oracle = run_oracle_single(
             {"file_path": task.path, "initial_content": task.input_content, "calls": prior_calls},
@@ -211,10 +211,16 @@ def _run_live_trial(
         exact_now = last_oracle.final_content == task.expected_content and not last_oracle.is_error
         if attempt == 1 and exact_now:
             first_attempt_exact = True
+            last_error = None
             break
         if exact_now:
+            last_error = None
             break
-        last_error = last_oracle.error_message or "edited file did not match expected bytes"
+        last_error = round_feedback(
+            last_oracle,
+            task_path=task.path,
+            initial_content=task.input_content,
+        )
         if attempt <= max_recovery_attempts:
             messages.append(msg)
             for tc in tool_calls:
@@ -245,6 +251,7 @@ def _run_live_trial(
         no_tool_call=no_tool_call,
         http_error=http_error,
         timed_out=timed_out,
+        tool_calls=saved_calls,
     )
 
 

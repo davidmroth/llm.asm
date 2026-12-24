@@ -19,7 +19,9 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from harness.calls import oracle_call, recorded_call
 from harness.config import EvalConfigError, default_eval_dir
+from harness.feedback import round_feedback
 from harness.models import Outcome, Regime, Task, TrialRecord
 from harness.oracle import DEFAULT_PI_IMAGE, run_oracle_single
 from harness.runner import TOOL_SCHEMAS, _slice_lines
@@ -239,6 +241,7 @@ def run_quick_trial(
     timed_out = False
     attempts = 0
     prior_calls: list[dict[str, Any]] = []
+    saved_calls: list[dict[str, Any]] = []
 
     for attempt in range(1, max_tool_rounds + 1):
         attempts = attempt
@@ -275,7 +278,8 @@ def run_quick_trial(
             last_error = "model returned no tool_calls"
             break
 
-        prior_calls.extend(_tool_call_payload(call) for call in tool_calls)
+        prior_calls.extend(oracle_call(call) for call in tool_calls)
+        saved_calls.extend(recorded_call(call) for call in tool_calls)
         last_oracle = apply_tools(
             {"file_path": task.path, "initial_content": task.input_content, "calls": prior_calls},
             eval_dir=eval_dir,
@@ -289,9 +293,15 @@ def run_quick_trial(
         if exact_now:
             last_error = None
             break
-        last_error = _round_feedback(last_oracle)
+        last_error = round_feedback(
+            last_oracle,
+            task_path=task.path,
+            initial_content=task.input_content,
+        )
         if attempt < max_tool_rounds:
-            messages.extend(_tool_result_messages(message, tool_calls, last_oracle, attempt))
+            messages.extend(
+                _tool_result_messages(message, tool_calls, last_error, attempt)
+            )
 
     return score_trial(
         run_id=run_id,
@@ -311,33 +321,16 @@ def run_quick_trial(
         no_tool_call=no_tool_call,
         http_error=http_error,
         timed_out=timed_out,
+        tool_calls=saved_calls,
     )
-
-
-def _tool_call_payload(tool_call: dict[str, Any]) -> dict[str, Any]:
-    function = tool_call.get("function") or {}
-    raw_args = function.get("arguments")
-    arguments = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
-    return {"name": function.get("name", ""), "raw_arguments": arguments}
-
-
-def _round_feedback(oracle_result: Any) -> str:
-    if oracle_result is None:
-        return "edited file did not match expected bytes"
-    if oracle_result.is_error and oracle_result.error_message:
-        return oracle_result.error_message
-    if oracle_result.executed_action == "read":
-        return oracle_result.output_text or "read completed"
-    return oracle_result.error_message or "edited file did not match expected bytes"
 
 
 def _tool_result_messages(
     message: dict[str, Any],
     tool_calls: list[dict[str, Any]],
-    oracle_result: Any,
+    feedback: str,
     attempt: int,
 ) -> list[dict[str, Any]]:
-    feedback = _round_feedback(oracle_result)
     follow_up = [message]
     for call in tool_calls:
         follow_up.append(
