@@ -42,6 +42,9 @@ extern cuStreamBeginCapture_v2
 extern cuStreamEndCapture
 extern cuGraphInstantiate_v2
 extern cuGraphLaunch
+extern cuGetErrorName
+extern cuGetErrorString
+extern getenv
 
 section .rodata
 err_prefix:         db "[CUDA ERROR] ", 0
@@ -75,10 +78,40 @@ op_cuBeginCap:      db "cuStreamBeginCapture_v2", 0
 op_cuEndCap:        db "cuStreamEndCapture", 0
 op_cuGraphInst:     db "cuGraphInstantiate_v2", 0
 op_cuGraphLaunch:   db "cuGraphLaunch", 0
+op_cuGraph:         db "cuGraphLaunch", 0
+unknown_kernel:     db "unknown_kernel", 0
+err_name_sep:       db " ", 0
+err_detail_hdr:     db "[CUDA CRASH] ", 0
+err_kernel:         db " kernel=", 0
+err_grid:           db " grid=", 0
+err_block:          db " block=", 0
+err_layer:          db " layer=", 0
+err_pos:            db " pos=", 0
+err_token:          db " token=", 0
+err_kind:           db " kind=", 0
+err_ring:           db "[CUDA CRASH] recent ", 0
+err_x:              db "x", 0
+env_sync_each:      db "ASM_CUDA_SYNC_EACH", 0
+env_trace:          db "ASM_CUDA_TRACE", 0
+trace_launch:       db "[CUDA TRACE] ", 0
 
 section .bss
 align 16
 jit_err_buf:        resb 4096
+crash_err_name:     resq 1
+crash_err_text:     resq 1
+crash_last_error:   resd 1
+crash_name_count:   resd 1
+crash_ring_idx:     resd 1
+crash_layer:        resd 1
+crash_pos:          resd 1
+crash_token:        resd 1
+crash_sync_each:    resb 1
+crash_trace:        resb 1
+crash_env_loaded:   resb 1
+crash_names:        resq 256            ; 128 pairs of (CUfunction, name)
+crash_last:         resq 8              ; name, fn, gridxyz/blockx, blockyz/kind, layer/pos, token
+crash_ring:         resq 256            ; 32 entries * 8 qwords
 
 section .text
 
@@ -110,6 +143,8 @@ global cuda_stream_sync
 global cuda_graph_begin
 global cuda_graph_end_instantiate
 global cuda_graph_launch
+global cuda_note_step
+global cuda_note_layer
 
 ; ----------------------------------------------------------------------------
 ; void cuda_check_or_die(uint32 cu_result, const char *op_name)
@@ -143,6 +178,8 @@ cuda_check_or_die:
     lea     rsi, [rel err_nl]
     call    write_cstr
 
+    mov     [rel crash_last_error], ebx
+    call    crash_dump
     mov     edi, 1
     call    sys_exit_group
 .ok:
@@ -158,6 +195,7 @@ cuda_init_device:
     sub     rsp, 8              ; 16-byte align stack for PLT calls
     mov     rbx, rdi            ; rt
     mov     r12d, esi           ; ordinal
+    call    crash_load_env
 
     ; cuInit(0)
     xor     edi, edi
@@ -240,16 +278,24 @@ cuda_load_ptx_mod_raw:
 ; CUfunction cuda_get_fn_raw(CUmodule mod, const char *fn_name)
 ; ----------------------------------------------------------------------------
 cuda_get_fn_raw:
-    sub     rsp, 24
-    mov     rdx, rsi            ; fn_name
+    push    r12
+    sub     rsp, 16
+    mov     r12, rsi            ; fn_name
     mov     rsi, rdi            ; mod
+    mov     rdx, r12            ; name
     mov     rdi, rsp            ; &fn
     call    cuModuleGetFunction wrt ..plt
     mov     edi, eax
     lea     rsi, [rel op_cuModuleGetFn]
     call    cuda_check_or_die
     mov     rax, [rsp]
-    add     rsp, 24
+    mov     rdi, rax
+    mov     rsi, r12
+    push    rax
+    call    crash_register
+    pop     rax
+    add     rsp, 16
+    pop     r12
     ret
 
 ; ----------------------------------------------------------------------------
@@ -382,16 +428,24 @@ cuda_load_ptx_module:
 ; Resolves a kernel entry point from the loaded rt->module.
 ; ----------------------------------------------------------------------------
 cuda_get_function:
-    sub     rsp, 24             ; [rsp]=fn out (16B aligned)
-    mov     rdx, rsi            ; fn_name
+    push    r12
+    sub     rsp, 16             ; [rsp]=fn out
+    mov     r12, rsi            ; fn_name
     mov     rsi, [rdi + CU_RT_MODULE]
+    mov     rdx, r12            ; name
     mov     rdi, rsp            ; &fn
     call    cuModuleGetFunction wrt ..plt
     mov     edi, eax
     lea     rsi, [rel op_cuModuleGetFn]
     call    cuda_check_or_die
     mov     rax, [rsp]
-    add     rsp, 24
+    mov     rdi, rax
+    mov     rsi, r12
+    push    rax
+    call    crash_register
+    pop     rax
+    add     rsp, 16
+    pop     r12
     ret
 
 ; ----------------------------------------------------------------------------
@@ -502,8 +556,10 @@ cuda_dtoh:
 ; ----------------------------------------------------------------------------
 cuda_launch:
     push    rbx
+    push    r12
+    mov     r12, rdi            ; fn
     mov     rbx, rsi            ; cfg
-    sub     rsp, 48             ; 5 stack args (40B) + 8B align (push rbx + sub 48 -> 16B aligned)
+    sub     rsp, 56             ; 5 stack args (40B) + 16B align
 
     ; Stack args 7..11
     mov     eax, [rbx + LAUNCH_BLOCK_Z]
@@ -516,7 +572,8 @@ cuda_launch:
     mov     [rsp + 24], rax     ; kernelParams
     mov     qword [rsp + 32], 0 ; extra = NULL
 
-    ; Register args 1..6 (rdi already holds fn)
+    ; Register args 1..6
+    mov     rdi, r12
     mov     esi, [rbx + LAUNCH_GRID_X]
     mov     edx, [rbx + LAUNCH_GRID_Y]
     mov     ecx, [rbx + LAUNCH_GRID_Z]
@@ -528,7 +585,13 @@ cuda_launch:
     lea     rsi, [rel op_cuLaunchKernel]
     call    cuda_check_or_die
 
-    add     rsp, 48
+    mov     rdi, r12
+    mov     rsi, rbx
+    xor     edx, edx
+    call    crash_note_launch
+
+    add     rsp, 56
+    pop     r12
     pop     rbx
     ret
 
@@ -538,8 +601,10 @@ cuda_launch:
 ; ----------------------------------------------------------------------------
 cuda_launch_coop:
     push    rbx
+    push    r12
+    mov     r12, rdi            ; fn
     mov     rbx, rsi            ; cfg
-    sub     rsp, 48             ; 4 stack args (32B) + 16B alignment
+    sub     rsp, 56             ; 4 stack args + 16B alignment
 
     mov     eax, [rbx + LAUNCH_BLOCK_Z]
     mov     [rsp + 0], rax
@@ -550,7 +615,7 @@ cuda_launch_coop:
     mov     rax, [rbx + LAUNCH_PARAMS_PTR]
     mov     [rsp + 24], rax     ; kernelParams
 
-    ; Register args 1..6 (rdi already holds fn)
+    mov     rdi, r12
     mov     esi, [rbx + LAUNCH_GRID_X]
     mov     edx, [rbx + LAUNCH_GRID_Y]
     mov     ecx, [rbx + LAUNCH_GRID_Z]
@@ -562,7 +627,13 @@ cuda_launch_coop:
     lea     rsi, [rel op_cuLaunchCoop]
     call    cuda_check_or_die
 
-    add     rsp, 48
+    mov     rdi, r12
+    mov     rsi, rbx
+    mov     edx, 1
+    call    crash_note_launch
+
+    add     rsp, 56
+    pop     r12
     pop     rbx
     ret
 
@@ -677,5 +748,414 @@ cuda_graph_launch:
     mov     edi, eax
     lea     rsi, [rel op_cuGraphLaunch]
     call    cuda_check_or_die
+    xor     edi, edi
+    xor     esi, esi
+    mov     edx, 2
+    call    crash_note_launch
     add     rsp, 8
     ret
+
+; ----------------------------------------------------------------------------
+; Crash breadcrumbs. CUDA 719 is reported at the next synchronize, so the dump
+; keeps the last kernel launch, decode position, and a short launch ring.
+; ----------------------------------------------------------------------------
+crash_load_env:
+    cmp     byte [rel crash_env_loaded], 0
+    jne     .done
+    mov     byte [rel crash_env_loaded], 1
+    sub     rsp, 8
+    lea     rdi, [rel env_sync_each]
+    call    getenv wrt ..plt
+    test    rax, rax
+    jz      .trace
+    cmp     byte [rax], '1'
+    jne     .trace
+    mov     byte [rel crash_sync_each], 1
+.trace:
+    lea     rdi, [rel env_trace]
+    call    getenv wrt ..plt
+    test    rax, rax
+    jz      .out
+    cmp     byte [rax], '1'
+    jne     .out
+    mov     byte [rel crash_trace], 1
+.out:
+    add     rsp, 8
+.done:
+    ret
+
+crash_register:
+    ; rdi=CUfunction, rsi=name
+    mov     eax, [rel crash_name_count]
+    cmp     eax, 128
+    jae     .done
+    mov     ecx, eax
+    shl     rcx, 4
+    lea     rdx, [rel crash_names]
+    mov     [rdx + rcx], rdi
+    mov     [rdx + rcx + 8], rsi
+    inc     dword [rel crash_name_count]
+.done:
+    ret
+
+crash_lookup:
+    ; rdi=CUfunction -> rax=name
+    xor     ecx, ecx
+.lp:
+    cmp     ecx, [rel crash_name_count]
+    jae     .miss
+    mov     eax, ecx
+    shl     rax, 4
+    lea     rdx, [rel crash_names]
+    cmp     [rdx + rax], rdi
+    je      .hit
+    inc     ecx
+    jmp     .lp
+.hit:
+    mov     rax, [rdx + rax + 8]
+    ret
+.miss:
+    lea     rax, [rel unknown_kernel]
+    ret
+
+cuda_note_step:
+    ; edi=token_id, esi=pos
+    mov     [rel crash_token], edi
+    mov     [rel crash_pos], esi
+    ret
+
+cuda_note_layer:
+    ; edi=layer
+    mov     [rel crash_layer], edi
+    ret
+
+crash_note_launch:
+    ; rdi=fn, rsi=cfg, edx=kind
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     ebx, edx
+    cmp     ebx, 2
+    je      .graph
+    mov     rdi, r12
+    call    crash_lookup
+    jmp     .named
+.graph:
+    lea     rax, [rel op_cuGraph]
+.named:
+    lea     rdx, [rel crash_last]
+    mov     [rdx], rax
+    mov     [rdx + 8], r12
+    test    r13, r13
+    jz      .nogeom
+    mov     ecx, [r13 + LAUNCH_GRID_X]
+    mov     [rdx + 16], ecx
+    mov     ecx, [r13 + LAUNCH_GRID_Y]
+    mov     [rdx + 20], ecx
+    mov     ecx, [r13 + LAUNCH_GRID_Z]
+    mov     [rdx + 24], ecx
+    mov     ecx, [r13 + LAUNCH_BLOCK_X]
+    mov     [rdx + 28], ecx
+    mov     ecx, [r13 + LAUNCH_BLOCK_Y]
+    mov     [rdx + 32], ecx
+    mov     ecx, [r13 + LAUNCH_BLOCK_Z]
+    mov     [rdx + 36], ecx
+    jmp     .store
+.nogeom:
+    xor     ecx, ecx
+    mov     [rdx + 16], rcx
+    mov     [rdx + 24], rcx
+    mov     [rdx + 32], ecx
+.store:
+    mov     [rdx + 40], ebx
+    mov     ecx, [rel crash_layer]
+    mov     [rdx + 44], ecx
+    mov     ecx, [rel crash_pos]
+    mov     [rdx + 48], ecx
+    mov     ecx, [rel crash_token]
+    mov     [rdx + 52], ecx
+
+    mov     eax, [rel crash_ring_idx]
+    and     eax, 31
+    mov     ecx, eax
+    shl     rcx, 6
+    lea     rdi, [rel crash_ring]
+    add     rdi, rcx
+    mov     rsi, rdx
+    mov     ecx, 8
+    rep     movsq
+    inc     dword [rel crash_ring_idx]
+
+    cmp     byte [rel crash_trace], 0
+    je      .sync
+    call    crash_print_last
+.sync:
+    cmp     byte [rel crash_sync_each], 0
+    je      .done
+    test    r13, r13
+    jz      .done
+    mov     rdi, [r13 + LAUNCH_STREAM]
+    call    cuda_stream_sync
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+crash_print_last:
+    push    rbx
+    lea     rbx, [rel crash_last]
+    mov     edi, 2
+    lea     rsi, [rel trace_launch]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbx]
+    call    write_cstr
+    mov     edi, 2
+    lea     rsi, [rel err_grid]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 16]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 20]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 24]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_block]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 28]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 32]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 36]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_layer]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 44]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_pos]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 48]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_token]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 52]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+
+crash_dump:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+
+    mov     edi, [rel crash_last_error]
+    lea     rsi, [rel crash_err_name]
+    call    cuGetErrorName wrt ..plt
+    test    eax, eax
+    jnz     .no_name
+    mov     edi, 2
+    lea     rsi, [rel err_detail_hdr]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel crash_err_name]
+    test    rsi, rsi
+    jz      .no_name
+    call    write_cstr
+    mov     edi, 2
+    lea     rsi, [rel err_nl]
+    call    write_cstr
+.no_name:
+    mov     edi, [rel crash_last_error]
+    lea     rsi, [rel crash_err_text]
+    call    cuGetErrorString wrt ..plt
+    test    eax, eax
+    jnz     .crumbs
+    mov     edi, 2
+    lea     rsi, [rel err_detail_hdr]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel crash_err_text]
+    test    rsi, rsi
+    jz      .crumbs
+    call    write_cstr
+    mov     edi, 2
+    lea     rsi, [rel err_nl]
+    call    write_cstr
+.crumbs:
+    mov     edi, 2
+    lea     rsi, [rel err_detail_hdr]
+    call    write_cstr
+    lea     rbx, [rel crash_last]
+    mov     rsi, [rbx]
+    test    rsi, rsi
+    jnz     .have
+    lea     rsi, [rel unknown_kernel]
+.have:
+    mov     edi, 2
+    lea     rsi, [rel err_kernel]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbx]
+    test    rsi, rsi
+    jnz     .name
+    lea     rsi, [rel unknown_kernel]
+.name:
+    call    write_cstr
+    mov     edi, 2
+    lea     rsi, [rel err_kind]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 40]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_grid]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 16]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 20]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 24]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_block]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 28]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 32]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_x]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 36]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_layer]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 44]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_pos]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 48]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_token]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 52]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_nl]
+    call    write_cstr
+
+    mov     edi, 2
+    lea     rsi, [rel err_ring]
+    call    write_cstr
+    mov     eax, [rel crash_ring_idx]
+    cmp     eax, 32
+    jbe     .count
+    mov     eax, 32
+.count:
+    mov     edi, 2
+    mov     esi, eax
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_nl]
+    call    write_cstr
+
+    xor     r12d, r12d
+.ring:
+    mov     eax, [rel crash_ring_idx]
+    cmp     eax, 32
+    jbe     .limit
+    mov     eax, 32
+.limit:
+    cmp     r12d, eax
+    jae     .done
+    mov     ecx, [rel crash_ring_idx]
+    sub     ecx, eax
+    add     ecx, r12d
+    and     ecx, 31
+    shl     rcx, 6
+    lea     rbx, [rel crash_ring]
+    add     rbx, rcx
+    mov     edi, 2
+    lea     rsi, [rel err_detail_hdr]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbx]
+    test    rsi, rsi
+    jnz     .rname
+    lea     rsi, [rel unknown_kernel]
+.rname:
+    call    write_cstr
+    mov     edi, 2
+    lea     rsi, [rel err_layer]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 44]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_pos]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rbx + 48]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel err_nl]
+    call    write_cstr
+    inc     r12d
+    jmp     .ring
+.done:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+

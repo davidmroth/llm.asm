@@ -41,6 +41,8 @@ record_qwen4_pass:
 .layer_lp:
     cmp     ebp, [rel g_cfg_nlayers]
     jge     .final_head
+    mov     edi, ebp
+    call    cuda_note_layer
 %ifdef MODEL_Q2_GGUF
     cmp     byte [rel q2_capturing], 0
     je      .normal_device
@@ -935,9 +937,12 @@ qwen4_forward_token:
     mov     [rsp + 0], edi      ; token_id
     mov     [rsp + 4], esi      ; pos
     mov     [rsp + 8], edx      ; compute_logits
+    mov     edi, [rsp + 0]
+    mov     esi, [rsp + 4]
+    call    cuda_note_step
 
     ; 1. Host embed_tokens[token_id] (FP16 -> FP32, replicated hc_count times)
-    mov     edx, esi
+    mov     edx, [rsp + 4]
     lea     rsi, [rel g_host_h]
     call    stage_embedding
 
