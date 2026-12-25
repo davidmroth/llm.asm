@@ -1,6 +1,7 @@
 //! Live scorecard board: ingest events, persist run history in SQLite, and fan out updates.
 
 mod catalog;
+mod launch;
 mod store;
 
 use axum::{
@@ -15,6 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::Path as FsPath,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -58,6 +60,12 @@ pub struct ScoreEvent {
     pub expected_total: Option<usize>,
     #[serde(default)]
     pub details: Value,
+    #[serde(default)]
+    pub trigger_id: Option<String>,
+    #[serde(default)]
+    pub trigger_suite_id: Option<String>,
+    #[serde(default)]
+    pub trigger_started_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -117,6 +125,12 @@ pub struct Snapshot {
     pub finished_at_ms: Option<u64>,
     #[serde(default)]
     pub engine_sha: Option<String>,
+    #[serde(default)]
+    pub trigger_id: Option<String>,
+    #[serde(default)]
+    pub trigger_suite_id: Option<String>,
+    #[serde(default)]
+    pub trigger_started_at_ms: Option<u64>,
     pub tests: Vec<TestRow>,
 }
 
@@ -143,9 +157,28 @@ impl Default for Snapshot {
             updated_at_ms: None,
             finished_at_ms: None,
             engine_sha: None,
+            trigger_id: None,
+            trigger_suite_id: None,
+            trigger_started_at_ms: None,
             tests: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CatalogTestStatus {
+    pub test_id: String,
+    pub name: String,
+    pub description: String,
+    pub group: String,
+    pub group_name: String,
+    pub status: String,
+    pub run_id: Option<String>,
+    pub suite_id: Option<String>,
+    pub suite_name: Option<String>,
+    pub trigger_id: Option<String>,
+    pub trigger_suite_name: Option<String>,
+    pub started_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -268,6 +301,44 @@ impl Hub {
             catalog::enrich_run(run);
         }
         runs
+    }
+
+    pub fn catalog_tests(&self) -> Vec<CatalogTestStatus> {
+        let board = self.inner.lock().expect("scorecard lock");
+        let latest = latest_results(&board);
+        catalog::catalog_tests()
+            .into_iter()
+            .map(|test| match latest.get(&test.test_id) {
+                Some(result) => CatalogTestStatus {
+                    test_id: test.test_id,
+                    name: test.name,
+                    description: test.description,
+                    group: test.group,
+                    group_name: test.group_name,
+                    status: result.status.clone(),
+                    run_id: Some(result.run_id.clone()),
+                    suite_id: Some(test.suite_id.clone()),
+                    suite_name: Some(test.suite_name.clone()),
+                    trigger_id: Some(result.trigger_id.clone()),
+                    trigger_suite_name: Some(result.trigger_suite_name.clone()),
+                    started_at_ms: result.trigger_started_at_ms.or(result.started_at_ms),
+                },
+                None => CatalogTestStatus {
+                    test_id: test.test_id,
+                    name: test.name,
+                    description: test.description,
+                    group: test.group,
+                    group_name: test.group_name,
+                    status: "not_run".into(),
+                    run_id: None,
+                    suite_id: Some(test.suite_id),
+                    suite_name: Some(test.suite_name),
+                    trigger_id: None,
+                    trigger_suite_name: None,
+                    started_at_ms: None,
+                },
+            })
+            .collect()
     }
 
     pub fn run_detail(&self, run_id: &str) -> Option<RunDetailResponse> {
@@ -433,6 +504,9 @@ pub fn apply_event_at(
             started_at_ms: Some(now_ms),
             updated_at_ms: Some(now_ms),
             engine_sha: engine_sha.map(short_sha),
+            trigger_id: clean_opt(event.trigger_id.as_deref()),
+            trigger_suite_id: clean_opt(event.trigger_suite_id.as_deref()),
+            trigger_started_at_ms: event.trigger_started_at_ms,
             total: event.expected_total.unwrap_or(0),
             ..Snapshot::default()
         }
@@ -446,6 +520,15 @@ pub fn apply_event_at(
     }
     if let Some(unique_id) = clean_opt(event.unique_id.as_deref()) {
         board.unique_id = Some(unique_id);
+    }
+    if let Some(trigger_id) = clean_opt(event.trigger_id.as_deref()) {
+        board.trigger_id = Some(trigger_id);
+    }
+    if let Some(trigger_suite_id) = clean_opt(event.trigger_suite_id.as_deref()) {
+        board.trigger_suite_id = Some(trigger_suite_id);
+    }
+    if event.trigger_started_at_ms.is_some() {
+        board.trigger_started_at_ms = event.trigger_started_at_ms;
     }
     board.suite_name = format_suite_name(
         &event.suite_id,
@@ -616,6 +699,160 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(8).collect()
 }
 
+struct LatestTestResult {
+    status: String,
+    run_id: String,
+    suite_name: String,
+    started_at_ms: Option<u64>,
+    trigger_id: String,
+    trigger_suite_name: String,
+    trigger_started_at_ms: Option<u64>,
+}
+
+const ALL_TESTS_ORDER: [&str; 6] = [
+    "eval-checks",
+    "crash-safeguards",
+    "tool-calling",
+    "greedy-23",
+    "quick-greedy",
+    "fast-suite",
+];
+const ALL_TESTS_HANDOFF_MS: u64 = 5 * 60 * 1000;
+
+fn latest_results(board: &Board) -> HashMap<String, LatestTestResult> {
+    let mut latest = HashMap::new();
+    let runs = board.store.list_runs(HISTORY_LIMIT).unwrap_or_default();
+    let inferred = infer_all_tests_triggers(&runs);
+    record_snapshot_results(&mut latest, &board.snapshot, inferred.get(board.snapshot.run_id.as_deref().unwrap_or("")));
+    for run in &runs {
+        if board.snapshot.run_id.as_deref() == Some(run.run_id.as_str()) {
+            continue;
+        }
+        if let Ok(Some(mut snapshot)) = board.store.load_run(&run.run_id) {
+            if snapshot.started_at_ms.is_none() {
+                snapshot.started_at_ms = run.started_at_ms;
+            }
+            record_snapshot_results(&mut latest, &snapshot, inferred.get(&run.run_id));
+        }
+    }
+    latest
+}
+
+fn record_snapshot_results(
+    latest: &mut HashMap<String, LatestTestResult>,
+    snapshot: &Snapshot,
+    inferred: Option<&TriggerStamp>,
+) {
+    let Some(run_id) = snapshot.run_id.as_deref() else {
+        return;
+    };
+    let suite_id = snapshot.suite_id.clone().unwrap_or_default();
+    let suite_name = catalog::suite_title(&suite_id);
+    let trigger = trigger_stamp(snapshot, run_id, &suite_name, inferred);
+    for test in &snapshot.tests {
+        latest.entry(test.test_id.clone()).or_insert_with(|| LatestTestResult {
+            status: test.status.clone(),
+            run_id: run_id.to_string(),
+            suite_name: suite_name.clone(),
+            started_at_ms: snapshot.started_at_ms,
+            trigger_id: trigger.trigger_id.clone(),
+            trigger_suite_name: trigger.suite_name.clone(),
+            trigger_started_at_ms: trigger.started_at_ms,
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TriggerStamp {
+    trigger_id: String,
+    suite_name: String,
+    started_at_ms: Option<u64>,
+}
+
+fn trigger_stamp(
+    snapshot: &Snapshot,
+    run_id: &str,
+    suite_name: &str,
+    inferred: Option<&TriggerStamp>,
+) -> TriggerStamp {
+    if let Some(trigger_id) = snapshot.trigger_id.as_deref().filter(|value| !value.is_empty()) {
+        let trigger_suite = snapshot
+            .trigger_suite_id
+            .as_deref()
+            .map(catalog::suite_title)
+            .unwrap_or_else(|| suite_name.to_string());
+        return TriggerStamp {
+            trigger_id: trigger_id.to_string(),
+            suite_name: trigger_suite,
+            started_at_ms: snapshot.trigger_started_at_ms.or(snapshot.started_at_ms),
+        };
+    }
+    if let Some(inferred) = inferred {
+        return inferred.clone();
+    }
+    TriggerStamp {
+        trigger_id: run_id.to_string(),
+        suite_name: suite_name.to_string(),
+        started_at_ms: snapshot.started_at_ms,
+    }
+}
+
+fn infer_all_tests_triggers(runs: &[RunSummary]) -> HashMap<String, TriggerStamp> {
+    let mut chronological = runs.to_vec();
+    chronological.sort_by_key(|run| run.started_at_ms.unwrap_or(0));
+    let mut assigned = HashMap::new();
+    let mut index = 0;
+    while index < chronological.len() {
+        let matched = all_tests_batch(&chronological, index);
+        if matched.len() >= 2 {
+            let first = &chronological[matched[0]];
+            let stamp = TriggerStamp {
+                trigger_id: format!("all-tests-{}", first.run_id),
+                suite_name: "All tests".into(),
+                started_at_ms: first.started_at_ms,
+            };
+            for position in &matched {
+                assigned.insert(chronological[*position].run_id.clone(), stamp.clone());
+            }
+            index = matched[matched.len() - 1] + 1;
+        } else {
+            index += 1;
+        }
+    }
+    assigned
+}
+
+fn all_tests_batch(runs: &[RunSummary], start: usize) -> Vec<usize> {
+    if runs.get(start).map(|run| run.suite_id.as_str()) != Some("eval-checks") {
+        return Vec::new();
+    }
+    let mut matched = vec![start];
+    let mut order_pos = 1;
+    let mut cursor = start + 1;
+    while cursor < runs.len() && order_pos < ALL_TESTS_ORDER.len() {
+        if runs[cursor].suite_id != ALL_TESTS_ORDER[order_pos] {
+            break;
+        }
+        if !suite_follows_immediately(&runs[matched[matched.len() - 1]], &runs[cursor]) {
+            break;
+        }
+        matched.push(cursor);
+        order_pos += 1;
+        cursor += 1;
+    }
+    matched
+}
+
+fn suite_follows_immediately(previous: &RunSummary, next: &RunSummary) -> bool {
+    let previous_end = previous
+        .finished_at_ms
+        .or(previous.started_at_ms)
+        .unwrap_or(0);
+    let next_start = next.started_at_ms.unwrap_or(0);
+    next_start >= previous.started_at_ms.unwrap_or(0)
+        && next_start.saturating_sub(previous_end) <= ALL_TESTS_HANDOFF_MS
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -673,6 +910,29 @@ pub async fn ingest(
         .map_err(|reason| (StatusCode::BAD_REQUEST, reason))
 }
 
+pub async fn suites() -> Json<Value> {
+    Json(json!({ "suites": launch::launchable_suites() }))
+}
+
+pub async fn tests(
+    axum::Extension(runtime): axum::Extension<super::Runtime>,
+) -> Json<Value> {
+    Json(json!({ "tests": runtime.scorecard().catalog_tests() }))
+}
+
+pub async fn launch_suite(
+    Json(request): Json<launch::LaunchRequest>,
+) -> Result<Json<launch::LaunchAccepted>, (StatusCode, Json<Value>)> {
+    launch::launch_suite(&request.suite_id)
+        .map(Json)
+        .map_err(|error| {
+            (
+                StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(json!({ "error": error.message() })),
+            )
+        })
+}
+
 pub async fn ws(
     upgrade: WebSocketUpgrade,
     axum::Extension(runtime): axum::Extension<super::Runtime>,
@@ -701,7 +961,34 @@ mod tests {
             elapsed_ms: Some(120),
             expected_total: None,
             details: Value::Null,
+            trigger_id: None,
+            trigger_suite_id: None,
+            trigger_started_at_ms: None,
         }
+    }
+
+    #[test]
+    fn catalog_group_replaces_a_published_eval_unit_group() {
+        let mut snapshot = Snapshot {
+            suite_id: Some("eval-checks".into()),
+            tests: vec![TestRow {
+                test_id: "test_it_passes_a_quoted_bash_command".into(),
+                name: "quoted bash".into(),
+                description: None,
+                group: Some("eval-unit".into()),
+                group_name: Some("Eval unit tests".into()),
+                status: "passed".into(),
+                reason: None,
+                elapsed_ms: None,
+                started_at_ms: None,
+                finished_at_ms: None,
+                details: Value::Null,
+            }],
+            ..Snapshot::default()
+        };
+        catalog::enrich_snapshot(&mut snapshot);
+        assert_eq!(snapshot.tests[0].group.as_deref(), Some("tool-calling"));
+        assert_eq!(snapshot.tests[0].group_name.as_deref(), Some("Tool calling"));
     }
 
     #[test]
@@ -886,5 +1173,127 @@ mod tests {
     fn computes_pass_rate_with_known_misses_as_non_exact() {
         assert_eq!(compute_pass_rate(22, 0, 1), Some(95.7));
         assert_eq!(compute_pass_rate(0, 0, 0), None);
+    }
+
+    #[test]
+    fn catalog_lists_every_official_test() {
+        let tests = catalog::catalog_tests();
+        assert_eq!(tests.len(), 231);
+        assert!(tests.iter().all(|test| !test.group.is_empty()));
+        assert!(tests.iter().all(|test| !test.suite_id.is_empty()));
+        assert!(
+            tests
+                .iter()
+                .any(|test| test.test_id == "quick-mixed" && test.group == "quick-greedy")
+        );
+        assert!(tests.iter().any(|test| {
+            test.test_id == "exhausted_turn_budget_does_not_force_token_before_prefill"
+                && test.group == "crash-safeguards"
+                && test.suite_id == "crash-safeguards"
+        }));
+        assert!(tests.iter().any(|test| {
+            test.test_id == "var-mixed"
+                && test.suite_id == "greedy-23"
+                && test.group == "variants"
+                && test.group_name == "Whitespace variants"
+        }));
+        assert!(tests.iter().any(|test| {
+            test.test_id == "test_it_passes_a_quoted_bash_command"
+                && test.group == "tool-calling"
+                && test.suite_id == "tool-calling"
+        }));
+        let suites: std::collections::BTreeSet<_> =
+            tests.iter().map(|test| test.suite_id.as_str()).collect();
+        assert!(suites.contains("eval-checks"));
+        assert!(suites.contains("crash-safeguards"));
+        assert!(suites.contains("tool-calling"));
+        assert!(suites.contains("quick-greedy"));
+        assert!(suites.contains("greedy-23"));
+        assert!(suites.contains("fast-suite"));
+    }
+
+    #[test]
+    fn catalog_status_uses_the_latest_published_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("dashboard.sqlite");
+        let hub = Hub::open_db(&db, None).unwrap();
+
+        hub.ingest(event("run-1", "suite_started", None, None))
+            .unwrap();
+        hub.ingest(event("run-1", "test_finished", Some("quick-mixed"), Some("failed")))
+            .unwrap();
+        hub.ingest(event("run-1", "suite_finished", None, Some("failed")))
+            .unwrap();
+
+        hub.ingest(event("run-2", "suite_started", None, None))
+            .unwrap();
+        hub.ingest(event("run-2", "test_finished", Some("quick-mixed"), Some("passed")))
+            .unwrap();
+        hub.ingest(event("run-2", "suite_finished", None, Some("passed")))
+            .unwrap();
+
+        let tests = hub.catalog_tests();
+        let mixed = tests
+            .iter()
+            .find(|test| test.test_id == "quick-mixed")
+            .unwrap();
+        assert_eq!(mixed.status, "passed");
+        assert_eq!(mixed.run_id.as_deref(), Some("run-2"));
+        assert!(mixed.started_at_ms.is_some());
+        assert_eq!(mixed.trigger_suite_name.as_deref(), Some("Fast suite"));
+        assert_eq!(mixed.trigger_id.as_deref(), Some("run-2"));
+        let unseen = tests
+            .iter()
+            .find(|test| test.test_id == "greedy-2way")
+            .unwrap();
+        assert_eq!(unseen.status, "not_run");
+        assert_eq!(unseen.run_id, None);
+        assert_eq!(unseen.suite_id.as_deref(), Some("fast-suite"));
+        assert_eq!(mixed.suite_id.as_deref(), Some("quick-greedy"));
+    }
+
+    fn run_summary(run_id: &str, suite_id: &str, started_at_ms: u64, finished_at_ms: u64) -> RunSummary {
+        RunSummary {
+            run_id: run_id.into(),
+            suite_id: suite_id.into(),
+            label: None,
+            unique_id: None,
+            suite_name: suite_id.into(),
+            name: None,
+            description: None,
+            status: "passed".into(),
+            reason: None,
+            passed: 1,
+            failed: 0,
+            known_failed: 0,
+            running: 0,
+            skipped: 0,
+            total: 1,
+            pass_rate_pct: Some(100.0),
+            elapsed_ms: Some(finished_at_ms.saturating_sub(started_at_ms)),
+            started_at_ms: Some(started_at_ms),
+            finished_at_ms: Some(finished_at_ms),
+            engine_sha: None,
+        }
+    }
+
+    #[test]
+    fn all_tests_sequence_shares_one_trigger() {
+        let runs = vec![
+            run_summary("eval-1", "eval-checks", 1_000, 2_000),
+            run_summary("crash-1", "crash-safeguards", 2_100, 2_400),
+            run_summary("tool-1", "tool-calling", 2_500, 3_000),
+            run_summary("later-eval", "eval-checks", 20_000, 21_000),
+        ];
+        let inferred = infer_all_tests_triggers(&runs);
+        assert_eq!(
+            inferred.get("eval-1").map(|stamp| stamp.trigger_id.as_str()),
+            inferred.get("tool-1").map(|stamp| stamp.trigger_id.as_str())
+        );
+        assert_eq!(
+            inferred.get("eval-1").map(|stamp| stamp.suite_name.as_str()),
+            Some("All tests")
+        );
+        assert!(!inferred.contains_key("later-eval"));
     }
 }

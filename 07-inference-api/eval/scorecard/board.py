@@ -54,6 +54,9 @@ def apply_event(snapshot: dict[str, Any], event: ScoreEvent) -> dict[str, Any]:
             "reason": event.reason,
             "total": event.expected_total or 0,
             "tests": [],
+            "trigger_id": event.trigger_id,
+            "trigger_suite_id": event.trigger_suite_id,
+            "trigger_started_at_ms": event.trigger_started_at_ms,
         }
     else:
         board = {
@@ -66,6 +69,9 @@ def apply_event(snapshot: dict[str, Any], event: ScoreEvent) -> dict[str, Any]:
             "reason": snapshot.get("reason"),
             "total": int(snapshot.get("total") or 0),
             "tests": [dict(row) for row in snapshot.get("tests") or []],
+            "trigger_id": event.trigger_id or snapshot.get("trigger_id"),
+            "trigger_suite_id": event.trigger_suite_id or snapshot.get("trigger_suite_id"),
+            "trigger_started_at_ms": event.trigger_started_at_ms or snapshot.get("trigger_started_at_ms"),
         }
         if event.expected_total and event.expected_total > board["total"]:
             board["total"] = event.expected_total

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Fail-fast quality loop. Cheap checks run first. The long 23-edit
 # two-way compare stays last and runs only with --full.
+# Every cheap check is published as its own named scorecard row.
 set -euo pipefail
 
-CONTAINER="${ASM_EVAL_CONTAINER:-dev-env}"
-EVAL_PATH="/Users/davidroth/development/projects/asm/07-inference-api/eval"
-HOST_EVAL="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scorecard-env.sh
+source "$(cd "$(dirname "$0")" && pwd)/scorecard-env.sh"
+HOST_EVAL="$SCRIPT_EVAL"
 TARGET="${ASM_QUICK_TARGET:-http://ai.home.arpa:8080}"
-SCORECARD_URL="${ASM_SCORECARD_URL:-http://ai.home.arpa:8080}"
 LABEL="${ASM_SCORECARD_LABEL:-baseline}"
 RUN_LIVE=1
 RUN_FULL=0
@@ -49,7 +49,15 @@ SHORT_HEX="$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')"
 UNIQUE_ID="${ASM_SCORECARD_UNIQUE_ID:-$(date -u +%Y%m%dT%H%M%SZ)-${SHORT_HEX}}"
 SUITE_ID="fast-suite"
 RUN_ID="${ASM_SCORECARD_RUN_ID:-${SUITE_ID}-${LABEL}-${UNIQUE_ID}}"
-EXPECTED_TOTAL=2
+
+count_checks() {
+  local script="$1"
+  run_eval_python "$EVAL_PATH/$script" --eval-dir "$EVAL_PATH" --list | wc -l | tr -d ' '
+}
+
+PYTHON_COUNT="$(count_checks eval_checks.py)"
+HARNESS_COUNT="$(count_checks harness_checks.py)"
+EXPECTED_TOTAL=$((PYTHON_COUNT + HARNESS_COUNT))
 if [[ "$RUN_LIVE" == 1 ]]; then
   EXPECTED_TOTAL=$((EXPECTED_TOTAL + 23))
 fi
@@ -59,39 +67,38 @@ fi
 
 SUITE_STARTED_MS="$(date +%s%3N)"
 publish() {
-  docker exec -e ASM_SCORECARD_URL="$SCORECARD_URL" "$CONTAINER" python3 "$EVAL_PATH/scorecard_publish.py" \
+  run_eval_python "$EVAL_PATH/scorecard_publish.py" \
     --suite-id "$SUITE_ID" --label "$LABEL" --unique-id "$UNIQUE_ID" --run-id "$RUN_ID" "$@"
 }
 
 publish --kind suite_started --name "Fast suite" --expected-total "$EXPECTED_TOTAL"
 
-run_step() {
-  local group="$1"
-  local name="$2"
-  shift 2
-  echo "=== $name ==="
-  publish --kind test_started --group "$group" --test-id "$name" --status running
-  local started elapsed
-  started="$(date +%s%3N)"
-  if "$@"; then
-    elapsed=$(( $(date +%s%3N) - started ))
-    echo "$name: pass"
-    publish --kind test_finished --group "$group" --test-id "$name" --status passed --reason passed --elapsed-ms "$elapsed"
-  else
-    local status=$?
-    elapsed=$(( $(date +%s%3N) - started ))
-    echo "$name: fail ($status)"
-    publish --kind test_finished --group "$group" --test-id "$name" --status failed --reason "exit $status" --elapsed-ms "$elapsed"
-    publish --kind suite_finished --status failed --reason "$name failed" --elapsed-ms $(( $(date +%s%3N) - SUITE_STARTED_MS ))
-    exit "$status"
-  fi
-}
+failed=0
+echo "=== eval checks ==="
+if ! run_eval_python "$EVAL_PATH/eval_checks.py" \
+  --eval-dir "$EVAL_PATH" \
+  --suite-id "$SUITE_ID" \
+  --label "$LABEL" \
+  --unique-id "$UNIQUE_ID" \
+  --run-id "$RUN_ID" \
+  --no-suite-events; then
+  failed=1
+fi
 
-run_step checks unit-tests \
-  docker exec "$CONTAINER" bash -lc "cd '$EVAL_PATH' && python3 -m unittest discover -s tests -p 'test_*.py' && python3 test_prefill_replay.py"
+echo "=== harness checks ==="
+if ! run_eval_python "$EVAL_PATH/harness_checks.py" \
+  --eval-dir "$EVAL_PATH" \
+  --suite-id "$SUITE_ID" \
+  --label "$LABEL" \
+  --unique-id "$UNIQUE_ID" \
+  --run-id "$RUN_ID"; then
+  failed=1
+fi
 
-run_step checks harness-ci \
-  docker exec "$CONTAINER" python3 "$EVAL_PATH/run.py" --eval-dir "$EVAL_PATH" ci
+if [[ "$failed" == 1 ]]; then
+  publish --kind suite_finished --status failed --reason "cheap checks failed" --elapsed-ms $(( $(date +%s%3N) - SUITE_STARTED_MS ))
+  exit 1
+fi
 
 if [[ "$RUN_LIVE" == 1 ]]; then
   echo "=== quick-greedy ==="
@@ -114,8 +121,21 @@ if [[ "$RUN_LIVE" == 1 ]]; then
 fi
 
 if [[ "$RUN_FULL" == 1 ]]; then
-  run_step full greedy-2way \
-    bash "$HOST_EVAL/run-greedy-2way.sh"
+  echo "=== greedy-2way ==="
+  publish --kind test_started --group full --test-id greedy-2way --status running
+  started="$(date +%s%3N)"
+  if bash "$HOST_EVAL/run-greedy-2way.sh"; then
+    elapsed=$(( $(date +%s%3N) - started ))
+    echo "greedy-2way: pass"
+    publish --kind test_finished --group full --test-id greedy-2way --status passed --reason passed --elapsed-ms "$elapsed"
+  else
+    status=$?
+    elapsed=$(( $(date +%s%3N) - started ))
+    echo "greedy-2way: fail ($status)"
+    publish --kind test_finished --group full --test-id greedy-2way --status failed --reason "exit $status" --elapsed-ms "$elapsed"
+    publish --kind suite_finished --status failed --reason "greedy-2way failed" --elapsed-ms $(( $(date +%s%3N) - SUITE_STARTED_MS ))
+    exit "$status"
+  fi
 fi
 
 publish --kind suite_finished --status passed --reason "fast suite passed" --elapsed-ms $(( $(date +%s%3N) - SUITE_STARTED_MS ))

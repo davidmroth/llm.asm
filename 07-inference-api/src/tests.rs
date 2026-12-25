@@ -306,6 +306,8 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
         "/dashboard/scorecard",
         "/dashboard/scorecard/data",
         "/dashboard/scorecard/runs",
+        "/dashboard/scorecard/suites",
+        "/dashboard/scorecard/tests",
         "/dashboard/scorecard.css",
         "/dashboard/scorecard.js",
         "/dashboard/metrics",
@@ -331,7 +333,17 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
     assert!(model.contains("href=\"/dashboard/requests\""), "{model}");
     let scorecard = http_get(addr, "/dashboard/scorecard").await;
     assert!(scorecard.contains("/dashboard/scorecard.js"), "{scorecard}");
+    let scorecard_js = http_get(addr, "/dashboard/scorecard.js").await;
+    assert!(scorecard_js.contains("function triggerGroup("), "{scorecard_js}");
+    assert!(scorecard_js.contains("test.trigger_id || test.run_id"), "{scorecard_js}");
+    assert!(scorecard_js.contains("expandedGroups"), "{scorecard_js}");
+    assert!(!scorecard_js.contains("test.suite_id || test.group"), "{scorecard_js}");
     assert!(scorecard.contains("href=\"/dashboard/scorecard\""), "{scorecard}");
+    assert!(scorecard.contains("id=\"run-suite\""), "{scorecard}");
+    assert!(scorecard.contains(">Run</button>"), "{scorecard}");
+    assert!(scorecard.contains("id=\"suite-select\""), "{scorecard}");
+    assert!(!scorecard.contains("id=\"test-select\""), "{scorecard}");
+    assert!(!scorecard.contains("id=\"show-suite-runs\""), "{scorecard}");
 
     for (from, to) in [
         ("/requests", "/dashboard/requests"),
@@ -392,6 +404,74 @@ async fn scorecard_ingest_updates_the_live_snapshot() {
     let missing = http_get(addr, "/dashboard/scorecard/runs/does-not-exist").await;
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn scorecard_lists_launchable_suites_and_starts_a_dry_run() {
+    unsafe {
+        std::env::set_var("ASM_SCORECARD_LAUNCH_DRY_RUN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Queue::open(1, 256, &dir.path().join("dashboard.sqlite")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            routes(
+                App {
+                    queue,
+                    model: "mock",
+                    adapter: &model::PlainText,
+                },
+                dashboard::Runtime::default(),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    let suites = http_get(addr, "/dashboard/scorecard/suites").await;
+    assert!(suites.starts_with("HTTP/1.1 200"), "{suites}");
+    assert!(suites.contains("all-tests"), "{suites}");
+    assert!(suites.contains("All tests"), "{suites}");
+    assert!(suites.contains("tool-calling"), "{suites}");
+    assert!(suites.contains("crash-safeguards"), "{suites}");
+    assert!(suites.contains("eval-checks"), "{suites}");
+    assert!(suites.contains("fast-suite"), "{suites}");
+    assert!(suites.contains("greedy-23"), "{suites}");
+    assert!(suites.contains("quick-greedy"), "{suites}");
+
+    let tests = http_get(addr, "/dashboard/scorecard/tests").await;
+    assert!(tests.starts_with("HTTP/1.1 200"), "{tests}");
+    assert!(tests.contains("quick-mixed"), "{tests}");
+    assert!(tests.contains("exhausted_turn_budget_does_not_force_token_before_prefill"), "{tests}");
+    assert!(tests.contains("test_followups_reuse_the_exact_saved_boundary"), "{tests}");
+    assert!(tests.contains("handoff-inc-01-indent-6to7"), "{tests}");
+    assert!(tests.contains("\"status\":\"not_run\"") || tests.contains("\"status\": \"not_run\""), "{tests}");
+
+    let started = http_post(
+        addr,
+        "/dashboard/scorecard/launch",
+        r#"{"suite_id":"tool-calling"}"#,
+    )
+    .await;
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    assert!(started.contains("\"status\":\"started\"") || started.contains("\"status\": \"started\""), "{started}");
+
+    let started_all = http_post(
+        addr,
+        "/dashboard/scorecard/launch",
+        r#"{"suite_id":"all-tests"}"#,
+    )
+    .await;
+    assert!(started_all.starts_with("HTTP/1.1 200"), "{started_all}");
+    assert!(started_all.contains("All tests"), "{started_all}");
+
+    unsafe {
+        std::env::remove_var("ASM_SCORECARD_LAUNCH_DRY_RUN");
+    }
     server.abort();
 }
 

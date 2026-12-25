@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import os
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 
@@ -35,6 +36,9 @@ class ScoreEvent:
     elapsed_ms: int | None = None
     expected_total: int | None = None
     details: dict[str, Any] = field(default_factory=dict)
+    trigger_id: str | None = None
+    trigger_suite_id: str | None = None
+    trigger_started_at_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -71,4 +75,25 @@ def parse_event(raw: dict[str, Any]) -> ScoreEvent:
         elapsed_ms=None if elapsed is None else int(elapsed),
         expected_total=None if expected_total is None else int(expected_total),
         details=dict(raw.get("details") or {}),
+        trigger_id=None if raw.get("trigger_id") is None else str(raw["trigger_id"]),
+        trigger_suite_id=None if raw.get("trigger_suite_id") is None else str(raw["trigger_suite_id"]),
+        trigger_started_at_ms=None
+        if raw.get("trigger_started_at_ms") is None
+        else int(raw["trigger_started_at_ms"]),
+    )
+
+
+def stamp_trigger(event: ScoreEvent) -> ScoreEvent:
+    if event.trigger_id:
+        return event
+    trigger_id = os.environ.get("ASM_SCORECARD_TRIGGER_ID", "").strip()
+    if not trigger_id:
+        return event
+    started = os.environ.get("ASM_SCORECARD_TRIGGER_STARTED_MS", "").strip()
+    suite_id = os.environ.get("ASM_SCORECARD_TRIGGER_SUITE_ID", "").strip() or event.suite_id
+    return replace(
+        event,
+        trigger_id=trigger_id,
+        trigger_suite_id=suite_id,
+        trigger_started_at_ms=int(started) if started.isdigit() else event.trigger_started_at_ms,
     )

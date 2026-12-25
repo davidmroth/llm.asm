@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Scorecard · llm.asm</title>
   <link rel="stylesheet" href="/dashboard/nav.css">
-  <link rel="stylesheet" href="/dashboard/scorecard.css?v=4">
+  <link rel="stylesheet" href="/dashboard/scorecard.css?v=10">
   <script defer src="/dashboard/nav.js"></script>
-  <script defer src="/dashboard/scorecard.js?v=4"></script>
+  <script defer src="/dashboard/scorecard.js?v=10"></script>
 </head>
 <body>
   <main>
@@ -24,18 +24,104 @@
       </div>
     </header>
 
-    <!-- View 1: Test Suites Table -->
+    <div class="toolbar scorecard-toolbar">
+      <div>
+        <h1>Scorecard</h1>
+        <p class="lede" id="suites-subtitle">All official tests from every suite, using each test’s latest result.</p>
+      </div>
+      <div class="controls">
+        <form class="run-suite" id="run-suite-form">
+          <label for="suite-select">Suite</label>
+          <select id="suite-select" aria-label="Suite to run"></select>
+          <button type="submit" id="run-suite" class="btn-run">Run</button>
+          <span id="run-suite-status" class="run-suite-status" role="status" aria-live="polite"></span>
+        </form>
+        <span id="live-status" class="live-pill" data-state="connecting" role="status" aria-live="polite">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="live-label">Connecting…</span>
+        </span>
+      </div>
+    </div>
+
+    <div id="detail-view">
+      <div class="toolbar">
+        <div>
+          <button type="button" id="back-to-suites" class="btn-back" hidden>
+            <span aria-hidden="true">←</span> All tests
+          </button>
+          <h1 class="suite-title" id="detail-suite-name">All tests</h1>
+          <p class="lede" id="detail-context">Every official test from every suite, using each test’s latest result.</p>
+        </div>
+      </div>
+
+      <section class="card hero" aria-label="Suite summary">
+        <div class="hero-top">
+          <div class="hero-primary">
+            <strong class="hero-rate" id="pass-rate" data-tone="neutral">—</strong>
+            <div class="hero-meta">
+              <div class="hero-badges">
+                <span class="pill" id="gate-verdict" data-tone="neutral">Idle</span>
+                <span class="delta" id="rate-delta" data-sentiment="neutral" hidden></span>
+              </div>
+              <span class="hero-caption" id="pass-caption">Loading suite…</span>
+            </div>
+          </div>
+          <div class="hero-stats">
+            <div><span>Exact</span><strong id="passed-count">0</strong></div>
+            <div><span>Regressions</span><strong id="failed-count">0</strong></div>
+            <div><span>Known misses</span><strong id="known-count">0</strong></div>
+            <div><span>Duration</span><strong id="run-duration">—</strong></div>
+          </div>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-track" id="progress-track" role="progressbar" aria-label="Test completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="seg seg-passed" id="seg-passed"></div>
+            <div class="seg seg-known" id="seg-known"></div>
+            <div class="seg seg-failed" id="seg-failed"></div>
+            <div class="seg seg-running" id="seg-running"></div>
+            <div class="seg seg-skipped" id="seg-skipped"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="completion-text">0 / 0 complete</span>
+            <span id="engine-meta"></span>
+          </div>
+        </div>
+
+        <div class="active-banner" id="active-banner" hidden>
+          <span class="pulse" aria-hidden="true"></span>
+          <span>Running <strong id="active-test-name">—</strong></span>
+          <span class="active-elapsed" id="active-elapsed">0.0 s</span>
+        </div>
+      </section>
+
+      <section class="card results-card" aria-label="Individual test results">
+        <div class="filter-bar">
+          <div class="filter-chips" id="filter-chips" role="group" aria-label="Filter tests">
+            <button type="button" class="chip-btn" data-filter="all" aria-pressed="true">All <span class="count-tag" id="cnt-all">0</span></button>
+            <button type="button" class="chip-btn" data-filter="failed" aria-pressed="false">Regressions <span class="count-tag" id="cnt-failed">0</span></button>
+            <button type="button" class="chip-btn" data-filter="known_miss" aria-pressed="false">Known misses <span class="count-tag" id="cnt-known">0</span></button>
+            <button type="button" class="chip-btn" data-filter="running" aria-pressed="false">Running <span class="count-tag" id="cnt-running">0</span></button>
+            <button type="button" class="chip-btn" data-filter="passed" aria-pressed="false">Passed <span class="count-tag" id="cnt-passed">0</span></button>
+            <button type="button" class="chip-btn" data-filter="skipped" aria-pressed="false">Skipped <span class="count-tag" id="cnt-skipped">0</span></button>
+            <button type="button" class="chip-btn" data-filter="not_run" aria-pressed="false">Not run <span class="count-tag" id="cnt-not-run">0</span></button>
+          </div>
+          <div class="filter-actions">
+            <input type="search" id="search-input" placeholder="Search tests or reason…" aria-label="Search tests or failure reason">
+            <button type="button" id="toggle-failures" class="btn-ghost">Expand failures</button>
+          </div>
+        </div>
+
+        <div id="results-body" class="results-body">
+          <div class="empty-state">No tests reported for this suite.</div>
+        </div>
+      </section>
+    </div>
+
     <div id="suites-view">
       <div class="toolbar">
         <div>
-          <h1>Scorecard</h1>
-          <p class="lede" id="suites-subtitle">Saved test suite runs. Click any suite to inspect its individual tests.</p>
-        </div>
-        <div class="controls">
-          <span id="live-status" class="live-pill" data-state="connecting" role="status" aria-live="polite">
-            <span class="dot" aria-hidden="true"></span>
-            <span id="live-label">Connecting…</span>
-          </span>
+          <p class="lede">Saved test suite runs. Click any suite to inspect its individual tests.</p>
         </div>
       </div>
 
@@ -95,88 +181,7 @@
           <span></span>
         </div>
         <div id="suites-body">
-          <div class="empty-state">No test suites have reported yet. Run <code>07-inference-api/eval/run-fast-suite.sh</code> to record a suite.</div>
-        </div>
-      </section>
-    </div>
-
-    <!-- View 2: Individual Suite Drill-Down -->
-    <div id="detail-view" hidden>
-      <div class="toolbar">
-        <div>
-          <button type="button" id="back-to-suites" class="btn-back">
-            <span aria-hidden="true">←</span> All test suites
-          </button>
-          <h1 class="suite-title" id="detail-suite-name">—</h1>
-          <p class="lede" id="detail-context">—</p>
-        </div>
-        <div class="controls">
-          <span id="detail-live-status" class="live-pill" data-state="connecting" role="status" aria-live="polite">
-            <span class="dot" aria-hidden="true"></span>
-            <span id="detail-live-label">Connecting…</span>
-          </span>
-        </div>
-      </div>
-
-      <section class="card hero" aria-label="Suite summary">
-        <div class="hero-top">
-          <div class="hero-primary">
-            <strong class="hero-rate" id="pass-rate" data-tone="neutral">—</strong>
-            <div class="hero-meta">
-              <div class="hero-badges">
-                <span class="pill" id="gate-verdict" data-tone="neutral">Idle</span>
-                <span class="delta" id="rate-delta" data-sentiment="neutral" hidden></span>
-              </div>
-              <span class="hero-caption" id="pass-caption">Loading suite…</span>
-            </div>
-          </div>
-          <div class="hero-stats">
-            <div><span>Exact</span><strong id="passed-count">0</strong></div>
-            <div><span>Regressions</span><strong id="failed-count">0</strong></div>
-            <div><span>Known misses</span><strong id="known-count">0</strong></div>
-            <div><span>Duration</span><strong id="run-duration">—</strong></div>
-          </div>
-        </div>
-
-        <div class="progress-wrap">
-          <div class="progress-track" id="progress-track" role="progressbar" aria-label="Test completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div class="seg seg-passed" id="seg-passed"></div>
-            <div class="seg seg-known" id="seg-known"></div>
-            <div class="seg seg-failed" id="seg-failed"></div>
-            <div class="seg seg-running" id="seg-running"></div>
-            <div class="seg seg-skipped" id="seg-skipped"></div>
-          </div>
-          <div class="progress-meta">
-            <span id="completion-text">0 / 0 complete</span>
-            <span id="engine-meta"></span>
-          </div>
-        </div>
-
-        <div class="active-banner" id="active-banner" hidden>
-          <span class="pulse" aria-hidden="true"></span>
-          <span>Running <strong id="active-test-name">—</strong></span>
-          <span class="active-elapsed" id="active-elapsed">0.0 s</span>
-        </div>
-      </section>
-
-      <section class="card results-card" aria-label="Individual test results">
-        <div class="filter-bar">
-          <div class="filter-chips" id="filter-chips" role="group" aria-label="Filter tests">
-            <button type="button" class="chip-btn" data-filter="all" aria-pressed="true">All <span class="count-tag" id="cnt-all">0</span></button>
-            <button type="button" class="chip-btn" data-filter="failed" aria-pressed="false">Regressions <span class="count-tag" id="cnt-failed">0</span></button>
-            <button type="button" class="chip-btn" data-filter="known_miss" aria-pressed="false">Known misses <span class="count-tag" id="cnt-known">0</span></button>
-            <button type="button" class="chip-btn" data-filter="running" aria-pressed="false">Running <span class="count-tag" id="cnt-running">0</span></button>
-            <button type="button" class="chip-btn" data-filter="passed" aria-pressed="false">Passed <span class="count-tag" id="cnt-passed">0</span></button>
-            <button type="button" class="chip-btn" data-filter="skipped" aria-pressed="false">Skipped <span class="count-tag" id="cnt-skipped">0</span></button>
-          </div>
-          <div class="filter-actions">
-            <input type="search" id="search-input" placeholder="Search tests or reason…" aria-label="Search tests or failure reason">
-            <button type="button" id="toggle-failures" class="btn-ghost">Expand failures</button>
-          </div>
-        </div>
-
-        <div id="results-body" class="results-body">
-          <div class="empty-state">No tests reported for this suite.</div>
+          <div class="empty-state">No test suites have reported yet. Choose a suite and click Run.</div>
         </div>
       </section>
     </div>

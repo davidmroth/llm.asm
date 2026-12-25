@@ -14,6 +14,7 @@
     known_miss: 'warning',
     running: 'active',
     skipped: 'neutral',
+    not_run: 'neutral',
   };
 
   const LABELS = {
@@ -22,6 +23,7 @@
     known_miss: 'Known miss',
     running: 'Running',
     skipped: 'Skipped',
+    not_run: 'Not run',
   };
 
   const state = {
@@ -35,9 +37,15 @@
     filter: 'all',
     search: '',
     expanded: new Set(),
+    expandedGroups: new Set(),
     autoExpandedRunId: null,
     connState: 'connecting',
     connLabel: 'Connecting…',
+    launchSuites: [],
+    launching: false,
+    catalogTests: [],
+    selectedTestId: new URLSearchParams(location.search).get('test'),
+    testStatus: '',
   };
 
   const $ = id => document.getElementById(id);
@@ -99,9 +107,33 @@
     return (test.description || (test.details && test.details.description) || '').trim();
   }
 
-  function groupDisplayName(groupId, items) {
-    const named = (items || []).find(item => item.group_name);
-    return (named && named.group_name) || groupId;
+  function triggerGroupName(suiteName, startedAtMs) {
+    return `${suiteName} · ${formatDateTime(startedAtMs)}`;
+  }
+
+  function triggerGroup(test, board) {
+    if (state.selectedRunId) {
+      return {
+        key: board.trigger_id || board.run_id || state.selectedRunId,
+        name: triggerGroupName(suiteDisplayName(board), board.trigger_started_at_ms || board.started_at_ms),
+        started: board.trigger_started_at_ms || board.started_at_ms || 0,
+      };
+    }
+    if (!test.run_id || test.status === 'not_run') {
+      return { key: 'not-run', name: 'Not run', started: 0 };
+    }
+    const suiteName = test.trigger_suite_name || test.suite_name || 'Test suite';
+    return {
+      key: test.trigger_id || test.run_id,
+      name: triggerGroupName(suiteName, test.started_at_ms),
+      started: test.started_at_ms || 0,
+    };
+  }
+
+  function groupIsOpen(groupKey, items) {
+    if (state.expandedGroups.has(groupKey)) return true;
+    if (state.search.trim() || state.filter !== 'all') return true;
+    return items.some(test => test.test_id === state.selectedTestId);
   }
 
   function suiteStatusKey(item) {
@@ -140,10 +172,8 @@
   function setLiveStatus(kind, label) {
     state.connState = kind;
     state.connLabel = label;
-    for (const [pillId, labelId] of [['live-status', 'live-label'], ['detail-live-status', 'detail-live-label']]) {
-      $(pillId).dataset.state = kind;
-      $(labelId).textContent = label;
-    }
+    $('live-status').dataset.state = kind;
+    $('live-label').textContent = label;
   }
 
   function renderSuitesView() {
@@ -167,7 +197,6 @@
       const total = Math.max(latest.total || 0, (latest.passed || 0) + (latest.failed || 0) + (latest.known_failed || 0) + (latest.running || 0) + (latest.skipped || 0));
       $('overview-caption').textContent = `${suiteDisplayName(latest)} · ${latest.passed || 0}/${total} exact`;
       $('overview-last-run').textContent = formatDateTime(latest.started_at_ms || latest.finished_at_ms);
-      $('suites-subtitle').textContent = `Last run ${formatDateTime(latest.started_at_ms || latest.finished_at_ms)}. Click any suite to inspect its individual tests.`;
     } else {
       $('overview-rate').textContent = '—';
       $('overview-rate').dataset.tone = 'neutral';
@@ -217,7 +246,7 @@
     const body = $('suites-body');
     if (!runs.length) {
       body.replaceChildren(
-        el('div', { className: 'empty-state' }, 'No test suites have reported yet. Run ', el('code', { textContent: '07-inference-api/eval/run-fast-suite.sh' }), ' to record a suite.'),
+        el('div', { className: 'empty-state', textContent: 'No test suites have reported yet. Choose a suite and click Run suite.' }),
       );
       return;
     }
@@ -346,17 +375,60 @@
     }
   }
 
-  function renderDetailView() {
-    const isLive = state.liveBoard && state.liveBoard.run_id === state.selectedRunId;
-    const board = isLive ? state.liveBoard : (state.viewRun || {});
-    const previous = isLive ? (state.liveBoard.previous || findPrevious(state.runs, state.liveBoard)) : state.viewPrevious;
+  function allTestsBoard() {
+    const tests = state.catalogTests.map(test => ({
+      test_id: test.test_id,
+      name: test.name,
+      description: test.description,
+      group: test.group || 'tests',
+      group_name: test.group_name || 'Tests',
+      status: test.status || 'not_run',
+      reason: test.status === 'not_run' ? 'Not published yet' : null,
+      run_id: test.run_id || null,
+      suite_name: test.suite_name || null,
+      trigger_id: test.trigger_id || null,
+      trigger_suite_name: test.trigger_suite_name || null,
+      started_at_ms: test.started_at_ms || null,
+    }));
+    const passed = tests.filter(test => test.status === 'passed').length;
+    const failed = tests.filter(test => test.status === 'failed').length;
+    const known = tests.filter(test => test.status === 'known_miss').length;
+    const running = tests.filter(test => test.status === 'running').length;
+    const skipped = tests.filter(test => test.status === 'skipped').length;
+    const notRun = tests.filter(test => test.status === 'not_run').length;
+    return {
+      suite_id: 'all-tests',
+      suite_name: 'All tests',
+      description: 'Every official test from every suite, using each test’s latest result.',
+      status: running ? 'running' : (failed ? 'failed' : (passed || known ? 'passed' : 'idle')),
+      passed,
+      failed,
+      known_failed: known,
+      running,
+      skipped,
+      not_run: notRun,
+      total: tests.length,
+      tests,
+    };
+  }
 
-    $('detail-suite-name').textContent = suiteDisplayName(board);
+  function renderDetailView() {
+    const showingRun = Boolean(state.selectedRunId);
+    const isLive = showingRun && state.liveBoard && state.liveBoard.run_id === state.selectedRunId;
+    const board = showingRun
+      ? (isLive ? state.liveBoard : (state.viewRun || {}))
+      : allTestsBoard();
+    const previous = showingRun
+      ? (isLive ? (state.liveBoard.previous || findPrevious(state.runs, state.liveBoard)) : state.viewPrevious)
+      : null;
+
+    $('back-to-suites').hidden = !showingRun;
+    $('detail-suite-name').textContent = showingRun ? suiteDisplayName(board) : 'All tests';
     const contextParts = [];
     if (board.description) contextParts.push(board.description);
     else if (board.name && board.name !== suiteDisplayName(board)) contextParts.push(board.name);
     if (board.started_at_ms) contextParts.push(formatDateTime(board.started_at_ms));
-    $('detail-context').textContent = contextParts.join(' · ') || 'Saved test suite';
+    $('detail-context').textContent = contextParts.join(' · ') || (showingRun ? 'Saved test suite' : 'Every official test from every suite');
 
     const rate = passRate(board);
     const tone = suiteTone(board);
@@ -447,6 +519,7 @@
       return `Line ${details.diff.line}: expected ${details.diff.expected} → got ${details.diff.actual}`;
     }
     if (test.status === 'running') return 'In progress…';
+    if (test.status === 'not_run') return 'Not published yet';
     return test.reason || details.error || '—';
   }
 
@@ -492,6 +565,7 @@
     $('cnt-running').textContent = String(board.running || 0);
     $('cnt-passed').textContent = String(board.passed || 0);
     $('cnt-skipped').textContent = String(board.skipped || 0);
+    $('cnt-not-run').textContent = String(board.not_run || tests.filter(test => test.status === 'not_run').length);
 
     for (const btn of document.querySelectorAll('[data-filter]')) {
       btn.setAttribute('aria-pressed', String(btn.dataset.filter === state.filter));
@@ -529,20 +603,25 @@
 
     const groups = new Map();
     for (const test of visible) {
-      const key = test.group || 'tests';
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(test);
+      const trigger = triggerGroup(test, board);
+      if (!groups.has(trigger.key)) {
+        groups.set(trigger.key, { key: trigger.key, name: trigger.name, started: trigger.started, items: [] });
+      }
+      groups.get(trigger.key).items.push(test);
     }
+    const orderedGroups = [...groups.values()].sort((left, right) => right.started - left.started);
 
     const sections = [];
-    for (const [groupName, items] of groups.entries()) {
+    for (const group of orderedGroups) {
+      const items = group.items;
+      const open = groupIsOpen(group.key, items);
       const gPassed = items.filter(t => t.status === 'passed').length;
       const gFailed = items.filter(t => t.status === 'failed').length;
       const gKnown = items.filter(t => t.status === 'known_miss').length;
       const gDecided = gPassed + gFailed + gKnown;
       const gPct = gDecided ? Math.round((gPassed / gDecided) * 100) : 0;
 
-      const rows = items.map(test => {
+      const rows = !open ? [] : items.map(test => {
         const expandable = hasDetails(test);
         const isOpen = expandable && state.expanded.has(test.test_id);
         const tone = TONES[test.status] || 'neutral';
@@ -577,7 +656,17 @@
           el('span', { className: 'chevron' }, expandable ? svgIcon('chevron') : null),
         );
 
-        return el('div', { className: 'test-row', 'data-status': test.status }, main, isOpen ? renderDetail(test) : null);
+        return el(
+          'div',
+          {
+            className: 'test-row',
+            'data-status': test.status,
+            'data-test-id': test.test_id,
+            'data-focus': String(state.selectedTestId === test.test_id),
+          },
+          main,
+          isOpen ? renderDetail(test) : null,
+        );
       });
 
       sections.push(
@@ -585,9 +674,18 @@
           'div',
           { className: 'group-section' },
           el(
-            'div',
-            { className: 'group-head' },
-            el('span', { className: 'group-name', textContent: groupDisplayName(groupName, items) }),
+            'button',
+            {
+              type: 'button',
+              className: 'group-head',
+              'aria-expanded': String(open),
+              onclick: () => {
+                if (state.expandedGroups.has(group.key)) state.expandedGroups.delete(group.key);
+                else state.expandedGroups.add(group.key);
+                render();
+              },
+            },
+            el('span', { className: 'group-name', textContent: group.name }),
             el(
               'div',
               { className: 'group-meta' },
@@ -599,6 +697,7 @@
                 el('div', { className: 'seg seg-known', style: `width:${(gKnown / items.length) * 100}%` }),
                 el('div', { className: 'seg seg-failed', style: `width:${(gFailed / items.length) * 100}%` }),
               ),
+              el('span', { className: 'group-chevron', textContent: open ? '▾' : '▸' }),
             ),
           ),
           ...rows,
@@ -606,14 +705,24 @@
       );
     }
     body.replaceChildren(...sections);
+    focusSelectedTest();
+  }
+
+  function focusSelectedTest() {
+    if (!state.selectedTestId) return;
+    const row = document.querySelector(`[data-test-id="${CSS.escape(state.selectedTestId)}"]`);
+    if (row) row.scrollIntoView({ block: 'center' });
   }
 
   function render() {
-    const inDetail = Boolean(state.selectedRunId);
-    $('suites-view').hidden = inDetail;
-    $('detail-view').hidden = !inDetail;
-    if (inDetail) renderDetailView();
-    else renderSuitesView();
+    const showingRun = Boolean(state.selectedRunId);
+    $('suites-view').hidden = showingRun;
+    $('detail-view').hidden = false;
+    $('suites-subtitle').textContent = showingRun
+      ? 'One saved suite run. Use the back button to return to All tests.'
+      : 'All official tests from every suite, using each test’s latest result.';
+    renderDetailView();
+    if (!showingRun) renderSuitesView();
   }
 
   async function openSuite(runId, pushHistory = true) {
@@ -623,10 +732,13 @@
     $('search-input').value = '';
     state.expanded.clear();
     state.autoExpandedRunId = null;
+    if (state.selectedTestId) state.expanded.add(state.selectedTestId);
     if (pushHistory) {
       const url = new URL(location.href);
       url.searchParams.set('run', runId);
-      history.pushState({ run: runId }, '', url);
+      if (state.selectedTestId) url.searchParams.set('test', state.selectedTestId);
+      else url.searchParams.delete('test');
+      history.pushState({ run: runId, test: state.selectedTestId }, '', url);
     }
     if (state.liveBoard && state.liveBoard.run_id === runId) {
       state.viewRun = state.liveBoard;
@@ -657,6 +769,23 @@
     if (pushHistory) {
       const url = new URL(location.href);
       url.searchParams.delete('run');
+      if (state.selectedTestId) url.searchParams.set('test', state.selectedTestId);
+      else url.searchParams.delete('test');
+      history.pushState({ test: state.selectedTestId }, '', url);
+    }
+    render();
+  }
+
+  function showAllTests(pushHistory = true) {
+    state.selectedRunId = null;
+    state.viewRun = null;
+    state.viewPrevious = null;
+    state.selectedTestId = null;
+    state.testStatus = '';
+    if (pushHistory) {
+      const url = new URL(location.href);
+      url.searchParams.delete('run');
+      url.searchParams.delete('test');
       history.pushState({}, '', url);
     }
     render();
@@ -676,6 +805,10 @@
       state.runs = payload.runs;
     }
     render();
+    renderLaunchSuites();
+    if (snapshot && snapshot.status && snapshot.status !== 'running') {
+      loadCatalogTests();
+    }
   }
 
   function connect() {
@@ -696,7 +829,78 @@
     socket.addEventListener('error', () => socket.close());
   }
 
+  function setRunStatus(text) {
+    $('run-suite-status').textContent = text || '';
+  }
+
+  function renderLaunchSuites() {
+    const select = $('suite-select');
+    const selected = select.value;
+    select.replaceChildren(
+      ...state.launchSuites.map(suite => el('option', { value: suite.suite_id, textContent: suite.name })),
+    );
+    if (state.launchSuites.some(suite => suite.suite_id === selected)) {
+      select.value = selected;
+    } else if (state.launchSuites.some(suite => suite.suite_id === 'all-tests')) {
+      select.value = 'all-tests';
+    }
+    const busy = state.launching || state.runs.some(run => run.status === 'running');
+    $('run-suite').disabled = busy || state.launchSuites.length === 0;
+  }
+
+  async function loadCatalogTests() {
+    try {
+      const response = await fetch('/dashboard/scorecard/tests');
+      if (!response.ok) return;
+      const payload = await response.json();
+      state.catalogTests = Array.isArray(payload.tests) ? payload.tests : [];
+      render();
+    } catch {
+      setRunStatus('Could not load official tests');
+    }
+  }
+
+  async function loadLaunchSuites() {
+    try {
+      const response = await fetch('/dashboard/scorecard/suites');
+      if (!response.ok) return;
+      const payload = await response.json();
+      state.launchSuites = Array.isArray(payload.suites) ? payload.suites : [];
+      renderLaunchSuites();
+    } catch {
+      setRunStatus('Could not load runnable suites');
+    }
+  }
+
+  async function runSelectedSuite(event) {
+    event.preventDefault();
+    const suiteId = $('suite-select').value;
+    if (!suiteId || state.launching) return;
+    state.launching = true;
+    renderLaunchSuites();
+    setRunStatus('Starting…');
+    try {
+      const response = await fetch('/dashboard/scorecard/launch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suite_id: suiteId }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setRunStatus(payload.error || payload.message || 'Could not start the suite');
+        return;
+      }
+      setRunStatus(`Started ${payload.name || suiteId}`);
+    } catch {
+      setRunStatus('Could not start the suite');
+    } finally {
+      state.launching = false;
+      renderLaunchSuites();
+    }
+  }
+
   $('back-to-suites').addEventListener('click', () => closeSuite(true));
+  $('run-suite-form').addEventListener('submit', runSelectedSuite);
 
   $('suite-filter-chips').addEventListener('click', event => {
     const btn = event.target.closest('[data-suite-filter]');
@@ -723,8 +927,9 @@
   });
 
   $('toggle-failures').addEventListener('click', () => {
-    const isLive = state.liveBoard && state.liveBoard.run_id === state.selectedRunId;
-    const board = isLive ? state.liveBoard : (state.viewRun || {});
+    const showingRun = Boolean(state.selectedRunId);
+    const isLive = showingRun && state.liveBoard && state.liveBoard.run_id === state.selectedRunId;
+    const board = showingRun ? (isLive ? state.liveBoard : (state.viewRun || {})) : allTestsBoard();
     const failIds = (board.tests || []).filter(t => t.status === 'failed' || t.status === 'known_miss').map(t => t.test_id);
     const allOpen = failIds.length > 0 && failIds.every(id => state.expanded.has(id));
     if (allOpen) {
@@ -732,15 +937,20 @@
       $('toggle-failures').textContent = 'Expand failures';
     } else {
       failIds.forEach(id => state.expanded.add(id));
+      for (const test of board.tests || []) {
+        if (failIds.includes(test.test_id)) state.expandedGroups.add(triggerGroup(test, board).key);
+      }
       $('toggle-failures').textContent = 'Collapse failures';
     }
     renderDetailView();
   });
 
   window.addEventListener('popstate', () => {
-    const runId = new URLSearchParams(location.search).get('run');
+    const params = new URLSearchParams(location.search);
+    const runId = params.get('run');
+    state.selectedTestId = params.get('test');
     if (runId) openSuite(runId, false);
-    else closeSuite(false);
+    else showAllTests(false);
   });
 
   setInterval(() => {
@@ -751,8 +961,11 @@
     .then(response => response.json())
     .then(payload => {
       applyPayload(payload);
-      if (state.selectedRunId) openSuite(state.selectedRunId, false);
+      if (state.selectedRunId && !state.selectedTestId) openSuite(state.selectedRunId, false);
+      else render();
     })
     .catch(() => setLiveStatus('offline', 'Offline'));
+  loadLaunchSuites();
+  loadCatalogTests();
   connect();
 })();

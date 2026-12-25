@@ -10,6 +10,8 @@ mod qwen;
 mod scheduler;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_calling_tests;
 mod vision;
 mod worker;
 
@@ -484,6 +486,9 @@ fn dashboard_routes(runtime: dashboard::Runtime) -> Router<App> {
         .route("/scorecard/data", get(dashboard::scorecard::data))
         .route("/scorecard/runs", get(dashboard::scorecard::runs))
         .route("/scorecard/runs/{run_id}", get(dashboard::scorecard::run_by_id))
+        .route("/scorecard/suites", get(dashboard::scorecard::suites))
+        .route("/scorecard/tests", get(dashboard::scorecard::tests))
+        .route("/scorecard/launch", post(dashboard::scorecard::launch_suite))
         .route("/scorecard/events", post(dashboard::scorecard::ingest))
         .route("/scorecard/ws", get(dashboard::scorecard::ws))
         .route("/scorecard.css", get(|| async {

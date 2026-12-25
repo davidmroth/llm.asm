@@ -10,7 +10,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from .board import apply_event, empty_snapshot
-from .event import ScoreEvent
+from .event import ScoreEvent, stamp_trigger
 
 
 class ScoreSink(Protocol):
@@ -70,8 +70,9 @@ class FanoutSink:
         self.sinks = sinks
 
     def publish(self, event: ScoreEvent) -> None:
+        stamped = stamp_trigger(event)
         for sink in self.sinks:
-            sink.publish(event)
+            sink.publish(stamped)
 
 
 def default_sink() -> FanoutSink:

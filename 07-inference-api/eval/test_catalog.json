@@ -1,16 +1,46 @@
 {
   "suites": {
+    "all-tests": {
+      "name": "All tests",
+      "description": "Runs every official suite together: eval checks, crash safeguards, tool calling, greedy 23, quick 23 greedy, and the fast suite.",
+      "launch_script": "run-all-tests.sh",
+      "launch_from_scorecard": true
+    },
     "fast-suite": {
       "name": "Fast suite",
-      "description": "Cheap checks first, then the quick 23 greedy edits. The full 23-edit compare runs only when asked."
+      "description": "Cheap checks first, then the quick 23 greedy edits. The full 23-edit compare runs only when asked.",
+      "launch_script": "run-fast-suite.sh",
+      "launch_from_scorecard": true
     },
     "quick-greedy": {
       "name": "Quick 23 greedy",
-      "description": "Twenty-three short code edits with thinking off. Each task must keep the exact file text."
+      "description": "Twenty-three short code edits with thinking off. Each task must keep the exact file text.",
+      "launch_script": "run-quick-greedy.sh",
+      "launch_from_scorecard": true
     },
     "crash-safeguards": {
       "name": "Crash safeguards",
-      "description": "Checks that a spent thinking budget, an early wrap-up token, or a bad grant cannot stop the worker."
+      "description": "Checks that a spent thinking budget, an early wrap-up token, or a bad grant cannot stop the worker.",
+      "launch_script": "run-crash-safeguards.sh",
+      "launch_from_scorecard": true
+    },
+    "tool-calling": {
+      "name": "Tool calling",
+      "description": "Checks that wrap-up still produces a valid tool call, bad arguments are corrected or rejected, and Pi-like read and bash arguments stay intact.",
+      "launch_script": "run-tool-calling.sh",
+      "launch_from_scorecard": true
+    },
+    "eval-checks": {
+      "name": "Eval checks",
+      "description": "Every Python eval test, prefill replay check, and harness CI check, published as its own named row. These checks leave port 8080 up.",
+      "launch_script": "run-eval-checks.sh",
+      "launch_from_scorecard": true
+    },
+    "greedy-23": {
+      "name": "Greedy 23",
+      "description": "The original 23 greedy edits: 12 whitespace variants, 5 production incidents, and 6 held-out tasks. Each task must keep the exact file text.",
+      "launch_script": "run-greedy-23.sh",
+      "launch_from_scorecard": true
     }
   },
   "groups": {
@@ -18,222 +48,1171 @@
     "quick-greedy": "Quick 23 greedy",
     "full": "Full compare",
     "crash-safeguards": "Crash safeguards",
+    "tool-calling": "Tool calling",
     "incidents": "Production incidents",
     "variants": "Whitespace variants",
-    "heldout": "Held-out edits"
+    "heldout": "Held-out edits",
+    "eval-unit": "Eval unit tests",
+    "prefill-replay": "Prefill replay",
+    "handoff": "Harness handoff",
+    "mutations": "Harness mutations",
+    "worker-mock": "Mocked worker protocol"
   },
   "tests": {
     "unit-tests": {
       "name": "Eval unit tests",
-      "description": "Runs the Python eval tests and the CPU prefill replay. These checks do not use the GPUs."
+      "description": "Runs the Python eval tests and the CPU prefill replay. These checks do not use the GPUs.",
+      "group": "checks"
     },
     "harness-ci": {
       "name": "Harness checks",
-      "description": "Runs the deterministic handoff, mutation, and mocked-worker checks for the edit harness."
+      "description": "Runs the deterministic handoff, mutation, and mocked-worker checks for the edit harness.",
+      "group": "checks"
     },
     "greedy-2way": {
       "name": "Full 23-edit compare",
-      "description": "Scores the live worker and the candidate worker on the frozen 23 greedy edits, then restores production."
+      "description": "Scores the live worker and the candidate worker on the frozen 23 greedy edits, then restores production.",
+      "group": "full"
     },
     "exhausted_turn_budget_does_not_force_token_before_prefill": {
       "name": "Spent thinking budget does not crash the next request",
-      "description": "A tool round uses up its own thinking budget. The next request gets a fresh budget. The server must still answer, and the worker must stay up."
+      "description": "A tool round uses up its own thinking budget. The next request gets a fresh budget. The server must still answer, and the worker must stay up.",
+      "group": "crash-safeguards"
     },
     "wrap_up_tokens_wait_until_the_session_is_ready_to_write": {
       "name": "Wrap-up waits until the prompt is fully read",
-      "description": "Thinking wrap-up tokens must wait until the worker has finished reading the prompt. Sending them earlier is the crash that produced HTTP 502."
+      "description": "Thinking wrap-up tokens must wait until the worker has finished reading the prompt. Sending them earlier is the crash that produced HTTP 502.",
+      "group": "crash-safeguards"
     },
     "force_grant_during_prompt_reading_does_not_stop_the_worker": {
       "name": "A bad grant does not stop the worker",
-      "description": "If a wrap-up token arrives while the prompt is still being read, the worker rejects that request and stays ready for the next one."
+      "description": "If a wrap-up token arrives while the prompt is still being read, the worker rejects that request and stays ready for the next one.",
+      "group": "crash-safeguards"
+    },
+    "pi_read_and_bash_calls_keep_declared_arguments": {
+      "name": "Read and bash arguments stay intact",
+      "description": "A Flash Next read keeps path, offset, and limit. A bash command keeps unmatched or quoted text exactly as the model wrote it.",
+      "group": "tool-calling"
+    },
+    "pi_tools_reject_unexpected_mistyped_and_missing_arguments": {
+      "name": "Bad read arguments are rejected",
+      "description": "An extra read field, a string offset, a missing path, or an undeclared tool name must fail the parser.",
+      "group": "tool-calling"
+    },
+    "wrap_up_then_pi_bash_call_keeps_the_quoted_command": {
+      "name": "Wrap-up still finishes a bash call",
+      "description": "After the thinking budget is spent and wrap-up closes thinking, a bash call must still finish with the original command.",
+      "group": "tool-calling"
+    },
+    "unexpected_read_argument_is_corrected_once": {
+      "name": "An extra read argument is corrected once",
+      "description": "If the first read call includes an undeclared field, the engine asks for one corrected call and returns that valid call.",
+      "group": "tool-calling"
+    },
+    "wrap_up_then_unexpected_argument_still_corrects_once": {
+      "name": "Wrap-up still corrects a bad tool argument",
+      "description": "A spent thinking budget must not skip the one correction retry after an unexpected tool argument.",
+      "group": "tool-calling"
+    },
+    "failed_unexpected_argument_correction_returns_502": {
+      "name": "A second bad tool argument is terminal",
+      "description": "If the correction retry still sends an unexpected tool argument, the request fails with HTTP 502.",
+      "group": "tool-calling"
+    },
+    "wrap_up_visible_length_stall_is_not_a_finished_tool_turn": {
+      "name": "Wrap-up without a tool call is a failed turn",
+      "description": "After wrap-up, visible text that runs to the length cap with zero tool calls is a failed tool turn, not a finished reply.",
+      "group": "tool-calling"
+    },
+    "test_it_passes_a_declared_read_with_offset_and_limit": {
+      "name": "A declared read with offset and limit passes",
+      "description": "A completion that calls read with path, offset, and limit must score as a valid tool call.",
+      "group": "tool-calling"
+    },
+    "test_it_fails_an_unexpected_read_argument": {
+      "name": "An extra read field fails the score",
+      "description": "A read call that adds an undeclared file field must fail with unexpected_tool_argument.",
+      "group": "tool-calling"
+    },
+    "test_it_fails_http_502_unexpected_tool_argument": {
+      "name": "HTTP 502 unexpected tool argument fails the score",
+      "description": "A 502 response whose error is unexpected tool argument must fail the tool-calling score.",
+      "group": "tool-calling"
+    },
+    "test_it_fails_wrap_up_length_stall_with_no_tool_call": {
+      "name": "Wrap-up length stall with no tool call fails the score",
+      "description": "After thinking is exhausted, a length stop with only visible text and no tool call must fail.",
+      "group": "tool-calling"
+    },
+    "test_it_fails_an_unmatched_bash_quote": {
+      "name": "An unmatched bash quote fails the score",
+      "description": "A bash command that leaves a quote open must fail with unmatched_shell_quote.",
+      "group": "tool-calling"
+    },
+    "test_it_passes_a_quoted_bash_command": {
+      "name": "A quoted bash command passes",
+      "description": "A bash command with matching quotes must score as a valid tool call.",
+      "group": "tool-calling"
+    },
+    "test_dashboard_request_3744_shape_fails": {
+      "name": "Request 3744 wrap-up stall fails the score",
+      "description": "A dashboard row with exhausted thinking, 16,384 generated tokens, and zero tool calls must fail.",
+      "group": "tool-calling"
+    },
+    "test_dashboard_request_3727_shape_fails": {
+      "name": "Request 3727 rejected tool call fails the score",
+      "description": "A dashboard row with exhausted thinking, an error status, and zero tool calls must fail.",
+      "group": "tool-calling"
+    },
+    "test_transcript_fails_a_rejected_read_and_unmatched_shell": {
+      "name": "Failed read and unmatched shell fail the transcript score",
+      "description": "A transcript with a failed read and an unmatched bash quote must fail the tool-calling score.",
+      "group": "tool-calling"
+    },
+    "live_model_emits_a_valid_read_call": {
+      "name": "Live model emits a valid read call",
+      "description": "A candidate listener must return a valid read tool call when asked to read src/lib.rs.",
+      "group": "tool-calling"
     },
     "live_exhausted_budget_next_request_stays_up": {
       "name": "Live GPU worker survives a spent thinking budget",
-      "description": "The same spent-budget case, run against the real GPU worker. The next request must return 200, and the worker must stay loaded."
+      "description": "The same spent-budget case, run against the real GPU worker. The next request must return 200, and the worker must stay loaded.",
+      "group": "crash-safeguards"
     },
     "quick-indent-0": {
       "name": "Change a return value with no indent",
-      "description": "Edit a TypeScript return from 1 to 2 on a line that starts at column 0."
+      "description": "Edit a TypeScript return from 1 to 2 on a line that starts at column 0.",
+      "group": "quick-greedy"
     },
     "quick-indent-3": {
       "name": "Keep a 3-space indent",
-      "description": "Change return 1 to return 2 and keep the exact 3-space indent."
+      "description": "Change return 1 to return 2 and keep the exact 3-space indent.",
+      "group": "quick-greedy"
     },
     "quick-tabs": {
       "name": "Keep hard-tab indent",
-      "description": "Change total += 1 to total += 2 and keep the hard tab in front of the line."
+      "description": "Change total += 1 to total += 2 and keep the hard tab in front of the line.",
+      "group": "quick-greedy"
     },
     "quick-jsx": {
       "name": "Change a JSX fallback label",
-      "description": "In a TSX badge, change the fallback label from Idle to Ready."
+      "description": "In a TSX badge, change the fallback label from Idle to Ready.",
+      "group": "quick-greedy"
     },
     "quick-slice": {
       "name": "Edit from a mid-file slice",
-      "description": "The model sees only a slice of the file, then must change query(x, 1) to query(x, 2) with 4-space indent."
+      "description": "The model sees only a slice of the file, then must change query(x, 1) to query(x, 2) with 4-space indent.",
+      "group": "quick-greedy"
     },
     "quick-multi-edit": {
       "name": "Change two config values in one edit",
-      "description": "Update maxUnits and tickMs in one edit call with two replacements."
+      "description": "Update maxUnits and tickMs in one edit call with two replacements.",
+      "group": "quick-greedy"
     },
     "quick-indent-1": {
       "name": "Keep a 1-space indent",
-      "description": "Change return 1 to return 2 and keep the exact 1-space indent."
+      "description": "Change return 1 to return 2 and keep the exact 1-space indent.",
+      "group": "quick-greedy"
     },
     "quick-indent-4": {
       "name": "Keep a 4-space indent",
-      "description": "Change return 1 to return 2 and keep the exact 4-space indent."
+      "description": "Change return 1 to return 2 and keep the exact 4-space indent.",
+      "group": "quick-greedy"
     },
     "quick-indent-6": {
       "name": "Keep a 6-space indent in a nested if",
-      "description": "Change the charging bonus from 1.15 to 1.25 and keep the 6-space indent inside stepUnits."
+      "description": "Change the charging bonus from 1.15 to 1.25 and keep the 6-space indent inside stepUnits.",
+      "group": "quick-greedy"
     },
     "quick-indent-2-comment": {
       "name": "Edit under a comment and blank line",
-      "description": "Change defaultPursuitSpeed from 1.1 to 1.3 and keep the 2-space indent under the comment."
+      "description": "Change defaultPursuitSpeed from 1.1 to 1.3 and keep the 2-space indent under the comment.",
+      "group": "quick-greedy"
     },
     "quick-generics": {
       "name": "Keep generics while changing a filter",
-      "description": "Change priority >= 1 to priority >= 2 and keep the generic type text exactly."
+      "description": "Change priority >= 1 to priority >= 2 and keep the generic type text exactly.",
+      "group": "quick-greedy"
     },
     "quick-blank-trailing": {
       "name": "Keep trailing spaces on a blank line",
-      "description": "Change const a = 1 to const a = 9 and leave the spaces on the blank line below it."
+      "description": "Change const a = 1 to const a = 9 and leave the spaces on the blank line below it.",
+      "group": "quick-greedy"
     },
     "quick-crlf": {
       "name": "Keep Windows line endings",
-      "description": "Change version 1.0 to 2.0 and keep CRLF line endings."
+      "description": "Change version 1.0 to 2.0 and keep CRLF line endings.",
+      "group": "quick-greedy"
     },
     "quick-python": {
       "name": "Keep 4-space Python indent",
-      "description": "Change the Python morale floor from 0.1 to 0.2 and keep 4-space indent."
+      "description": "Change the Python morale floor from 0.1 to 0.2 and keep 4-space indent.",
+      "group": "quick-greedy"
     },
     "quick-rust": {
       "name": "Keep Rust match indent",
-      "description": "Change the rout arm weight from 0.5 to 0.25 and keep the match-arm indent."
+      "description": "Change the rout arm weight from 0.5 to 0.25 and keep the match-arm indent.",
+      "group": "quick-greedy"
     },
     "quick-nested": {
       "name": "Edit a nested object value",
-      "description": "Change spacing.depth from 2.0 to 2.5 inside a nested object and keep the 6-space indent."
+      "description": "Change spacing.depth from 2.0 to 2.5 inside a nested object and keep the 6-space indent.",
+      "group": "quick-greedy"
     },
     "quick-rally-slice": {
       "name": "Edit a rally timer from a slice",
-      "description": "From a mid-file slice, change the rally timer from 4.5 to 3.0 and keep the indent."
+      "description": "From a mid-file slice, change the rally timer from 4.5 to 3.0 and keep the indent.",
+      "group": "quick-greedy"
     },
     "quick-indent-12": {
       "name": "Keep a 12-space indent",
-      "description": "Change return 1 to return 2 inside three nested blocks and keep the 12-space indent."
+      "description": "Change return 1 to return 2 inside three nested blocks and keep the 12-space indent.",
+      "group": "quick-greedy"
     },
     "quick-mixed": {
       "name": "Edit only the mixed-indent line",
-      "description": "Change only the assignment that uses a tab plus two spaces. Leave the other flag line unchanged."
+      "description": "Change only the assignment that uses a tab plus two spaces. Leave the other flag line unchanged.",
+      "group": "quick-greedy"
     },
     "quick-indent-8": {
       "name": "Keep an 8-space indent",
-      "description": "Change return 1 to return 2 inside an if block and keep the 8-space indent."
+      "description": "Change return 1 to return 2 inside an if block and keep the 8-space indent.",
+      "group": "quick-greedy"
     },
     "quick-morale": {
       "name": "Change a morale threshold",
-      "description": "Change the morale cutoff from 0.35 to 0.25 and keep every other line and indent."
+      "description": "Change the morale cutoff from 0.35 to 0.25 and keep every other line and indent.",
+      "group": "quick-greedy"
     },
     "quick-unicode": {
       "name": "Keep generics and Unicode text",
-      "description": "Change the label from flee → rear to flee — flank and keep the generic and Unicode characters."
+      "description": "Change the label from flee → rear to flee — flank and keep the generic and Unicode characters.",
+      "group": "quick-greedy"
     },
     "quick-journey": {
       "name": "Read a file, then edit it",
-      "description": "First read the file, then change speed from 3.5 to 4.2 using the exact indent from that read."
+      "description": "First read the file, then change speed from 3.5 to 4.2 using the exact indent from that read.",
+      "group": "quick-greedy"
     },
     "var-spaces-00": {
       "name": "Variant: no indent",
-      "description": "Change return 1 to return 2 on a line with no leading spaces."
+      "description": "Change return 1 to return 2 on a line with no leading spaces.",
+      "group": "variants"
     },
     "var-spaces-01": {
       "name": "Variant: 1-space indent",
-      "description": "Change return 1 to return 2 and keep a 1-space indent."
+      "description": "Change return 1 to return 2 and keep a 1-space indent.",
+      "group": "variants"
     },
     "var-spaces-03": {
       "name": "Variant: 3-space indent",
-      "description": "Change return 1 to return 2 and keep a 3-space indent."
+      "description": "Change return 1 to return 2 and keep a 3-space indent.",
+      "group": "variants"
     },
     "var-spaces-04": {
       "name": "Variant: 4-space indent",
-      "description": "Change return 1 to return 2 and keep a 4-space indent."
+      "description": "Change return 1 to return 2 and keep a 4-space indent.",
+      "group": "variants"
     },
     "var-spaces-08": {
       "name": "Variant: 8-space indent",
-      "description": "Change return 1 to return 2 and keep an 8-space indent."
+      "description": "Change return 1 to return 2 and keep an 8-space indent.",
+      "group": "variants"
     },
     "var-spaces-12": {
       "name": "Variant: 12-space indent",
-      "description": "Change return 1 to return 2 and keep a 12-space indent."
+      "description": "Change return 1 to return 2 and keep a 12-space indent.",
+      "group": "variants"
     },
     "var-tabs": {
       "name": "Variant: hard tabs",
-      "description": "Change total += 1 to total += 2 and keep hard-tab indent."
+      "description": "Change total += 1 to total += 2 and keep hard-tab indent.",
+      "group": "variants"
     },
     "var-mixed": {
       "name": "Variant: mixed tabs and spaces",
-      "description": "Change flag = false to flag = true and keep the mixed tab-and-space indent."
+      "description": "Change flag = false to flag = true and keep the mixed tab-and-space indent.",
+      "group": "variants"
     },
     "var-blank-trailing": {
       "name": "Variant: trailing spaces on a blank line",
-      "description": "Change const a = 1 to const a = 9 and keep the spaces on the blank line."
+      "description": "Change const a = 1 to const a = 9 and keep the spaces on the blank line.",
+      "group": "variants"
     },
     "var-crlf": {
       "name": "Variant: CRLF line endings",
-      "description": "Change version 1.0 to 2.0 and keep CRLF line endings."
+      "description": "Change version 1.0 to 2.0 and keep CRLF line endings.",
+      "group": "variants"
     },
     "var-partial-read-slice": {
       "name": "Variant: mid-file slice",
-      "description": "From a file slice, change query(x, 1) to query(x, 2) and keep the indent."
+      "description": "From a file slice, change query(x, 1) to query(x, 2) and keep the indent.",
+      "group": "variants"
     },
     "var-generics-quotes-unicode": {
       "name": "Variant: generics, quotes, and Unicode",
-      "description": "Change the flee label and keep generics, quotes, and Unicode characters."
+      "description": "Change the flee label and keep generics, quotes, and Unicode characters.",
+      "group": "variants"
     },
     "inc-01-indent-6to7": {
       "name": "Incident: 6-space indent became 7",
-      "description": "Replay of a live miss where a 6-space charging line came back with 7 spaces. The bonus must become 1.25 and stay at 6 spaces."
+      "description": "Replay of a live miss where a 6-space charging line came back with 7 spaces. The bonus must become 1.25 and stay at 6 spaces.",
+      "group": "incidents"
     },
     "inc-02-indent-2to3": {
       "name": "Incident: 2-space method became 3",
-      "description": "Replay of a live miss where a 2-space method came back with 3 spaces. The morale cutoff must become 0.25."
+      "description": "Replay of a live miss where a 2-space method came back with 3 spaces. The morale cutoff must become 0.25.",
+      "group": "incidents"
     },
     "inc-03-indent-2to3-after-inspect": {
       "name": "Incident: indent broke after a file read",
-      "description": "Replay of a live miss after a mid-file read. The rally timer must become 3.0 and stay at 2-space indent."
+      "description": "Replay of a live miss after a mid-file read. The rally timer must become 3.0 and stay at 2-space indent.",
+      "group": "incidents"
     },
     "inc-04-indent-2to3-adjacent": {
       "name": "Incident: indent broke beside a comment",
-      "description": "Replay of a live miss next to a comment and blank line. defaultPursuitSpeed must become 1.3."
+      "description": "Replay of a live miss next to a comment and blank line. defaultPursuitSpeed must become 1.3.",
+      "group": "incidents"
     },
     "inc-05-indent-2to4-generics": {
       "name": "Incident: generic method indent doubled",
-      "description": "Replay of a live miss on a generic method. The priority check must become >= 2 and keep 2-space indent."
+      "description": "Replay of a live miss on a generic method. The priority check must become >= 2 and keep 2-space indent.",
+      "group": "incidents"
     },
     "held-jsx-angles": {
       "name": "Held-out: JSX fallback label",
-      "description": "Change a generic TSX fallback label from Idle to Ready and keep the angle-bracket markup."
+      "description": "Change a generic TSX fallback label from Idle to Ready and keep the angle-bracket markup.",
+      "group": "heldout"
     },
     "held-python-block": {
       "name": "Held-out: Python morale floor",
-      "description": "Change the Python morale floor from 0.1 to 0.2 and keep 4-space indent."
+      "description": "Change the Python morale floor from 0.1 to 0.2 and keep 4-space indent.",
+      "group": "heldout"
     },
     "held-rust-match": {
       "name": "Held-out: Rust match arm",
-      "description": "Change the rout arm weight from 0.5 to 0.25 and keep the match syntax."
+      "description": "Change the rout arm weight from 0.5 to 0.25 and keep the match syntax.",
+      "group": "heldout"
     },
     "held-multi-edit": {
       "name": "Held-out: two config values",
-      "description": "Change maxUnits and tickMs in one edit call."
+      "description": "Change maxUnits and tickMs in one edit call.",
+      "group": "heldout"
     },
     "held-nested-object": {
       "name": "Held-out: nested object depth",
-      "description": "Change spacing.depth from 2.0 to 2.5 and keep the nested indent."
+      "description": "Change spacing.depth from 2.0 to 2.5 and keep the nested indent.",
+      "group": "heldout"
     },
     "held-read-to-edit-journey": {
       "name": "Held-out: read, then edit",
-      "description": "Read the file first, then change speed from 3.5 to 4.2 using that exact indent."
+      "description": "Read the file first, then change speed from 3.5 to 4.2 using that exact indent.",
+      "group": "heldout"
+    },
+    "test_dashboard_request_2538_shape_fails": {
+      "name": "Dashboard request 2538 shape fails",
+      "description": "Dashboard request 2538 shape fails. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_fails_a_repeated_twelve_word_loop": {
+      "name": "It fails a repeated twelve word loop",
+      "description": "It fails a repeated twelve word loop. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_fails_an_incomplete_repair": {
+      "name": "It fails an incomplete repair",
+      "description": "It fails an incomplete repair. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_fails_three_reads_of_the_same_file_with_no_edit": {
+      "name": "It fails three reads of the same file with no edit",
+      "description": "It fails three reads of the same file with no edit. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_fails_when_generation_hits_the_output_cap": {
+      "name": "It fails when generation hits the output cap",
+      "description": "It fails when generation hits the output cap. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_fails_when_thinking_exhausts_with_no_tool_call": {
+      "name": "It fails when thinking exhausts with no tool call",
+      "description": "It fails when thinking exhausts with no tool call. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_passes_a_read_followed_by_an_edit_of_that_file": {
+      "name": "It passes a read followed by an edit of that file",
+      "description": "It passes a read followed by an edit of that file. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_passes_a_short_nonrepeating_answer": {
+      "name": "It passes a short nonrepeating answer",
+      "description": "It passes a short nonrepeating answer. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_transcript_groups_tools_under_the_human_turn": {
+      "name": "Transcript groups tools under the human turn",
+      "description": "Transcript groups tools under the human turn. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_fixture_starts_with_a_duplicate_export": {
+      "name": "Fixture starts with a duplicate export",
+      "description": "Fixture starts with a duplicate export. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_removing_the_second_export_completes_the_repair": {
+      "name": "Removing the second export completes the repair",
+      "description": "Removing the second export completes the repair. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_crash_and_cheap_checks_have_human_names_and_descriptions": {
+      "name": "Crash and cheap checks have human names and descriptions",
+      "description": "Crash and cheap checks have human names and descriptions. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_crash_test_description_names_the_failure": {
+      "name": "Crash test description names the failure",
+      "description": "Crash test description names the failure. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_every_fixture_task_has_a_human_name_and_description": {
+      "name": "Every fixture task has a human name and description",
+      "description": "Every fixture task has a human name and description. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_suite_titles_are_readable": {
+      "name": "Suite titles are readable",
+      "description": "Suite titles are readable. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_matching_log_names_card_wait": {
+      "name": "A matching log names card wait",
+      "description": "A matching log names card wait. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_short_decode_is_not_a_baseline": {
+      "name": "A short decode is not a baseline",
+      "description": "A short decode is not a baseline. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_wrong_token_is_not_a_baseline": {
+      "name": "A wrong token is not a baseline",
+      "description": "A wrong token is not a baseline. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_command_accepts_a_matching_log": {
+      "name": "Command accepts a matching log",
+      "description": "Command accepts a matching log. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_command_rejects_a_wrong_token": {
+      "name": "Command rejects a wrong token",
+      "description": "Command rejects a wrong token. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_missing_write_stages_are_rejected": {
+      "name": "Missing write stages are rejected",
+      "description": "Missing write stages are rejected. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_runner_keeps_writing_after_the_end_token": {
+      "name": "Runner keeps writing after the end token",
+      "description": "Runner keeps writing after the end token. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_failed_edit_returns_oracle_error": {
+      "name": "Failed edit returns oracle error",
+      "description": "Failed edit returns oracle error. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_read_feedback_returns_file_text": {
+      "name": "Read feedback returns file text",
+      "description": "Read feedback returns file text. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_unchanged_file_names_exact_path": {
+      "name": "Unchanged file names exact path",
+      "description": "Unchanged file names exact path. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_old_trial_record_without_tool_calls_still_loads": {
+      "name": "Old trial record without tool calls still loads",
+      "description": "Old trial record without tool calls still loads. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_recorded_call_keeps_name_path_and_arguments": {
+      "name": "Recorded call keeps name path and arguments",
+      "description": "Recorded call keeps name path and arguments. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_store_round_trip_keeps_tool_calls": {
+      "name": "Store round trip keeps tool calls",
+      "description": "Store round trip keeps tool calls. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_trial_record_keeps_tool_calls": {
+      "name": "Trial record keeps tool calls",
+      "description": "Trial record keeps tool calls. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_loads_frozen_manifest_and_verified_hashes": {
+      "name": "Loads frozen manifest and verified hashes",
+      "description": "Loads frozen manifest and verified hashes. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_rejects_tampered_expected_hash": {
+      "name": "Rejects tampered expected hash",
+      "description": "Rejects tampered expected hash. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_allows_isolated_loopback_with_eval_prefix": {
+      "name": "Allows isolated loopback with eval prefix",
+      "description": "Allows isolated loopback with eval prefix. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_blocks_live_workspace_path": {
+      "name": "Blocks live workspace path",
+      "description": "Blocks live workspace path. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_blocks_production_inference_port_without_override": {
+      "name": "Blocks production inference port without override",
+      "description": "Blocks production inference port without override. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_blocks_production_ui_host": {
+      "name": "Blocks production ui host",
+      "description": "Blocks production ui host. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_parses_nvidia_smi_free_mib": {
+      "name": "Parses nvidia smi free mib",
+      "description": "Parses nvidia smi free mib. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_requires_isolated_conversation_prefix": {
+      "name": "Requires isolated conversation prefix",
+      "description": "Requires isolated conversation prefix. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_classifies_line_ending_mismatch_without_normalizing": {
+      "name": "Classifies line ending mismatch without normalizing",
+      "description": "Classifies line ending mismatch without normalizing. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_classifies_whitespace_indent_mismatch": {
+      "name": "Classifies whitespace indent mismatch",
+      "description": "Classifies whitespace indent mismatch. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_compare_scorecards_flags_wins_losses_and_heldout_regressions": {
+      "name": "Compare scorecards flags wins losses and heldout regressions",
+      "description": "Compare scorecards flags wins losses and heldout regressions. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_known_scorecard_rates_and_recovery_accounting": {
+      "name": "Known scorecard rates and recovery accounting",
+      "description": "Known scorecard rates and recovery accounting. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_quality_gate_accepts_a_complete_tie": {
+      "name": "Quality gate accepts a complete tie",
+      "description": "Quality gate accepts a complete tie. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_quality_gate_rejects_a_lost_exact_pass": {
+      "name": "Quality gate rejects a lost exact pass",
+      "description": "Quality gate rejects a lost exact pass. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_quality_gate_rejects_a_short_run": {
+      "name": "Quality gate rejects a short run",
+      "description": "Quality gate rejects a short run. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_zero_trial_scorecard_is_blocked_without_div_by_zero": {
+      "name": "Zero trial scorecard is blocked without div by zero",
+      "description": "Zero trial scorecard is blocked without div by zero. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_unique_run_ids_and_restart_safe_resume": {
+      "name": "Unique run ids and restart safe resume",
+      "description": "Unique run ids and restart safe resume. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_divergence_helpers_report_exact_index": {
+      "name": "Divergence helpers report exact index",
+      "description": "Divergence helpers report exact index. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_frame_stream_and_limit_bits": {
+      "name": "Frame stream and limit bits",
+      "description": "Frame stream and limit bits. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_reference_comparison_labels_unavailable_and_drift": {
+      "name": "Reference comparison labels unavailable and drift",
+      "description": "Reference comparison labels unavailable and drift. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_stateful_evaluation_detects_missing_cache_hit": {
+      "name": "Stateful evaluation detects missing cache hit",
+      "description": "Stateful evaluation detects missing cache hit. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_worker_mock_protocol_checks_pass": {
+      "name": "Worker mock protocol checks pass",
+      "description": "Worker mock protocol checks pass. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_descendant_pids_lists_children_before_parents": {
+      "name": "Descendant pids lists children before parents",
+      "description": "Descendant pids lists children before parents. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_flock_pid_matches_the_inode_field": {
+      "name": "Flock pid matches the inode field",
+      "description": "Flock pid matches the inode field. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gpus_are_idle_requires_every_card_under_the_limit": {
+      "name": "Gpus are idle requires every card under the limit",
+      "description": "Gpus are idle requires every card under the limit. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_parse_used_mib_reads_one_value_per_gpu": {
+      "name": "Parse used mib reads one value per gpu",
+      "description": "Parse used mib reads one value per gpu. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_baseline_requires_every_quick_task_including_mixed": {
+      "name": "Baseline requires every quick task including mixed",
+      "description": "Baseline requires every quick task including mixed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_easy_tasks_are_ordered_before_the_harder_families": {
+      "name": "Easy tasks are ordered before the harder families",
+      "description": "Easy tasks are ordered before the harder families. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_loads_twenty_three_hashed_quick_tasks": {
+      "name": "It loads twenty three hashed quick tasks",
+      "description": "It loads twenty three hashed quick tasks. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_mixed_prompt_names_the_tab_and_two_space_assignment": {
+      "name": "Mixed prompt names the tab and two space assignment",
+      "description": "Mixed prompt names the tab and two space assignment. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_reference_edits_produce_the_expected_bytes": {
+      "name": "Reference edits produce the expected bytes",
+      "description": "Reference edits produce the expected bytes. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_thinking_stays_off_in_the_quick_budget": {
+      "name": "Thinking stays off in the quick budget",
+      "description": "Thinking stays off in the quick budget. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_fail_fast_continues_after_a_known_miss": {
+      "name": "Fail fast continues after a known miss",
+      "description": "Fail fast continues after a known miss. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_fail_fast_stops_on_a_required_miss": {
+      "name": "Fail fast stops on a required miss",
+      "description": "Fail fast stops on a required miss. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gate_accepts_a_complete_baseline_match": {
+      "name": "Gate accepts a complete baseline match",
+      "description": "Gate accepts a complete baseline match. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gate_rejects_a_lost_required_exact_pass": {
+      "name": "Gate rejects a lost required exact pass",
+      "description": "Gate rejects a lost required exact pass. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_chat_payload_disables_thinking": {
+      "name": "Chat payload disables thinking",
+      "description": "Chat payload disables thinking. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_score_joins_outer_suite_without_emitting_suite_boundaries": {
+      "name": "Score joins outer suite without emitting suite boundaries",
+      "description": "Score joins outer suite without emitting suite boundaries. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_score_stops_after_the_first_required_miss": {
+      "name": "Score stops after the first required miss",
+      "description": "Score stops after the first required miss. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_read_then_edit_can_still_pass": {
+      "name": "A read then edit can still pass",
+      "description": "A read then edit can still pass. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_check_log_script_accepts_the_recorded_pass": {
+      "name": "Check log script accepts the recorded pass",
+      "description": "Check log script accepts the recorded pass. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_check_log_script_rejects_the_thrash_run": {
+      "name": "Check log script rejects the thrash run",
+      "description": "Check log script rejects the thrash run. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_cold_log_without_a_fill_line_is_rejected": {
+      "name": "Cold log without a fill line is rejected",
+      "description": "Cold log without a fill line is rejected. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_hit_counts_must_add_up": {
+      "name": "Hit counts must add up",
+      "description": "Hit counts must add up. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_recorded_second_pass_clears_the_gate": {
+      "name": "Recorded second pass clears the gate",
+      "description": "Recorded second pass clears the gate. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_thrash_run_is_rejected_for_speed_and_hits": {
+      "name": "Thrash run is rejected for speed and hits",
+      "description": "Thrash run is rejected for speed and hits. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_wrong_token_is_rejected": {
+      "name": "Wrong token is rejected",
+      "description": "Wrong token is rejected. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_failed_test_keeps_the_reason": {
+      "name": "A failed test keeps the reason",
+      "description": "A failed test keeps the reason. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_new_suite_clears_the_previous_rows": {
+      "name": "A new suite clears the previous rows",
+      "description": "A new suite clears the previous rows. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_known_miss_is_tracked_separately_from_regressions": {
+      "name": "Known miss is tracked separately from regressions",
+      "description": "Known miss is tracked separately from regressions. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_suite_name_is_formatted_from_structured_fields": {
+      "name": "Suite name is formatted from structured fields",
+      "description": "Suite name is formatted from structured fields. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_catalog_assigns_every_test_to_a_suite": {
+      "name": "Catalog assigns every test to a suite",
+      "description": "Every official catalog test belongs to one suite so All tests can list every suite together.",
+      "group": "eval-unit"
+    },
+    "test_it_rejects_an_unknown_event_kind": {
+      "name": "It rejects an unknown event kind",
+      "description": "It rejects an unknown event kind. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_requires_a_test_id_when_a_test_finishes": {
+      "name": "It requires a test id when a test finishes",
+      "description": "It requires a test id when a test finishes. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_file_sink_writes_events_and_snapshot": {
+      "name": "File sink writes events and snapshot",
+      "description": "File sink writes events and snapshot. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_memory_sink_records_pass_and_fail": {
+      "name": "Memory sink records pass and fail",
+      "description": "Memory sink records pass and fail. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_broken_log_names_which_pass": {
+      "name": "A broken log names which pass",
+      "description": "A broken log names which pass. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_different_split_token_is_rejected": {
+      "name": "A different split token is rejected",
+      "description": "A different split token is rejected. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_serial_fallback_is_not_a_split_match": {
+      "name": "A serial fallback is not a split match",
+      "description": "A serial fallback is not a split match. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_short_prompt_is_rejected": {
+      "name": "A short prompt is rejected",
+      "description": "A short prompt is rejected. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_wrong_unsplit_token_is_rejected": {
+      "name": "A wrong unsplit token is rejected",
+      "description": "A wrong unsplit token is rejected. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_cold_disagreement_cannot_hide_behind_a_correct_replay": {
+      "name": "Cold disagreement cannot hide behind a correct replay",
+      "description": "Cold disagreement cannot hide behind a correct replay. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_control_command_stops_on_the_wrong_warm_token": {
+      "name": "Control command stops on the wrong warm token",
+      "description": "Control command stops on the wrong warm token. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_historical_log_cannot_prove_cold_parity": {
+      "name": "Historical log cannot prove cold parity",
+      "description": "Historical log cannot prove cold parity. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_same_known_token_matches": {
+      "name": "Same known token matches",
+      "description": "Same known token matches. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_faster_correct_split_is_a_record": {
+      "name": "A faster correct split is a record",
+      "description": "A faster correct split is a record. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_wrong_token_is_not_scored_for_speed": {
+      "name": "A wrong token is not scored for speed",
+      "description": "A wrong token is not scored for speed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_command_rejects_a_correct_but_slower_split": {
+      "name": "Command rejects a correct but slower split",
+      "description": "Command rejects a correct but slower split. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_record_failures_ignore_the_unsplit_speed": {
+      "name": "Record failures ignore the unsplit speed",
+      "description": "Record failures ignore the unsplit speed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_the_control_must_match_before_the_split_is_timed": {
+      "name": "The control must match before the split is timed",
+      "description": "The control must match before the split is timed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_the_trusted_record_is_not_beaten_by_a_tie": {
+      "name": "The trusted record is not beaten by a tie",
+      "description": "The trusted record is not beaten by a tie. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_later_good_read_does_not_hide_an_earlier_196": {
+      "name": "A later good read does not hide an earlier 196",
+      "description": "A later good read does not hide an earlier 196. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_cli_fails_when_split_returned_196": {
+      "name": "Cli fails when split returned 196",
+      "description": "Cli fails when split returned 196. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_reads_cold_and_warm_tokens": {
+      "name": "It reads cold and warm tokens",
+      "description": "It reads cold and warm tokens. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_rejects_a_log_without_tokens": {
+      "name": "It rejects a log without tokens",
+      "description": "It rejects a log without tokens. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_rejects_concatenated_attempts": {
+      "name": "It rejects concatenated attempts",
+      "description": "It rejects concatenated attempts. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_release_check_requires_both_passes_on_the_requested_schedule": {
+      "name": "Release check requires both passes on the requested schedule",
+      "description": "Release check requires both passes on the requested schedule. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_token_196_is_a_miss_even_if_the_other_pass_matches": {
+      "name": "Token 196 is a miss even if the other pass matches",
+      "description": "Token 196 is a miss even if the other pass matches. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_different_prompt_with_identical_length_is_not_comparable": {
+      "name": "Different prompt with identical length is not comparable",
+      "description": "Different prompt with identical length is not comparable. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_early_stop_does_not_send_an_extra_cancellation": {
+      "name": "Early stop does not send an extra cancellation",
+      "description": "Early stop does not send an extra cancellation. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_empty_generation_does_not_pass_parity": {
+      "name": "Empty generation does not pass parity",
+      "description": "Empty generation does not pass parity. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_followups_reuse_the_exact_saved_boundary": {
+      "name": "Followups reuse the exact saved boundary",
+      "description": "Followups reuse the exact saved boundary. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_full_trace_ends_with_zero_without_reading_the_next_request": {
+      "name": "Full trace ends with zero without reading the next request",
+      "description": "Full trace ends with zero without reading the next request. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_matching_first_token_alone_is_not_parity": {
+      "name": "Matching first token alone is not parity",
+      "description": "Matching first token alone is not parity. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_only_prefill_intervals_are_timed": {
+      "name": "Only prefill intervals are timed",
+      "description": "Only prefill intervals are timed. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_short_corpus_is_rejected": {
+      "name": "Short corpus is rejected",
+      "description": "Short corpus is rejected. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_tokenizer_cancel_does_not_consume_next_response": {
+      "name": "Tokenizer cancel does not consume next response",
+      "description": "Tokenizer cancel does not consume next response. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "test_unexpected_cache_miss_invalidates_timing": {
+      "name": "Unexpected cache miss invalidates timing",
+      "description": "Unexpected cache miss invalidates timing. This CPU eval check does not use the GPUs.",
+      "group": "prefill-replay"
+    },
+    "handoff-inc-01-indent-6to7": {
+      "name": "Handoff: Incident: 6-space indent became 7",
+      "description": "The isolated Pi oracle applies the reference edit for Incident: 6-space indent became 7. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-inc-02-indent-2to3": {
+      "name": "Handoff: Incident: 2-space method became 3",
+      "description": "The isolated Pi oracle applies the reference edit for Incident: 2-space method became 3. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-inc-03-indent-2to3-after-inspect": {
+      "name": "Handoff: Incident: indent broke after a file read",
+      "description": "The isolated Pi oracle applies the reference edit for Incident: indent broke after a file read. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-inc-04-indent-2to3-adjacent": {
+      "name": "Handoff: Incident: indent broke beside a comment",
+      "description": "The isolated Pi oracle applies the reference edit for Incident: indent broke beside a comment. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-inc-05-indent-2to4-generics": {
+      "name": "Handoff: Incident: generic method indent doubled",
+      "description": "The isolated Pi oracle applies the reference edit for Incident: generic method indent doubled. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-spaces-00": {
+      "name": "Handoff: Variant: no indent",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: no indent. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-spaces-01": {
+      "name": "Handoff: Variant: 1-space indent",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: 1-space indent. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-spaces-03": {
+      "name": "Handoff: Variant: 3-space indent",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: 3-space indent. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-spaces-04": {
+      "name": "Handoff: Variant: 4-space indent",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: 4-space indent. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-spaces-08": {
+      "name": "Handoff: Variant: 8-space indent",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: 8-space indent. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-spaces-12": {
+      "name": "Handoff: Variant: 12-space indent",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: 12-space indent. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-tabs": {
+      "name": "Handoff: Variant: hard tabs",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: hard tabs. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-mixed": {
+      "name": "Handoff: Variant: mixed tabs and spaces",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: mixed tabs and spaces. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-blank-trailing": {
+      "name": "Handoff: Variant: trailing spaces on a blank line",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: trailing spaces on a blank line. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-crlf": {
+      "name": "Handoff: Variant: CRLF line endings",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: CRLF line endings. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-partial-read-slice": {
+      "name": "Handoff: Variant: mid-file slice",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: mid-file slice. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-var-generics-quotes-unicode": {
+      "name": "Handoff: Variant: generics, quotes, and Unicode",
+      "description": "The isolated Pi oracle applies the reference edit for Variant: generics, quotes, and Unicode. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-held-jsx-angles": {
+      "name": "Handoff: Held-out: JSX fallback label",
+      "description": "The isolated Pi oracle applies the reference edit for Held-out: JSX fallback label. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-held-python-block": {
+      "name": "Handoff: Held-out: Python morale floor",
+      "description": "The isolated Pi oracle applies the reference edit for Held-out: Python morale floor. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-held-rust-match": {
+      "name": "Handoff: Held-out: Rust match arm",
+      "description": "The isolated Pi oracle applies the reference edit for Held-out: Rust match arm. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-held-multi-edit": {
+      "name": "Handoff: Held-out: two config values",
+      "description": "The isolated Pi oracle applies the reference edit for Held-out: two config values. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-held-nested-object": {
+      "name": "Handoff: Held-out: nested object depth",
+      "description": "The isolated Pi oracle applies the reference edit for Held-out: nested object depth. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "handoff-held-read-to-edit-journey": {
+      "name": "Handoff: Held-out: read, then edit",
+      "description": "The isolated Pi oracle applies the reference edit for Held-out: read, then edit. The resulting file must match the frozen expected bytes.",
+      "group": "handoff"
+    },
+    "mutation-plus_one_space": {
+      "name": "Detect plus one space",
+      "description": "A deliberately broken edit (plus_one_space) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-minus_one_space": {
+      "name": "Detect minus one space",
+      "description": "A deliberately broken edit (minus_one_space) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-tab_to_spaces": {
+      "name": "Detect tab to spaces",
+      "description": "A deliberately broken edit (tab_to_spaces) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-crlf_to_lf": {
+      "name": "Detect crlf to lf",
+      "description": "A deliberately broken edit (crlf_to_lf) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-drop_trailing_newline": {
+      "name": "Detect drop trailing newline",
+      "description": "A deliberately broken edit (drop_trailing_newline) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-stringified_edits_array": {
+      "name": "Detect stringified edits array",
+      "description": "A deliberately broken edit (stringified_edits_array) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-wrong_path": {
+      "name": "Detect wrong path",
+      "description": "A deliberately broken edit (wrong_path) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mutation-truncated_json_raw_args": {
+      "name": "Detect truncated json raw args",
+      "description": "A deliberately broken edit (truncated_json_raw_args) must be scored as a failure, not as an exact copy.",
+      "group": "mutations"
+    },
+    "mock-frame_roundtrip_whitespace_unicode": {
+      "name": "Frame roundtrip whitespace unicode",
+      "description": "Mocked worker protocol check: frame roundtrip whitespace unicode.",
+      "group": "worker-mock"
+    },
+    "mock-limit_word_bits_28_to_31": {
+      "name": "Limit word bits 28 to 31",
+      "description": "Mocked worker protocol check: limit word bits 28 to 31.",
+      "group": "worker-mock"
+    },
+    "mock-detects_first_token_divergence": {
+      "name": "Detects first token divergence",
+      "description": "Mocked worker protocol check: detects first token divergence.",
+      "group": "worker-mock"
+    },
+    "mock-detects_extra_leading_space_byte": {
+      "name": "Detects extra leading space byte",
+      "description": "Mocked worker protocol check: detects extra leading space byte.",
+      "group": "worker-mock"
+    },
+    "mock-clean_match_reports_none": {
+      "name": "Clean match reports none",
+      "description": "Mocked worker protocol check: clean match reports none.",
+      "group": "worker-mock"
+    },
+    "test_eval_checks_can_launch_from_the_scorecard": {
+      "name": "Eval checks can launch from the scorecard",
+      "description": "Eval checks can launch from the scorecard. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_every_cpu_check_has_a_human_name_and_description": {
+      "name": "Every cpu check has a human name and description",
+      "description": "Every cpu check has a human name and description. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_harness_discovery_names_handoff_mutation_and_mock_checks": {
+      "name": "Harness discovery names handoff mutation and mock checks",
+      "description": "Harness discovery names handoff mutation and mock checks. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_python_discovery_finds_unit_and_prefill_checks": {
+      "name": "Python discovery finds unit and prefill checks",
+      "description": "Python discovery finds unit and prefill checks. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_oracle_host_paths_prefer_an_existing_eval_and_pi_tree": {
+      "name": "Oracle host paths prefer an existing eval and pi tree",
+      "description": "Oracle host paths prefer an existing eval and pi tree. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_every_catalog_test_has_a_known_group": {
+      "name": "Every catalog test has a known group",
+      "description": "Every catalog test has a known group. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_catalog_group_wins_over_a_published_eval_unit_group": {
+      "name": "Catalog group wins over a published eval-unit group",
+      "description": "A tool-calling test published as an eval-unit row still belongs to the Tool calling group.",
+      "group": "eval-unit"
+    },
+    "test_sink_stamps_the_shared_all_tests_trigger": {
+      "name": "Sink stamps the shared All tests trigger",
+      "description": "Every suite started by one All tests click carries the same trigger id, suite, and start time.",
+      "group": "eval-unit"
     }
   }
 }

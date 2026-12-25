@@ -2,16 +2,8 @@
 # Run the crash-safeguard tests and publish them to the scorecard.
 set -euo pipefail
 
-CONTAINER="${ASM_EVAL_CONTAINER:-dev-env}"
-if [[ -n "${ASM_HOST_ROOT:-}" ]]; then
-  HOST_ROOT="$ASM_HOST_ROOT"
-elif [[ -d /host_mnt/Users/davidroth/development/projects/asm ]]; then
-  HOST_ROOT="/host_mnt/Users/davidroth/development/projects/asm"
-else
-  HOST_ROOT="/Users/davidroth/development/projects/asm"
-fi
-EVAL_PATH="/Users/davidroth/development/projects/asm/07-inference-api/eval"
-SCORECARD_URL="${ASM_SCORECARD_URL:-http://ai.home.arpa:8080}"
+# shellcheck source=scorecard-env.sh
+source "$(cd "$(dirname "$0")" && pwd)/scorecard-env.sh"
 LABEL="${ASM_SCORECARD_LABEL:-crash-safeguards}"
 SHORT_HEX="$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')"
 UNIQUE_ID="${ASM_SCORECARD_UNIQUE_ID:-$(date -u +%Y%m%dT%H%M%SZ)-${SHORT_HEX}}"
@@ -24,23 +16,20 @@ TESTS=(
 )
 
 publish() {
-  docker exec -e ASM_SCORECARD_URL="$SCORECARD_URL" "$CONTAINER" python3 "$EVAL_PATH/scorecard_publish.py" \
+  run_eval_python "$EVAL_PATH/scorecard_publish.py" \
     --suite-id "$SUITE_ID" --label "$LABEL" --unique-id "$UNIQUE_ID" --run-id "$RUN_ID" "$@"
 }
 
 run_one_test() {
   local test_id="$1"
-  docker run --rm \
-    -v "$HOST_ROOT:/work" \
-    -w /work/07-inference-api \
-    rust:1-bookworm \
-    bash -c "cargo test --locked tests::${test_id} -- --exact"
+  run_cargo_test "tests::${test_id}"
 }
 
 SUITE_STARTED_MS="$(date +%s%3N)"
 publish --kind suite_started --name "Crash safeguards" --expected-total "${#TESTS[@]}"
 
 failed=0
+compile_cargo_tests
 for test_id in "${TESTS[@]}"; do
   echo "=== $test_id ==="
   publish --kind test_started --group crash-safeguards --test-id "$test_id" --status running

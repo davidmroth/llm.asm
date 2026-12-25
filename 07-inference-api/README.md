@@ -270,7 +270,9 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 
 Open `/dashboard` in a browser on the same host and port as the API.
 Related pages live under that path: `/dashboard/requests`, `/dashboard/model`,
-and `/dashboard/metrics`.
+`/dashboard/metrics`, and `/dashboard/scorecard`.
+The scorecard is the official test suite. Every test must be published
+there as its own named row. See `eval/QUALITY.md`.
 Expand a finished request to see when it entered the queue in your browser's
 time zone. `history[].queued_at_s` is the same Unix timestamp in seconds as
 the completion's `created` field. Older records show “Not recorded”.

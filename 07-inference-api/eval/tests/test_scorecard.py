@@ -18,11 +18,13 @@ from scorecard import (
     ScorecardError,
     apply_event,
     empty_snapshot,
+    enrich_snapshot,
     format_suite_name,
     parse_event,
     test_description,
     test_title,
 )
+from scorecard.catalog import home_suite_id, test_group
 
 
 class ScorecardEventTests(unittest.TestCase):
@@ -102,6 +104,42 @@ class ScorecardBoardTests(unittest.TestCase):
         self.assertEqual(snapshot["tests"][0]["group"], "quick-greedy")
         self.assertEqual(snapshot["tests"][0]["status"], "known_miss")
 
+    def test_sink_stamps_the_shared_all_tests_trigger(self) -> None:
+        import os
+        from scorecard.event import stamp_trigger
+
+        os.environ["ASM_SCORECARD_TRIGGER_ID"] = "all-tests-1"
+        os.environ["ASM_SCORECARD_TRIGGER_SUITE_ID"] = "all-tests"
+        os.environ["ASM_SCORECARD_TRIGGER_STARTED_MS"] = "1000"
+        try:
+            stamped = stamp_trigger(ScoreEvent(suite_id="eval-checks", run_id="run-1", kind="suite_started"))
+        finally:
+            os.environ.pop("ASM_SCORECARD_TRIGGER_ID", None)
+            os.environ.pop("ASM_SCORECARD_TRIGGER_SUITE_ID", None)
+            os.environ.pop("ASM_SCORECARD_TRIGGER_STARTED_MS", None)
+        self.assertEqual(stamped.trigger_id, "all-tests-1")
+        self.assertEqual(stamped.trigger_suite_id, "all-tests")
+        self.assertEqual(stamped.trigger_started_at_ms, 1000)
+
+    def test_catalog_group_wins_over_a_published_eval_unit_group(self) -> None:
+        snapshot = enrich_snapshot(
+            {
+                "suite_id": "eval-checks",
+                "tests": [
+                    {
+                        "test_id": "test_it_passes_a_quoted_bash_command",
+                        "name": "quoted bash",
+                        "group": "eval-unit",
+                        "status": "passed",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(test_group("test_it_passes_a_quoted_bash_command"), "tool-calling")
+        self.assertEqual(home_suite_id("tool-calling"), "tool-calling")
+        self.assertEqual(snapshot["tests"][0]["group"], "tool-calling")
+        self.assertEqual(snapshot["tests"][0]["group_name"], "Tool calling")
+
     def test_suite_name_is_formatted_from_structured_fields(self) -> None:
         self.assertEqual(
             format_suite_name("fast-suite", "baseline", "20261223T173030Z-a1b2c3", "fallback"),
@@ -124,6 +162,35 @@ class ScorecardBoardTests(unittest.TestCase):
         self.assertEqual(snapshot["label"], "chunk4791")
         self.assertEqual(snapshot["unique_id"], "a8f31c")
         self.assertEqual(snapshot["suite_name"], "Fast suite")
+
+    def test_catalog_assigns_every_test_to_a_suite(self) -> None:
+        catalog = json.loads((EVAL_DIR / "test_catalog.json").read_text(encoding="utf-8"))
+        home_suite = {
+            "crash-safeguards": "crash-safeguards",
+            "tool-calling": "tool-calling",
+            "quick-greedy": "quick-greedy",
+            "variants": "greedy-23",
+            "incidents": "greedy-23",
+            "heldout": "greedy-23",
+            "full": "fast-suite",
+            "checks": "fast-suite",
+        }
+        suites = set()
+        for test_id, entry in catalog["tests"].items():
+            group = entry.get("group") or ""
+            self.assertTrue(group, test_id)
+            suites.add(home_suite.get(group, "eval-checks"))
+        self.assertEqual(
+            suites,
+            {
+                "eval-checks",
+                "crash-safeguards",
+                "tool-calling",
+                "quick-greedy",
+                "greedy-23",
+                "fast-suite",
+            },
+        )
 
 
 class ScorecardSinkTests(unittest.TestCase):

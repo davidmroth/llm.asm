@@ -37,6 +37,10 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--resume", default=None, help="Existing run_id to resume.")
     score.add_argument("--pi-image", default=DEFAULT_PI_IMAGE)
     score.add_argument("--oracle-mode", choices=("auto", "docker", "node"), default="auto")
+    score.add_argument("--suite-id")
+    score.add_argument("--run-id")
+    score.add_argument("--label")
+    score.add_argument("--unique-id")
 
     diag = sub.add_parser("diagnose", help="Check worker framing, GPU headroom, stateful coverage, and reference availability.")
     diag.add_argument("--gpu-host", default="ai.home.arpa")
@@ -75,6 +79,10 @@ def main(argv: list[str] | None = None) -> int:
             resume_run_id=args.resume,
             pi_image=args.pi_image,
             oracle_mode=args.oracle_mode,
+            scorecard_suite_id=args.suite_id,
+            scorecard_run_id=args.run_id,
+            scorecard_label=args.label,
+            scorecard_unique_id=args.unique_id,
         )
     elif args.command == "diagnose":
         result = run_diagnose(

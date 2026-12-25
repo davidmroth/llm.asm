@@ -33,6 +33,47 @@ def _parse_oracle_payload(data: dict[str, Any]) -> OracleResult:
     )
 
 
+def first_existing_dir(candidates: list[Path]) -> Path | None:
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def is_pi_source_dir(path: Path) -> bool:
+    return (path / "lib" / "strict-tool-arguments.mjs").is_file() and (path / "lib" / "edit-args.mjs").is_file()
+
+
+def first_pi_source_dir(candidates: list[Path]) -> Path | None:
+    for candidate in candidates:
+        if is_pi_source_dir(candidate):
+            return candidate
+    return None
+
+
+def host_eval_dir(eval_dir: Path) -> str:
+    explicit = os.environ.get("ASM_EVAL_HOST_DIR", "").strip()
+    if explicit:
+        return explicit
+    found = first_existing_dir([Path(DEFAULT_HOST_ASM_EVAL), eval_dir])
+    return str((found or eval_dir).resolve())
+
+
+def host_pi_dir(pi_src_dir: Path) -> str:
+    explicit = os.environ.get("ASM_PI_SRC_HOST_DIR", "").strip()
+    if explicit:
+        return explicit
+    found = first_pi_source_dir(
+        [
+            Path(DEFAULT_HOST_PI_SRC),
+            Path.home() / ".local/llm-api/scorecard-src/pi",
+            Path("/home/bot/mobilecode/pi"),
+            pi_src_dir,
+        ]
+    )
+    return str((found or pi_src_dir).resolve())
+
+
 def _oracle_command(
     mode: str,
     eval_dir: Path,
@@ -43,8 +84,8 @@ def _oracle_command(
         return ["node", str(eval_dir / "pi_oracle.mjs")]
     if mode == "auto" and shutil.which("node") and Path("/app/node_modules/@earendil-works/pi-coding-agent").is_dir():
         return ["node", str(eval_dir / "pi_oracle.mjs")]
-    host_eval = os.environ.get("ASM_EVAL_HOST_DIR", DEFAULT_HOST_ASM_EVAL)
-    host_pi = os.environ.get("ASM_PI_SRC_HOST_DIR", DEFAULT_HOST_PI_SRC)
+    host_eval = host_eval_dir(eval_dir)
+    host_pi = host_pi_dir(pi_src_dir)
     return [
         "docker",
         "run",

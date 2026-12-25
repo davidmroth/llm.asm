@@ -29,10 +29,27 @@ def suite_description(suite_id: str | None) -> str | None:
     return text or None
 
 
+HOME_SUITE_BY_GROUP = {
+    "crash-safeguards": "crash-safeguards",
+    "tool-calling": "tool-calling",
+    "quick-greedy": "quick-greedy",
+    "variants": "greedy-23",
+    "incidents": "greedy-23",
+    "heldout": "greedy-23",
+    "full": "fast-suite",
+    "checks": "fast-suite",
+}
+
+
 def group_title(group_id: str | None) -> str:
     group = (group_id or "").strip()
     name = str(load_catalog().get("groups", {}).get(group) or "").strip()
     return name or group or "Tests"
+
+
+def home_suite_id(group_id: str | None) -> str:
+    group = (group_id or "").strip()
+    return HOME_SUITE_BY_GROUP.get(group, "eval-checks")
 
 
 def test_entry(test_id: str | None) -> dict[str, str]:
@@ -40,7 +57,13 @@ def test_entry(test_id: str | None) -> dict[str, str]:
     raw = load_catalog().get("tests", {}).get(key) or {}
     name = str(raw.get("name") or "").strip()
     description = str(raw.get("description") or "").strip()
-    return {"name": name, "description": description}
+    group = str(raw.get("group") or "").strip()
+    return {"name": name, "description": description, "group": group}
+
+
+def test_group(test_id: str | None) -> str | None:
+    group = test_entry(test_id)["group"]
+    return group or None
 
 
 def test_title(test_id: str | None, fallback: str | None = None) -> str:
@@ -67,6 +90,9 @@ def enrich_test_row(row: dict[str, Any]) -> dict[str, Any]:
     description = test_description(test_id, enriched.get("description"))
     if description:
         enriched["description"] = description
+    catalog_group = test_group(test_id)
+    if catalog_group:
+        enriched["group"] = catalog_group
     if enriched.get("group"):
         enriched["group_name"] = group_title(str(enriched.get("group")))
     return enriched

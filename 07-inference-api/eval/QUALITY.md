@@ -1,5 +1,25 @@
 # Quality checks
 
+The official test suite is the live scorecard at
+`http://ai.home.arpa:8080/dashboard/scorecard`. Every test must be visible
+there as its own named row. A local unit-test run that never publishes to
+the scorecard is not part of the official suite. The page has one suite
+dropdown. Choose **All tests** or one suite, then click **Run**. All tests
+starts every official suite together.
+
+Eval checks publishes each Python eval test that belongs to that suite,
+each prefill replay check, and each harness CI check as its own row.
+Tool calling Python tests stay in the Tool calling suite. Fast suite
+runs the Eval checks rows, then the quick 23 greedy edits. Greedy 23
+publishes the original 12 variants, 5 incidents, and 6 held-out tasks.
+One Run click is one trigger. Every test from that click stays in one
+collapsed group, and the group header shows the date and time of the click.
+
+```sh
+07-inference-api/eval/run-eval-checks.sh
+07-inference-api/eval/run-greedy-23.sh
+```
+
 Run these when a change can affect generated text or prefill. The greedy
 edit benchmark is the short exact-copy check. The agent-loop gate is the
 production-shaped check: a tool-using repair turn must finish without a
@@ -21,6 +41,22 @@ candidate listener. Do not point it at a live chat on port 8080.
 The greedy script restores the live service before it exits. While the
 candidate half runs, port 8080 is down and the new worker listens on port
 18080. Expect about half an hour for both halves.
+
+Tool-calling checks cover the model and engine, not harness routing.
+They require a valid read or bash call after wrap-up, one correction for
+an unexpected argument, intact quotes and offsets, and a failed score
+when wrap-up ends in visible text with zero tool calls. The runner
+publishes each check to the scorecard as the Tool calling suite.
+
+```sh
+07-inference-api/eval/run-tool-calling.sh
+07-inference-api/eval/run-tool-calling.sh --transcript CHAT.json
+07-inference-api/eval/run-tool-calling.sh --dashboard dashboard.json --conversation ID
+07-inference-api/eval/run-tool-calling.sh --live --endpoint http://127.0.0.1:18080
+```
+
+The default run is CPU-only and publishes to the scorecard. `--live`
+talks to a candidate listener. Do not point it at a live chat on port 8080.
 
 The fail-fast loop runs the cheap checks first, then the quick 23 greedy
 edits. Thinking stays off. A read is fed back so the model can edit on
