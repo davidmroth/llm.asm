@@ -271,6 +271,7 @@ impl Backend for Worker {
         let trace_tokens = job.has_tool_trace();
         if trace_tokens {
             job.record_current_trace_input();
+            job.prepare_trace_sampling()?;
         }
         socket
             .write_u32_le(encode_limit_word(
@@ -339,6 +340,9 @@ impl Backend for Worker {
         let mut disconnected = false;
         let mut protocol_failed = false;
         let mut bytes = Vec::new();
+        if trace_tokens {
+            job.record_trace_prompt_cache(prompt, cached);
+        }
         let mut session = crate::q4w4::WorkerSession::after_prompt(prompt, cached);
         let length = loop {
             if job.cancelled() || generated == job.limit {
@@ -348,6 +352,9 @@ impl Backend for Worker {
             let k = if let Some(forced) =
                 job.forced_token_for_phase(session.can_force(), generated, bytes.is_empty())
             {
+                if trace_tokens {
+                    job.mark_trace_wrap_up();
+                }
                 socket.write_u32_le(forced | 0x8000_0000).await?;
                 0
             } else {
@@ -367,7 +374,11 @@ impl Backend for Worker {
                 let mut pairs = [0u8; 256 * 8];
                 let data = &mut pairs[..k as usize * 8];
                 socket.read_exact(data).await?;
+                let seed = options.seed;
                 let rank = options.choose(data)?;
+                if trace_tokens {
+                    job.record_trace_scores(generated, seed, rank, data);
+                }
                 socket.write_u32_le(rank).await?;
                 frame = socket.read_u32_le().await?;
             }

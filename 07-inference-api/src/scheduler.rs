@@ -99,11 +99,36 @@ struct ToolOutput {
     previous: Option<(u32, u32)>,
 }
 
+const TRACE_WRAP_UP_SCORES: usize = 32;
+const TRACE_RECENT_SCORES: usize = 64;
+
+#[derive(Clone)]
+struct SamplingSnapshot {
+    greedy: bool,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    seed: Option<u64>,
+}
+
+#[derive(Clone)]
+struct ScoreFrame {
+    index: u32,
+    seed: Option<u64>,
+    rank: u32,
+    candidates: Vec<(f32, u32)>,
+}
+
 struct TracePass {
     retry: bool,
     framed_input: Vec<u8>,
     token_ids: Vec<u32>,
     raw_bytes: Vec<u8>,
+    sampling: Option<SamplingSnapshot>,
+    prompt: u32,
+    cached: u32,
+    wrap_up_scores: Vec<ScoreFrame>,
+    recent_scores: Vec<ScoreFrame>,
 }
 
 struct ToolTrace {
@@ -112,6 +137,13 @@ struct ToolTrace {
     current_framed_input: Vec<u8>,
     current_token_ids: Vec<u32>,
     passes: Vec<TracePass>,
+    scores_enabled: bool,
+    sampling: Option<SamplingSnapshot>,
+    prompt: u32,
+    cached: u32,
+    wrap_up_open: bool,
+    wrap_up_scores: Vec<ScoreFrame>,
+    recent_scores: VecDeque<ScoreFrame>,
 }
 
 impl ToolTrace {
@@ -125,22 +157,100 @@ impl ToolTrace {
             current_framed_input: Vec::new(),
             current_token_ids: Vec::new(),
             passes: Vec::new(),
+            scores_enabled: scores_trace_enabled(),
+            sampling: None,
+            prompt: 0,
+            cached: 0,
+            wrap_up_open: false,
+            wrap_up_scores: Vec::new(),
+            recent_scores: VecDeque::new(),
         })
+    }
+
+    fn record_sampling(&mut self, sampling: Option<&crate::model::Sampling>) {
+        self.sampling = Some(match sampling {
+            Some(sampling) => SamplingSnapshot {
+                greedy: false,
+                temperature: Some(sampling.temperature),
+                top_p: Some(sampling.top_p),
+                top_k: Some(sampling.top_k),
+                seed: sampling.seed,
+            },
+            None => SamplingSnapshot {
+                greedy: true,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                seed: None,
+            },
+        });
+    }
+
+    fn record_prompt_cache(&mut self, prompt: u32, cached: u32) {
+        self.prompt = prompt;
+        self.cached = cached;
+    }
+
+    fn mark_wrap_up(&mut self) {
+        self.wrap_up_open = true;
+    }
+
+    fn record_scores(&mut self, index: u32, seed: Option<u64>, rank: u32, pairs: &[u8]) {
+        if !self.scores_enabled {
+            return;
+        }
+        let frame = ScoreFrame {
+            index,
+            seed,
+            rank,
+            candidates: decode_score_candidates(pairs),
+        };
+        if self.wrap_up_open && self.wrap_up_scores.len() < TRACE_WRAP_UP_SCORES {
+            self.wrap_up_scores.push(frame.clone());
+        }
+        if self.recent_scores.len() == TRACE_RECENT_SCORES {
+            self.recent_scores.pop_front();
+        }
+        self.recent_scores.push_back(frame);
+    }
+
+    fn reset_pass(&mut self) {
+        self.current_framed_input.clear();
+        self.current_token_ids.clear();
+        self.raw.clear();
+        self.prompt = 0;
+        self.cached = 0;
+        self.wrap_up_open = false;
+        self.wrap_up_scores.clear();
+        self.recent_scores.clear();
+    }
+
+    fn take_pass(&mut self, retry: bool) -> TracePass {
+        TracePass {
+            retry,
+            framed_input: std::mem::take(&mut self.current_framed_input),
+            token_ids: std::mem::take(&mut self.current_token_ids),
+            raw_bytes: std::mem::take(&mut self.raw),
+            sampling: self.sampling.clone(),
+            prompt: self.prompt,
+            cached: self.cached,
+            wrap_up_scores: std::mem::take(&mut self.wrap_up_scores),
+            recent_scores: self.recent_scores.drain(..).collect(),
+        }
     }
 
     fn finish_pass(&mut self, retry: bool) {
         if self.current_framed_input.is_empty()
             && self.current_token_ids.is_empty()
             && self.raw.is_empty()
+            && self.wrap_up_scores.is_empty()
+            && self.recent_scores.is_empty()
         {
             return;
         }
-        self.passes.push(TracePass {
-            retry,
-            framed_input: std::mem::take(&mut self.current_framed_input),
-            token_ids: std::mem::take(&mut self.current_token_ids),
-            raw_bytes: std::mem::take(&mut self.raw),
-        });
+        let pass = self.take_pass(retry);
+        self.passes.push(pass);
+        self.wrap_up_open = false;
     }
 
     fn save(
@@ -152,31 +262,15 @@ impl ToolTrace {
         length: bool,
         result: &Result<Option<Vec<serde_json::Value>>, &'static str>,
     ) -> std::io::Result<()> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let raw = std::mem::take(&mut self.raw);
-        let framed_input = std::mem::take(&mut self.current_framed_input);
-        let token_ids = std::mem::take(&mut self.current_token_ids);
+        let current = self.take_pass(retry);
         let mut passes_json: Vec<serde_json::Value> = self
             .passes
             .drain(..)
             .enumerate()
-            .map(|(index, pass)| {
-                serde_json::json!({
-                    "pass_index": index,
-                    "retry": pass.retry,
-                    "framed_input_base64": STANDARD.encode(pass.framed_input),
-                    "token_ids": pass.token_ids,
-                    "worker_bytes_base64": STANDARD.encode(pass.raw_bytes),
-                })
-            })
+            .map(|(index, pass)| pass_json(index, pass))
             .collect();
-        passes_json.push(serde_json::json!({
-            "pass_index": passes_json.len(),
-            "retry": retry,
-            "framed_input_base64": STANDARD.encode(&framed_input),
-            "token_ids": &token_ids,
-            "worker_bytes_base64": STANDARD.encode(&raw),
-        }));
+        let current_json = pass_json(passes_json.len(), current);
+        passes_json.push(current_json.clone());
         let mut file = tempfile::Builder::new()
             .prefix(&format!("tool-{id}-"))
             .tempfile_in(&self.dir)?;
@@ -184,9 +278,15 @@ impl ToolTrace {
             &mut file,
             &serde_json::json!({
                 "request_id": id, "retry": retry, "generated": generated, "length": length,
-                "framed_input_base64": STANDARD.encode(framed_input),
-                "token_ids": token_ids,
-                "worker_bytes_base64": STANDARD.encode(raw),
+                "framed_input_base64": current_json["framed_input_base64"],
+                "token_ids": current_json["token_ids"],
+                "worker_bytes_base64": current_json["worker_bytes_base64"],
+                "sampling": current_json["sampling"],
+                "prompt": current_json["prompt"],
+                "cached": current_json["cached"],
+                "scores_enabled": self.scores_enabled,
+                "wrap_up_scores": current_json["wrap_up_scores"],
+                "recent_scores": current_json["recent_scores"],
                 "passes": passes_json,
                 "parser_input": buffer,
                 "tool_calls": result.as_ref().ok().and_then(|v| v.as_ref()),
@@ -196,6 +296,69 @@ impl ToolTrace {
         file.keep()?;
         Ok(())
     }
+}
+
+fn scores_trace_enabled() -> bool {
+    matches!(std::env::var("ASM_TRACE_SCORES").as_deref(), Ok("1"))
+}
+
+fn decode_score_candidates(pairs: &[u8]) -> Vec<(f32, u32)> {
+    pairs
+        .chunks_exact(8)
+        .map(|pair| {
+            (
+                f32::from_le_bytes(pair[..4].try_into().unwrap()),
+                u32::from_le_bytes(pair[4..].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
+fn sampling_json(sampling: Option<&SamplingSnapshot>) -> serde_json::Value {
+    match sampling {
+        Some(sampling) => serde_json::json!({
+            "greedy": sampling.greedy,
+            "temperature": sampling.temperature,
+            "top_p": sampling.top_p,
+            "top_k": sampling.top_k,
+            "seed": sampling.seed,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn scores_json(frames: &[ScoreFrame]) -> serde_json::Value {
+    serde_json::Value::Array(
+        frames
+            .iter()
+            .map(|frame| {
+                serde_json::json!({
+                    "index": frame.index,
+                    "seed": frame.seed,
+                    "rank": frame.rank,
+                    "candidates": frame.candidates.iter().map(|(logit, token_id)| {
+                        serde_json::json!({"logit": logit, "token_id": token_id})
+                    }).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn pass_json(index: usize, pass: TracePass) -> serde_json::Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    serde_json::json!({
+        "pass_index": index,
+        "retry": pass.retry,
+        "framed_input_base64": STANDARD.encode(pass.framed_input),
+        "token_ids": pass.token_ids,
+        "worker_bytes_base64": STANDARD.encode(pass.raw_bytes),
+        "sampling": sampling_json(pass.sampling.as_ref()),
+        "prompt": pass.prompt,
+        "cached": pass.cached,
+        "wrap_up_scores": scores_json(&pass.wrap_up_scores),
+        "recent_scores": scores_json(&pass.recent_scores),
+    })
 }
 
 #[test]
@@ -215,7 +378,19 @@ fn trace_separates_worker_bytes_from_retry_prefix() {
             framed_input: b"pass0".to_vec(),
             token_ids: vec![11, 22],
             raw_bytes: b"bad".to_vec(),
+            sampling: None,
+            prompt: 0,
+            cached: 0,
+            wrap_up_scores: Vec::new(),
+            recent_scores: Vec::new(),
         }],
+        scores_enabled: false,
+        sampling: None,
+        prompt: 0,
+        cached: 0,
+        wrap_up_open: false,
+        wrap_up_scores: Vec::new(),
+        recent_scores: VecDeque::new(),
     };
     let input = format!(
         "<tool_call><function=write>{}",
@@ -260,10 +435,117 @@ fn trace_separates_worker_bytes_from_retry_prefix() {
     assert!(trace.passes.is_empty());
 }
 
+fn empty_trace(dir: &std::path::Path, scores_enabled: bool) -> ToolTrace {
+    ToolTrace {
+        dir: dir.to_owned(),
+        raw: Vec::new(),
+        current_framed_input: Vec::new(),
+        current_token_ids: Vec::new(),
+        passes: Vec::new(),
+        scores_enabled,
+        sampling: None,
+        prompt: 0,
+        cached: 0,
+        wrap_up_open: false,
+        wrap_up_scores: Vec::new(),
+        recent_scores: VecDeque::new(),
+    }
+}
+
+fn score_pairs(candidates: &[(f32, u32)]) -> Vec<u8> {
+    candidates
+        .iter()
+        .flat_map(|(logit, token_id)| {
+            logit
+                .to_le_bytes()
+                .into_iter()
+                .chain(token_id.to_le_bytes())
+        })
+        .collect()
+}
+
 #[test]
 fn trace_is_strictly_opt_in() {
     assert!(ToolTrace::configured(None).is_none());
     assert!(ToolTrace::configured(Some("unmatched-conversation")).is_none());
+}
+
+#[test]
+fn scores_trace_stays_off_unless_flagged() {
+    assert!(!scores_trace_enabled() || std::env::var("ASM_TRACE_SCORES").as_deref() == Ok("1"));
+}
+
+#[test]
+fn trace_records_sampling_seed_and_cache_without_scores() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut trace = empty_trace(dir.path(), false);
+    trace.record_sampling(Some(&crate::model::Sampling {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        seed: Some(42),
+    }));
+    trace.record_prompt_cache(385_000, 384_512);
+    trace.record_scores(0, Some(42), 0, &score_pairs(&[(3.0, 11), (2.0, 22)]));
+    trace
+        .save(3744, false, "", 16_384, true, &Ok(None))
+        .unwrap();
+    let file = dir.path().read_dir().unwrap().next().unwrap().unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+    assert_eq!(record["sampling"]["seed"], 42);
+    assert_eq!(record["sampling"]["top_k"], 20);
+    assert_eq!(record["prompt"], 385_000);
+    assert_eq!(record["cached"], 384_512);
+    assert_eq!(record["scores_enabled"], false);
+    assert_eq!(record["recent_scores"], serde_json::json!([]));
+    assert_eq!(record["wrap_up_scores"], serde_json::json!([]));
+    assert_eq!(record["length"], true);
+}
+
+#[test]
+fn trace_keeps_wrap_up_scores_and_a_bounded_recent_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut trace = empty_trace(dir.path(), true);
+    let pairs = score_pairs(&[(4.0, 248_001), (1.0, 17)]);
+    trace.record_scores(0, Some(7), 1, &pairs);
+    trace.mark_wrap_up();
+    for index in 1..=40 {
+        trace.record_scores(index, Some(7), 0, &pairs);
+    }
+    trace
+        .save(3744, false, "CatchUpBonus", 40, true, &Ok(None))
+        .unwrap();
+    let file = dir.path().read_dir().unwrap().next().unwrap().unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+    assert_eq!(record["scores_enabled"], true);
+    assert_eq!(record["wrap_up_scores"].as_array().unwrap().len(), 32);
+    assert_eq!(record["wrap_up_scores"][0]["index"], 1);
+    assert_eq!(record["recent_scores"].as_array().unwrap().len(), 41);
+    assert_eq!(record["recent_scores"][0]["index"], 0);
+    assert_eq!(
+        record["recent_scores"][0]["candidates"][0]["token_id"],
+        248_001
+    );
+}
+
+#[test]
+fn trace_recent_scores_drop_the_oldest_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut trace = empty_trace(dir.path(), true);
+    let pairs = score_pairs(&[(1.0, 9)]);
+    for index in 0..70 {
+        trace.record_scores(index, Some(1), 0, &pairs);
+    }
+    trace.save(1, false, "", 70, false, &Ok(None)).unwrap();
+    let file = dir.path().read_dir().unwrap().next().unwrap().unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+    let recent = record["recent_scores"].as_array().unwrap();
+    assert_eq!(recent.len(), 64);
+    assert_eq!(recent[0]["index"], 6);
+    assert_eq!(recent[63]["index"], 69);
 }
 
 impl Job {
@@ -374,8 +656,8 @@ impl Job {
         if let Some(tools) = &mut self.tools
             && let Some(trace) = &mut tools.trace
         {
+            trace.reset_pass();
             trace.current_framed_input = self.input.clone();
-            trace.current_token_ids.clear();
         }
     }
     pub fn record_trace_token_id(&mut self, token_id: u32) {
@@ -383,6 +665,45 @@ impl Job {
             && let Some(trace) = &mut tools.trace
         {
             trace.current_token_ids.push(token_id);
+        }
+    }
+    pub fn prepare_trace_sampling(&mut self) -> std::io::Result<()> {
+        if !self.has_tool_trace() {
+            return Ok(());
+        }
+        if let Some(sampling) = &mut self.sampling
+            && sampling.seed.is_none()
+        {
+            sampling.seed = Some(
+                getrandom::u64().map_err(|error| std::io::Error::other(error.to_string()))?,
+            );
+        }
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+        {
+            trace.record_sampling(self.sampling.as_ref());
+        }
+        Ok(())
+    }
+    pub fn record_trace_prompt_cache(&mut self, prompt: u32, cached: u32) {
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+        {
+            trace.record_prompt_cache(prompt, cached);
+        }
+    }
+    pub fn mark_trace_wrap_up(&mut self) {
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+        {
+            trace.mark_wrap_up();
+        }
+    }
+    pub fn record_trace_scores(&mut self, index: u32, seed: Option<u64>, rank: u32, pairs: &[u8]) {
+        if let Some(tools) = &mut self.tools
+            && let Some(trace) = &mut tools.trace
+        {
+            trace.record_scores(index, seed, rank, pairs);
         }
     }
     pub fn is_correction(&self) -> bool {
@@ -472,8 +793,7 @@ impl Job {
                 let parsed =
                     self.adapter
                         .parse_calls(&tools.buffer, &tools.specs, self.entry.id, length);
-                if (tools.in_call || parsed.is_err())
-                    && let Some(trace) = &mut tools.trace
+                if let Some(trace) = &mut tools.trace
                     && let Err(error) = trace.save(
                         self.entry.id,
                         tools.previous.is_some(),

@@ -201,10 +201,17 @@ incomplete values and undeclared calls are rejected.
 
 For a controlled reproduction only, set `ASM_TRACE_CONVERSATION` to the exact
 request `conversation_id` and `ASM_TOOL_TRACE_DIR` to an existing private
-directory. Both settings are required. Each completed tool pass writes a
-private file with the request ID, retry and length flags, generated token count,
-base64 worker bytes starting at the tool marker, parser input (including any
-forced retry prefix), and parsed calls before HTTP formatting or rejection reason.
+directory. Both settings are required. Leave them unset for normal serving:
+untraced requests do not ask the worker for token IDs, copy sampling scores,
+or write dump files. When tracing is on, the worker sends one extra token-ID
+frame per generated token, and the dump records sampling settings, the replay
+seed, prompt length, and reused cache depth. Set `ASM_TRACE_SCORES=1` only
+when those dumps also need top-K scores: that flag keeps the first 32 sampled
+steps after wrap-up and the last 64 sampled steps. Score capture stays off
+unless that flag is `1`. Each completed tool pass writes a private file with
+the request ID, retry and length flags, generated token count, base64 worker
+bytes starting at the tool marker, parser input (including any forced retry
+prefix), and parsed calls before HTTP formatting or rejection reason.
 The trace contains sensitive arguments; limit access and delete it after use.
 Nothing is captured retroactively or on the client side.
 Flash Next combines the initial system message with native reasoning and
