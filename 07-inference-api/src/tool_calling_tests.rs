@@ -382,18 +382,35 @@ impl scheduler::Backend for WrapUpVisibleStallBackend {
 
 #[tokio::test]
 async fn wrap_up_visible_length_stall_is_not_a_finished_tool_turn() {
-    let queue = Queue::new(1, 4096);
-    tokio::spawn(queue.clone().run(WrapUpVisibleStallBackend));
-    let request = tool_request("qwen3.8-flash-next-low", pi_tools(), 128);
-    let response = generate::<true>(State(flash_next_app(queue.clone())), Ok(Json(request))).await;
-    let (status, body) = response_json(response).await;
-    let calls = queue.history().back().unwrap()["calls"].as_u64().unwrap_or(0);
-    assert!(
-        status != 200 || calls > 0,
-        "wrap-up then visible text to the length cap with no tool call is a failed tool turn; status={status} calls={calls} body={body}"
-    );
-    assert_eq!(
-        body["choices"][0]["finish_reason"], "tool_calls",
-        "a tool-using wrap-up turn must finish with a tool call"
-    );
+    for stream in [false, true] {
+        let queue = Queue::new(1, 4096);
+        tokio::spawn(queue.clone().run(WrapUpVisibleStallBackend));
+        let mut request = tool_request("qwen3.8-flash-next-low", pi_tools(), 128);
+        request.stream = stream;
+        let response = generate::<true>(State(flash_next_app(queue.clone())), Ok(Json(request))).await;
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes);
+        let calls = queue.history().back().unwrap()["calls"].as_u64().unwrap_or(0);
+        assert_eq!(calls, 0);
+        assert!(
+            body.contains("generation ended without a tool call"),
+            "wrap-up then visible text to the length cap with no tool call is a failed tool turn; stream={stream} status={status} body={body}"
+        );
+        assert!(
+            !body.contains("\"finish_reason\":\"length\"") && !body.contains("\"finish_reason\":\"stop\""),
+            "a failed tool turn must not be returned as a finished reply; stream={stream} body={body}"
+        );
+        if stream {
+            assert_eq!(status, 200);
+        } else {
+            assert_eq!(status, 502);
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                parsed["error"]["message"],
+                "generation ended without a tool call"
+            );
+            assert!(parsed.get("choices").is_none());
+        }
+    }
 }

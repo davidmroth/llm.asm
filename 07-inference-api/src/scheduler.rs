@@ -491,6 +491,21 @@ impl Job {
                         self.telemetry.tool_error = true;
                         return self.send(Event::Error(502, "incomplete tool call")).await;
                     }
+                    Ok(None) if length => {
+                        // Visible tool text is flushed before Done, so the
+                        // buffer is often empty here. A length finish with no
+                        // parsed call is still a failed tool turn.
+                        self.telemetry.tool_error = true;
+                        let visible = self.answered || !tools.buffer.trim().is_empty();
+                        let reason = if visible {
+                            "generation ended without a tool call"
+                        } else if self.had_reasoning || self.thinking == Some(true) {
+                            "reasoning ended without an answer or tool call"
+                        } else {
+                            "generation ended without an answer or tool call"
+                        };
+                        return self.send(Event::Error(502, reason)).await;
+                    }
                     Ok(None) if !tools.buffer.is_empty() => {
                         Some(Event::Text(std::mem::take(&mut tools.buffer)))
                     }

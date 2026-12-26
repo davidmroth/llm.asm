@@ -45,8 +45,9 @@ candidate half runs, port 8080 is down and the new worker listens on port
 Tool-calling checks cover the model and engine, not harness routing.
 They require a valid read or bash call after wrap-up, one correction for
 an unexpected argument, intact quotes and offsets, and a failed score
-when wrap-up ends in visible text with zero tool calls. The runner
-publishes each check to the scorecard as the Tool calling suite.
+when wrap-up ends in visible text with zero tool calls. The engine
+returns HTTP 502 for that length-capped stall. The runner publishes each
+check to the scorecard as the Tool calling suite.
 
 ```sh
 07-inference-api/eval/run-tool-calling.sh

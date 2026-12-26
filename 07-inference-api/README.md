@@ -29,7 +29,8 @@ if that round opens `<think>` again. When
 function tools are enabled, a `<tool_call>` control token emitted before
 `</think>` implicitly closes the thinking block and parses the tool call.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
-502 or an SSE error, even with thinking disabled.
+502 or an SSE error, even with thinking disabled. When tools are offered, a
+length-capped reply with visible text and no tool call is also HTTP 502.
 
 The optional Rust server handles HTTP and scheduling. The separate Linux
 assembly worker loads Qwen4 once and processes one conversation at a time.
