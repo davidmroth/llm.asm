@@ -451,7 +451,7 @@ async fn openapi() -> Json<Value> {
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
         if input == "messages" {
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["preserve_thinking"] = json!({"type":"boolean","default":true,"description":"Flash Next: retain reasoning from before the last user query."});
+                ["preserve_thinking"] = json!({"type":"boolean","default":true,"description":"Accepted for compatibility. Flash Next omits prior reasoning_content from the next prompt."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
                 ["enable_thinking"] = json!({"type":"boolean","description":"Flash Next defaults to true (medium); Qwen4 defaults to false (true selects high)."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]

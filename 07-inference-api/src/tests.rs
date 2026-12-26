@@ -829,23 +829,29 @@ fn flash_next_history_and_defaults() {
         qwen::Profile::FlashNextQ4,
     ] {
         let mut request = post_tool_request(false);
-        request.preserve_thinking = Some(false);
         let prepared = profile.prepare(&request, true).unwrap();
         assert_eq!(prepared.thinking, Some(model::Effort::Medium));
         assert_eq!(prepared.limit, 8192);
-        let contains = |bytes: &[u8]| decode_prompt_text(bytes).contains("prior reasoning");
-        assert!(contains(&prepared.input));
+        let prompt = |bytes: &[u8]| decode_prompt_text(bytes);
+        assert!(!prompt(&prepared.input).contains("prior reasoning"));
+        assert!(prompt(&prepared.input).contains("lookup"));
+        request.preserve_thinking = Some(false);
+        assert!(!prompt(&profile.prepare(&request, true).unwrap().input).contains("prior reasoning"));
+        request.preserve_thinking = Some(true);
+        assert!(!prompt(&profile.prepare(&request, true).unwrap().input).contains("prior reasoning"));
         request
             .messages
             .as_mut()
             .unwrap()
             .push(serde_json::from_value(json!({"role":"user","content":"Next"})).unwrap());
-        assert!(!contains(&profile.prepare(&request, true).unwrap().input));
+        assert!(!prompt(&profile.prepare(&request, true).unwrap().input).contains("prior reasoning"));
         request.preserve_thinking = None;
         request.enable_thinking = Some(false);
         let prepared = profile.prepare(&request, true).unwrap();
         assert_eq!(prepared.limit, 1024);
-        assert!(contains(&prepared.input));
+        assert!(!prompt(&prepared.input).contains("prior reasoning"));
+        request.preserve_thinking = Some(true);
+        assert!(!prompt(&profile.prepare(&request, true).unwrap().input).contains("prior reasoning"));
     }
 }
 
@@ -855,6 +861,19 @@ fn flash_next_tokenizer_parity() {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut cases = Vec::new();
+    let without_prior_reasoning = |mut body: serde_json::Value| {
+        if let Some(messages) = body
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for message in messages {
+                if let Some(object) = message.as_object_mut() {
+                    object.remove("reasoning_content");
+                }
+            }
+        }
+        body
+    };
     for settings in [
         json!({}),
         json!({"enable_thinking":false}),
@@ -890,7 +909,7 @@ fn flash_next_tokenizer_parity() {
                 reordered["messages"].as_array_mut().unwrap()[5..].reverse();
                 let request = serde_json::from_value(reordered).unwrap();
                 let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
-                cases.push(json!([body, prepared.input]));
+                cases.push(json!([without_prior_reasoning(body.clone()), prepared.input]));
             }
             let mut no_system = body.clone();
             no_system["messages"].as_array_mut().unwrap().remove(0);
@@ -898,10 +917,10 @@ fn flash_next_tokenizer_parity() {
             let prepared = qwen::Profile::FlashNext512K
                 .prepare(&request, true)
                 .unwrap();
-            cases.push(json!([no_system, prepared.input]));
+            cases.push(json!([without_prior_reasoning(no_system), prepared.input]));
             let request = serde_json::from_value(body.clone()).unwrap();
             let prepared = qwen::Profile::FlashNext.prepare(&request, true).unwrap();
-            cases.push(json!([body, prepared.input]));
+            cases.push(json!([without_prior_reasoning(body), prepared.input]));
         }
     }
     let mut child = Command::new("python3")

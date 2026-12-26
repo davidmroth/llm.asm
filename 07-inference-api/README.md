@@ -5,8 +5,9 @@ Flash Next chat (both context sizes) defaults to `medium`. It supports
 `medium` unless another enabled effort is supplied. Send `enable_thinking: false`
 or `reasoning_effort: "off"` to disable thinking. Return assistant
 `reasoning_content` separately from `content` on subsequent turns.
-`preserve_thinking` defaults to true; false omits reasoning before the
-last user query but retains it during the current tool sequence.
+Flash Next omits that prior reasoning from the next prompt, including
+during the current tool sequence. `preserve_thinking` is accepted for
+compatibility and does not restore it.
 
 Qwen4 chat accepts `"reasoning_effort": "off"` (default), `"low"`, `"high"`
 or `"xhigh"`. The legacy `enable_thinking` boolean maps true to high and

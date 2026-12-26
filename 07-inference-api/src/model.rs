@@ -193,6 +193,8 @@ impl Request {
 pub struct Request {
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    /// Accepted for compatibility. Flash Next omits prior reasoning from the prompt.
+    #[allow(dead_code)]
     pub preserve_thinking: Option<bool>,
     pub reasoning_effort: Option<Effort>,
     pub model: String,
@@ -223,6 +225,8 @@ pub struct StreamOptions {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: String,
+    /// Accepted from clients and omitted from the next Flash Next prompt.
+    #[allow(dead_code)]
     pub reasoning_content: Option<Value>,
     pub content: Option<Value>,
     pub tool_calls: Option<Vec<Call>>,
