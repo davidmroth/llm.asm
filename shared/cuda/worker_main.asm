@@ -323,9 +323,9 @@ _start:
     js      .force
     dec     eax
     cmp     eax, 256
-    ja      fail
+    ja      .reject_grant
     cmp     eax, [g_cfg_vocab]
-    ja      fail
+    ja      .reject_grant
     mov     [sample_k], eax
     cmp     r14, r12
     jae     .decode
@@ -381,24 +381,31 @@ _start:
     rep movsd
     mov     [saved_len], r14d
 .progress:
+    cmp     r14, r12
+    jae     .ready_write
     mov     eax, -1
+    call    send_word
+    jmp     .step
+.ready_write:
+    ; Prompt is fully read. Decode grants and forced tokens are now legal.
+    mov     eax, -5
     call    send_word
     jmp     .step
 .force:
     cmp     r14, r12
-    jb      fail
+    jb      .reject_grant
     and     eax, 0x7fffffff
     cmp     eax, [g_cfg_vocab]
-    jae     fail
+    jae     .reject_grant
     cmp     dword [limit], 0
-    je      fail
+    je      .reject_grant
     dec     dword [limit]
     mov     r13d, eax
     xor     edx, edx
     jmp     .forward
 .decode:
     cmp     dword [limit], 0
-    je      fail
+    je      .reject_grant
     dec     dword [limit]
     mov     edx, 1
 .forward:
@@ -458,6 +465,11 @@ _start:
     jmp     .step
 .stop:
     xor     eax, eax
+    call    send_word
+    jmp     .complete
+.reject_grant:
+    ; A grant that is illegal for this phase ends the request only.
+    mov     eax, -6
     call    send_word
 .complete:
 %ifdef MOE_ACCOUNT

@@ -24,7 +24,7 @@ def run_worker(measured, requests):
 
 PROMPT = words(1, 1) + b"a" + words(0)
 GENERATE = PROMPT + words(1, 1, 0)
-OUTPUT = words(2, 0, 0xffffffff, 2) + b"x"
+OUTPUT = words(2, 0, 0xfffffffb, 2) + b"x"
 HEADER = b"Q4W4" + words(524288 | (1 << 31))
 TRAILER = b"MOE1" + words(98624)
 
@@ -45,7 +45,7 @@ class WorkerAccountingTests(unittest.TestCase):
 
     def test_forced_end_token_writes_trailer_after_stop(self):
         response = run_worker(True, PROMPT + words(1, 0x80000000 | 248046))
-        prefix = HEADER + words(2, 0, 0xffffffff, 0) + TRAILER
+        prefix = HEADER + words(2, 0, 0xfffffffb, 0) + TRAILER
         self.assertEqual(response[:len(prefix)], prefix)
         self.assertEqual(len(response), len(prefix) + 98624)
 

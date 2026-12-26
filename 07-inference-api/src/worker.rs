@@ -271,6 +271,7 @@ impl Backend for Worker {
         let trace_tokens = job.has_tool_trace();
         if trace_tokens {
             job.record_current_trace_input();
+            job.prepare_trace_sampling()?;
         }
         socket
             .write_u32_le(encode_limit_word(
@@ -337,13 +338,23 @@ impl Backend for Worker {
         }
         let mut generated = 0;
         let mut disconnected = false;
+        let mut protocol_failed = false;
         let mut bytes = Vec::new();
+        if trace_tokens {
+            job.record_trace_prompt_cache(prompt, cached);
+        }
+        let mut session = crate::q4w4::WorkerSession::after_prompt(prompt, cached);
         let length = loop {
             if job.cancelled() || generated == job.limit {
                 socket.write_u32_le(0).await?;
                 break true;
             }
-            let k = if let Some(forced) = job.forced_token(generated, bytes.is_empty()) {
+            let k = if let Some(forced) =
+                job.forced_token_for_phase(session.can_force(), generated, bytes.is_empty())
+            {
+                if trace_tokens {
+                    job.mark_trace_wrap_up();
+                }
                 socket.write_u32_le(forced | 0x8000_0000).await?;
                 0
             } else {
@@ -352,7 +363,7 @@ impl Backend for Worker {
                 k
             };
             let mut frame = socket.read_u32_le().await?;
-            if frame == 0xffff_fffd {
+            if frame == crate::q4w4::SAMPLING {
                 if k == 0 {
                     return Err(io::Error::other("unexpected sampling frame"));
                 }
@@ -363,20 +374,35 @@ impl Backend for Worker {
                 let mut pairs = [0u8; 256 * 8];
                 let data = &mut pairs[..k as usize * 8];
                 socket.read_exact(data).await?;
+                let seed = options.seed;
                 let rank = options.choose(data)?;
+                if trace_tokens {
+                    job.record_trace_scores(generated, seed, rank, data);
+                }
                 socket.write_u32_le(rank).await?;
                 frame = socket.read_u32_le().await?;
             }
             // Trace frames (-4, token_id) precede the token bytes for the same grant
             // word; read the following frame without sending another grant word.
-            while trace_tokens && frame == 0xffff_fffc {
+            while trace_tokens && frame == crate::q4w4::TRACE {
                 let token_id = socket.read_u32_le().await?;
                 job.record_trace_token_id(token_id);
                 frame = socket.read_u32_le().await?;
             }
             let size = match frame {
-                u32::MAX => continue, // prefill chunk complete
-                0xffff_fffe if !vision && self.disk.is_some() => {
+                crate::q4w4::PREFILL_PROGRESS => {
+                    session.observe_progress();
+                    continue;
+                }
+                crate::q4w4::READY_TO_WRITE => {
+                    session.observe_ready();
+                    continue;
+                }
+                crate::q4w4::PROTOCOL_ERROR => {
+                    protocol_failed = true;
+                    break false;
+                }
+                crate::q4w4::SNAPSHOT if !vision && self.disk.is_some() => {
                     let depth = socket.read_u32_le().await? as usize;
                     self.disk
                         .as_ref()
@@ -395,6 +421,7 @@ impl Backend for Worker {
             last = tokio::time::Instant::now();
             first.get_or_insert(last);
             generated += 1;
+            session.observe_token();
             let kind = job.record_token(&bytes[old..], last);
             if old != 0 && kind != TokenKind::Text {
                 // Flush an incomplete character on its original side of the boundary.
@@ -429,7 +456,9 @@ impl Backend for Worker {
         if self.moe {
             job.moe.include(crate::moe::read_pass(socket).await?);
         }
-        if !disconnected && !job.cancelled() {
+        if protocol_failed {
+            job.emit(Event::Error(502, "worker rejected grant")).await;
+        } else if !disconnected && !job.cancelled() {
             if let Some(first) = first {
                 job.timings(first - start, last - first, generated - 1);
             }

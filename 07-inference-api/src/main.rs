@@ -5,10 +5,13 @@ mod disk;
 mod model;
 mod moe;
 mod pretokenize;
+mod q4w4;
 mod qwen;
 mod scheduler;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_calling_tests;
 mod vision;
 mod worker;
 
@@ -221,11 +224,12 @@ impl Completion {
                         let reason=if called {"tool_calls"} else if length {"length"} else {"stop"};
                         if self.chat && !started { yield sse(self.chunk(json!({"role":"assistant"}),None)); }
                         let mut finish=self.chunk(if self.chat {json!({})} else {json!("")},Some(reason));
+                        let reasoning=reasoning_tokens(&timings);
                         finish["timings"]=timings;
                         yield sse(finish);
                         if self.include_usage {
                             let mut tail=self.envelope(true,json!([]));
-                            tail["usage"]=usage(prompt,generated,cached);
+                            tail["usage"]=usage(prompt,generated,cached,reasoning);
                             yield sse(tail);
                         }
                         break;
@@ -279,7 +283,7 @@ impl Completion {
                         choice["text"] = json!(text);
                     }
                     let mut body = self.envelope(false, json!([choice]));
-                    body["usage"] = usage(prompt, generated, cached);
+                    body["usage"] = usage(prompt, generated, cached, reasoning_tokens(&timings));
                     body["timings"] = timings;
                     return Json(body).into_response();
                 }
@@ -289,8 +293,18 @@ impl Completion {
     }
 }
 
-fn usage(prompt: u32, generated: u32, cached: u32) -> Value {
-    json!({"prompt_tokens":prompt,"prompt_tokens_details":{"cached_tokens":cached},"completion_tokens":generated,"total_tokens":prompt+generated})
+fn reasoning_tokens(timings: &Value) -> u32 {
+    timings["reasoning_tokens"].as_u64().unwrap_or(0) as u32
+}
+
+fn usage(prompt: u32, generated: u32, cached: u32, reasoning: u32) -> Value {
+    json!({
+        "prompt_tokens": prompt,
+        "prompt_tokens_details": {"cached_tokens": cached},
+        "completion_tokens": generated,
+        "completion_tokens_details": {"reasoning_tokens": reasoning},
+        "total_tokens": prompt + generated
+    })
 }
 
 fn sse(value: Value) -> Result<SseEvent, Infallible> {
@@ -437,7 +451,7 @@ async fn openapi() -> Json<Value> {
         }}}},"responses":{"200":{"description":"JSON completion or SSE stream"},"429":{"description":"Queue full"}}}});
         if input == "messages" {
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-                ["preserve_thinking"] = json!({"type":"boolean","default":true,"description":"Flash Next: retain reasoning from before the last user query."});
+                ["preserve_thinking"] = json!({"type":"boolean","default":true,"description":"Accepted for compatibility. Flash Next omits prior reasoning_content from the next prompt."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
                 ["enable_thinking"] = json!({"type":"boolean","description":"Flash Next defaults to true (medium); Qwen4 defaults to false (true selects high)."});
             paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
@@ -472,6 +486,9 @@ fn dashboard_routes(runtime: dashboard::Runtime) -> Router<App> {
         .route("/scorecard/data", get(dashboard::scorecard::data))
         .route("/scorecard/runs", get(dashboard::scorecard::runs))
         .route("/scorecard/runs/{run_id}", get(dashboard::scorecard::run_by_id))
+        .route("/scorecard/suites", get(dashboard::scorecard::suites))
+        .route("/scorecard/tests", get(dashboard::scorecard::tests))
+        .route("/scorecard/launch", post(dashboard::scorecard::launch_suite))
         .route("/scorecard/events", post(dashboard::scorecard::ingest))
         .route("/scorecard/ws", get(dashboard::scorecard::ws))
         .route("/scorecard.css", get(|| async {

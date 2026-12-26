@@ -1,5 +1,25 @@
 # Quality checks
 
+The official test suite is the live scorecard at
+`http://ai.home.arpa:8080/dashboard/scorecard`. Every test must be visible
+there as its own named row. A local unit-test run that never publishes to
+the scorecard is not part of the official suite. The page has one suite
+dropdown. Choose **All tests** or one suite, then click **Run**. All tests
+starts every official suite together.
+
+Eval checks publishes each Python eval test that belongs to that suite,
+each prefill replay check, and each harness CI check as its own row.
+Tool calling Python tests stay in the Tool calling suite. Fast suite
+runs the Eval checks rows, then the quick 23 greedy edits. Greedy 23
+publishes the original 12 variants, 5 incidents, and 6 held-out tasks.
+One Run click is one trigger. Every test from that click stays in one
+collapsed group, and the group header shows the date and time of the click.
+
+```sh
+07-inference-api/eval/run-eval-checks.sh
+07-inference-api/eval/run-greedy-23.sh
+```
+
 Run these when a change can affect generated text or prefill. The greedy
 edit benchmark is the short exact-copy check. The agent-loop gate is the
 production-shaped check: a tool-using repair turn must finish without a
@@ -21,6 +41,23 @@ candidate listener. Do not point it at a live chat on port 8080.
 The greedy script restores the live service before it exits. While the
 candidate half runs, port 8080 is down and the new worker listens on port
 18080. Expect about half an hour for both halves.
+
+Tool-calling checks cover the model and engine, not harness routing.
+They require a valid read or bash call after wrap-up, one correction for
+an unexpected argument, intact quotes and offsets, and a failed score
+when wrap-up ends in visible text with zero tool calls. The engine
+returns HTTP 502 for that length-capped stall. The runner publishes each
+check to the scorecard as the Tool calling suite.
+
+```sh
+07-inference-api/eval/run-tool-calling.sh
+07-inference-api/eval/run-tool-calling.sh --transcript CHAT.json
+07-inference-api/eval/run-tool-calling.sh --dashboard dashboard.json --conversation ID
+07-inference-api/eval/run-tool-calling.sh --live --endpoint http://127.0.0.1:18080
+```
+
+The default run is CPU-only and publishes to the scorecard. `--live`
+talks to a candidate listener. Do not point it at a live chat on port 8080.
 
 The fail-fast loop runs the cheap checks first, then the quick 23 greedy
 edits. Thinking stays off. A read is fed back so the model can edit on
@@ -865,3 +902,38 @@ The four recovered misses were `inc-01-indent-6to7`,
 `releases/thinking-limit/inference-api` and worker `4791e3bd`. Health,
 models, and ready returned 200. Port 18080 returned 000. Nothing was
 deployed.
+
+## API and engine crash safeguards, 2026-12-24
+
+The wrap-up crash had two faults. After a tool round spent the shared
+thinking budget, the API sent a forced wrap-up token before the worker
+had finished reading the next prompt. The worker treated that decode-only
+grant as fatal and exited, which produced `worker error: unexpected end
+of file` and HTTP 502.
+
+The Q4W4 contract now has two phases. While the prompt is being read,
+the API may send a normal grant or cancel. After the last prompt chunk,
+the engine replies ready-to-write `0xfffffffb`. Only then may the API
+send a decode grant or a forced token. An illegal grant replies
+`0xfffffffa`, ends that request, and leaves the worker in the request
+loop.
+
+The API worker session tracks that phase and will not send a force grant
+during prompt reading. The thinking policy still chooses wrap-up tokens
+and `</think>`, and it emits them only after the session is ready to
+write. The engine request session rejects a bad grant instead of calling
+`fail`.
+
+| Check | Result |
+|---|---|
+| `exhausted_turn_budget_does_not_force_token_before_prefill` | Passed. Round 2 with budget 0 returned 200 |
+| `force_grant_during_prompt_reading_does_not_stop_the_worker` | Passed. Early force grant returned protocol error; next request still worked |
+| `wrap_up_tokens_wait_until_the_session_is_ready_to_write` | Passed. Wrap-up stayed gated until writing |
+| Existing thinking-limit tests | Passed, including wrap-up, re-arm, and shared turn budget |
+| `cargo test --locked` | 106 passed, 1 ignored |
+
+These checks ran in Docker against a fake Q4W4 worker and the Rust
+suite. The CUDA worker source now sends ready-to-write and rejects a bad
+grant, but that binary was not rebuilt or deployed. Production stayed on
+`releases/thinking-limit/inference-api` and worker `4791e3bd`. Port 8080
+was left running.

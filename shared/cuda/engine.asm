@@ -35,6 +35,8 @@ extern cuda_stream_sync
 extern cuda_graph_begin
 extern cuda_graph_end_instantiate
 extern cuda_graph_launch
+extern cuda_note_step
+extern cuda_note_layer
 
 %include "prefill_profile.inc"
 %ifdef MOE_ACCOUNT

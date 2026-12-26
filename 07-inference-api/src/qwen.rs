@@ -201,6 +201,58 @@ impl Prompt {
     }
 }
 
+const THINK_START: u32 = 248068;
+const THINK_END: u32 = 248069;
+const NEWLINE: u32 = 198;
+
+fn special_token(word: u32) -> Option<u32> {
+    (word & 0x8000_0000 != 0).then_some(word & 0x7fff_ffff)
+}
+
+fn trailing_token(input: &[u8]) -> Option<u32> {
+    let bytes = input.get(input.len().checked_sub(4)?..)?;
+    special_token(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn pop_token(input: &mut Vec<u8>, expected: u32) -> bool {
+    if trailing_token(input) != Some(expected) {
+        return false;
+    }
+    input.truncate(input.len() - 4);
+    true
+}
+
+fn pop_terminator(input: &mut Vec<u8>) -> bool {
+    if input.len() < 4 || input[input.len() - 4..] != 0u32.to_le_bytes() {
+        return false;
+    }
+    input.truncate(input.len() - 4);
+    true
+}
+
+fn push_token(input: &mut Vec<u8>, id: u32) {
+    input.extend((id | 0x8000_0000).to_le_bytes());
+}
+
+fn close_generation_thinking(input: &mut Vec<u8>, flash: bool) {
+    let had_terminator = pop_terminator(input);
+    if flash {
+        let opened_with_newline = pop_token(input, NEWLINE);
+        if opened_with_newline && pop_token(input, THINK_START) {
+            let mut closed = Prompt::default();
+            closed.thinking(Some(""));
+            input.extend(closed.0);
+        } else if opened_with_newline {
+            push_token(input, NEWLINE);
+        }
+    } else if trailing_token(input) == Some(THINK_START) {
+        push_token(input, THINK_END);
+    }
+    if had_terminator {
+        input.extend(0u32.to_le_bytes());
+    }
+}
+
 impl Adapter for Profile {
     fn flash_next(&self) -> bool {
         !matches!(self, Self::Qwen)
@@ -249,6 +301,10 @@ impl Adapter for Profile {
         ]
     }
 
+    fn close_generation_thinking(&self, input: &mut Vec<u8>) {
+        close_generation_thinking(input, self.flash_next());
+    }
+
     fn classify_token(&self, bytes: &[u8]) -> TokenKind {
         match bytes {
             b"<think>" => TokenKind::ThinkStart,
@@ -282,7 +338,7 @@ impl Adapter for Profile {
                 return Err("tool_choice must be auto or none");
             }
             let tools = request.tools.as_deref().unwrap_or_default();
-            let mut last_query = None;
+            let mut saw_query = false;
             let mut system = String::new();
             let has_tools = !tools.is_empty() && request.tool_choice.as_deref() != Some("none");
             if flash {
@@ -290,19 +346,19 @@ impl Adapter for Profile {
                     match msg.role.as_str() {
                         "system" | "developer" if i == 0 => system = trimmed(msg.content.as_ref())?,
                         "system" | "developer" => return Err("system message must be first"),
-                        "user" if has_image(msg.content.as_ref()) => last_query = Some(i),
+                        "user" if has_image(msg.content.as_ref()) => saw_query = true,
                         "user" => {
                             let text = trimmed(msg.content.as_ref())?;
                             if !(text.starts_with("<tool_response>")
                                 && text.ends_with("</tool_response>"))
                             {
-                                last_query = Some(i);
+                                saw_query = true;
                             }
                         }
                         _ => {}
                     }
                 }
-                if last_query.is_none() {
+                if !saw_query {
                     return Err("missing user query");
                 }
             }
@@ -400,7 +456,7 @@ impl Adapter for Profile {
             }
             let mut calls = HashMap::new();
             let mut results = Vec::new();
-            for (i, msg) in messages.iter().enumerate() {
+            for msg in messages.iter() {
                 let role = msg.role.as_str();
                 if flash && matches!(role, "system" | "developer") {
                     continue;
@@ -449,16 +505,10 @@ impl Adapter for Profile {
                     continue;
                 } else {
                     p.start(if role == "developer" { "system" } else { role });
-                    if role == "assistant" && flash {
-                        if request.preserve_thinking != Some(false) || Some(i) > last_query {
-                            p.thinking(Some(
-                                msg.reasoning_content
-                                    .as_ref()
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(""),
-                            ));
-                        }
-                    } else if role == "assistant" {
+                    // Flash Next keeps a fresh think block on the new turn.
+                    // Prior reasoning_content stays out of the prompt so a
+                    // looped thought cannot feed the next tool round.
+                    if role == "assistant" && !flash {
                         p.token(248068);
                         p.token(248069);
                     }

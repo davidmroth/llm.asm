@@ -5,8 +5,9 @@ Flash Next chat (both context sizes) defaults to `medium`. It supports
 `medium` unless another enabled effort is supplied. Send `enable_thinking: false`
 or `reasoning_effort: "off"` to disable thinking. Return assistant
 `reasoning_content` separately from `content` on subsequent turns.
-`preserve_thinking` defaults to true; false omits reasoning before the
-last user query but retains it during the current tool sequence.
+Flash Next omits that prior reasoning from the next prompt, including
+during the current tool sequence. `preserve_thinking` is accepted for
+compatibility and does not restore it.
 
 Qwen4 chat accepts `"reasoning_effort": "off"` (default), `"low"`, `"high"`
 or `"xhigh"`. The legacy `enable_thinking` boolean maps true to high and
@@ -21,12 +22,16 @@ reserving up to 2048 tokens or one quarter of smaller limits for the answer
 when `max_tokens >= 3`), forcing Qwen's wrap-up sentence and then `</think>`
 when the cap is reached so the model can emit its answer or tool call. If the
 model opens `<think>` again after that forced close, the same budget re-arms
-and can force another wrap-up. Tool rounds that share a `conversation_id` also
-share one turn budget, so a later round cannot spend a fresh 8,192. When
+and can force another wrap-up. Each tool round gets that same per-call
+thinking budget, so the next round can think about the latest tool result.
+When a single request's own thinking budget is 0, that round starts with
+thinking closed and does not inject the wrap-up sentence. Wrap-up still fires
+if that round opens `<think>` again. When
 function tools are enabled, a `<tool_call>` control token emitted before
 `</think>` implicitly closes the thinking block and parses the tool call.
 Qwen chat completions without a nonblank answer or tool call produce HTTP
-502 or an SSE error, even with thinking disabled.
+502 or an SSE error, even with thinking disabled. When tools are offered, a
+length-capped reply with visible text and no tool call is also HTTP 502.
 
 The optional Rust server handles HTTP and scheduling. The separate Linux
 assembly worker loads Qwen4 once and processes one conversation at a time.
@@ -197,10 +202,17 @@ incomplete values and undeclared calls are rejected.
 
 For a controlled reproduction only, set `ASM_TRACE_CONVERSATION` to the exact
 request `conversation_id` and `ASM_TOOL_TRACE_DIR` to an existing private
-directory. Both settings are required. Each completed tool pass writes a
-private file with the request ID, retry and length flags, generated token count,
-base64 worker bytes starting at the tool marker, parser input (including any
-forced retry prefix), and parsed calls before HTTP formatting or rejection reason.
+directory. Both settings are required. Leave them unset for normal serving:
+untraced requests do not ask the worker for token IDs, copy sampling scores,
+or write dump files. When tracing is on, the worker sends one extra token-ID
+frame per generated token, and the dump records sampling settings, the replay
+seed, prompt length, and reused cache depth. Set `ASM_TRACE_SCORES=1` only
+when those dumps also need top-K scores: that flag keeps the first 32 sampled
+steps after wrap-up and the last 64 sampled steps. Score capture stays off
+unless that flag is `1`. Each completed tool pass writes a private file with
+the request ID, retry and length flags, generated token count, base64 worker
+bytes starting at the tool marker, parser input (including any forced retry
+prefix), and parsed calls before HTTP formatting or rejection reason.
 The trace contains sensitive arguments; limit access and delete it after use.
 Nothing is captured retroactively or on the client side.
 Flash Next combines the initial system message with native reasoning and
@@ -267,7 +279,9 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 
 Open `/dashboard` in a browser on the same host and port as the API.
 Related pages live under that path: `/dashboard/requests`, `/dashboard/model`,
-and `/dashboard/metrics`.
+`/dashboard/metrics`, and `/dashboard/scorecard`.
+The scorecard is the official test suite. Every test must be published
+there as its own named row. See `eval/QUALITY.md`.
 Expand a finished request to see when it entered the queue in your browser's
 time zone. `history[].queued_at_s` is the same Unix timestamp in seconds as
 the completion's `created` field. Older records show “Not recorded”.
@@ -475,5 +489,9 @@ Send 1 per greedy step, 1+K for sampling or 0 to cancel. For sampled
 decode the worker sends `0xfffffffd` and K descending (f32 logit, u32 ID)
 pairs. The API returns the zero-based selected rank before the normal reply.
 Replies: `0xffffffff` for prefill progress,
+`0xfffffffb` when the prompt is fully read and writing may begin,
+`0xfffffffa` when the current grant is illegal for this phase,
 zero for end, otherwise length plus one followed by token bytes. After the
 last permitted token send cancel before the next request.
+Forced tokens (`id | 0x80000000`) are legal only after ready-to-write.
+A grant sent in the wrong phase ends that request. The worker stays up.

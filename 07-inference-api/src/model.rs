@@ -31,6 +31,9 @@ pub trait Adapter: Sync {
     fn thinking_wrap_up_tokens(&self) -> &'static [u32] {
         &[]
     }
+    /// Close an open generation `<think>` block so a spent turn can continue
+    /// without thinking. Leave the prompt unchanged when thinking is already closed.
+    fn close_generation_thinking(&self, _input: &mut Vec<u8>) {}
     fn classify_token(&self, _bytes: &[u8]) -> TokenKind {
         TokenKind::Text
     }
@@ -134,16 +137,6 @@ impl Effort {
         let reserve = (limit / 4).clamp(2, 2_048);
         cap.min(limit - reserve)
     }
-
-    /// Hard thinking-token ceiling for one user turn, shared across tool rounds.
-    pub fn turn_budget(self) -> u32 {
-        match self {
-            Self::Off => 0,
-            Self::Low => 2_048,
-            Self::Medium | Self::High => 8_192,
-            Self::Xhigh => 24_576,
-        }
-    }
 }
 
 impl Request {
@@ -200,6 +193,8 @@ impl Request {
 pub struct Request {
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    /// Accepted for compatibility. Flash Next omits prior reasoning from the prompt.
+    #[allow(dead_code)]
     pub preserve_thinking: Option<bool>,
     pub reasoning_effort: Option<Effort>,
     pub model: String,
@@ -230,6 +225,8 @@ pub struct StreamOptions {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: String,
+    /// Accepted from clients and omitted from the next Flash Next prompt.
+    #[allow(dead_code)]
     pub reasoning_content: Option<Value>,
     pub content: Option<Value>,
     pub tool_calls: Option<Vec<Call>>,

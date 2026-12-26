@@ -35,11 +35,11 @@ def check_grants(worker, model, ple):
     ]
     if chunks != ["4096", "8192", "4096"]:
         raise AssertionError(f"Worker chunk sizes were {chunks}, expected 4096, 8192, 4096")
-    # Each request must report length, zero reuse, exactly one prefill
-    # progress frame, then a stop frame on the first decode grant.
+    # Each request must report length, zero reuse, ready-to-write after the
+    # last prompt chunk, then a stop frame on the first decode grant.
     expected = b"Q4W4" + struct.pack("<I", 524288)
     for length in lengths:
-        expected += struct.pack("<4I", length, 0, 0xffffffff, 0)
+        expected += struct.pack("<4I", length, 0, 0xfffffffb, 0)
     if completed.stdout != expected:
         raise AssertionError(f"Unexpected worker grant frames: {completed.stdout[:64].hex()}")
     print("Q4W4: 4096, 8192, 4096 each consumed in one grant with zero reuse")

@@ -34,6 +34,7 @@ from .scorer import (
 from .stateful import blocked_stateful_report
 from .storage import RunStore
 from .worker_parity import run_mock_worker_protocol_checks
+from scorecard import ScoreEvent, default_sink, test_description, test_title
 
 
 TOOL_SCHEMAS = [
@@ -287,6 +288,95 @@ def run_ci(
     return {"run_id": store.run_id, "run_dir": str(store.run_dir), "outcome": outcome.value, "summary": summary, "details": details}
 
 
+def start_scorecard_suite(
+    suite_id: str | None,
+    run_id: str,
+    label: str | None,
+    unique_id: str | None,
+    *,
+    expected_total: int,
+) -> None:
+    if not suite_id:
+        return
+    default_sink().publish(
+        ScoreEvent(
+            suite_id=suite_id,
+            run_id=run_id,
+            label=label,
+            unique_id=unique_id,
+            kind="suite_started",
+            name="Greedy 23",
+            expected_total=expected_total,
+        )
+    )
+
+
+def finish_scorecard_suite(
+    suite_id: str | None,
+    run_id: str,
+    label: str | None,
+    unique_id: str | None,
+    *,
+    status: str,
+    reason: str,
+) -> None:
+    if not suite_id:
+        return
+    default_sink().publish(
+        ScoreEvent(
+            suite_id=suite_id,
+            run_id=run_id,
+            label=label,
+            unique_id=unique_id,
+            kind="suite_finished",
+            status=status,
+            reason=reason,
+        )
+    )
+
+
+def publish_scorecard_task(
+    suite_id: str | None,
+    run_id: str,
+    label: str | None,
+    unique_id: str | None,
+    task: Task,
+    *,
+    started: bool,
+    trial: TrialRecord | None = None,
+) -> None:
+    if not suite_id:
+        return
+    if started:
+        status = "running"
+        reason = None
+        elapsed_ms = None
+    elif trial is not None and trial.exact_pass:
+        status = "passed"
+        reason = "passed"
+        elapsed_ms = int(trial.latency_ms)
+    else:
+        status = "failed"
+        reason = trial.failure_class.value if trial is not None else "failed"
+        elapsed_ms = int(trial.latency_ms) if trial is not None else None
+    default_sink().publish(
+        ScoreEvent(
+            suite_id=suite_id,
+            run_id=run_id,
+            label=label,
+            unique_id=unique_id,
+            kind="test_started" if started else "test_finished",
+            test_id=task.id,
+            name=test_title(task.id),
+            description=test_description(task.id),
+            group=task.cohort,
+            status=status,
+            reason=reason,
+            elapsed_ms=elapsed_ms,
+        )
+    )
+
+
 def run_score(
     *,
     eval_dir: Path,
@@ -304,6 +394,10 @@ def run_score(
     resume_run_id: str | None = None,
     pi_image: str = DEFAULT_PI_IMAGE,
     oracle_mode: str = "auto",
+    scorecard_suite_id: str | None = None,
+    scorecard_run_id: str | None = None,
+    scorecard_label: str | None = None,
+    scorecard_unique_id: str | None = None,
 ) -> dict[str, Any]:
     manifest = load_manifest(eval_dir)
     tasks = load_tasks(manifest, eval_dir, cohort_filter=cohort_filter, verify_hashes=True)
@@ -358,6 +452,14 @@ def run_score(
             )
             store.write_scorecard(card, render_markdown(card))
             store.write_outcome(ep_check.outcome, ep_check.reason, ep_check.to_dict())
+            finish_scorecard_suite(
+                scorecard_suite_id,
+                scorecard_run_id or store.run_id,
+                scorecard_label,
+                scorecard_unique_id,
+                status="failed",
+                reason=ep_check.reason,
+            )
             return {"run_id": store.run_id, "run_dir": str(store.run_dir), "outcome": ep_check.outcome.value, "summary": ep_check.reason, "scorecard": card.to_dict()}
 
         if gpu_host and not allow_idle_prod and not allow_mock:
@@ -380,6 +482,13 @@ def run_score(
                 store.write_outcome(gpu_check.outcome, gpu_check.reason, gpu_check.to_dict())
                 return {"run_id": store.run_id, "run_dir": str(store.run_dir), "outcome": gpu_check.outcome.value, "summary": gpu_check.reason, "scorecard": card.to_dict()}
 
+        start_scorecard_suite(
+            scorecard_suite_id,
+            scorecard_run_id or store.run_id,
+            scorecard_label,
+            scorecard_unique_id,
+            expected_total=len(plan),
+        )
         done = store.completed_keys()
         deadline = time.monotonic() + budget.total_wall_clock_s
         for task, regime, seed in plan:
@@ -387,6 +496,14 @@ def run_score(
                 continue
             if time.monotonic() >= deadline:
                 break
+            publish_scorecard_task(
+                scorecard_suite_id,
+                scorecard_run_id or store.run_id,
+                scorecard_label,
+                scorecard_unique_id,
+                task,
+                started=True,
+            )
             trial = _run_live_trial(
                 store=store,
                 eval_dir=eval_dir,
@@ -404,6 +521,15 @@ def run_score(
                 is_mock=allow_mock,
             )
             store.append_trial(trial)
+            publish_scorecard_task(
+                scorecard_suite_id,
+                scorecard_run_id or store.run_id,
+                scorecard_label,
+                scorecard_unique_id,
+                task,
+                started=False,
+                trial=trial,
+            )
 
     trials = store.load_trials()
     card = aggregate_scorecard(
@@ -417,6 +543,14 @@ def run_score(
     store.write_scorecard(card, render_markdown(card))
     summary = f"completed {card.completed_trials}/{card.expected_trials} trials, exact_pass={card.exact_pass_count}"
     store.write_outcome(card.outcome, summary, {"scorecard_path": str(store.scorecard_json_path)})
+    finish_scorecard_suite(
+        scorecard_suite_id,
+        scorecard_run_id or store.run_id,
+        scorecard_label,
+        scorecard_unique_id,
+        status="passed" if card.outcome == Outcome.PASSED else "failed",
+        reason=summary,
+    )
     return {"run_id": store.run_id, "run_dir": str(store.run_dir), "outcome": card.outcome.value, "summary": summary, "scorecard": card.to_dict()}
 
 

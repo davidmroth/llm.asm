@@ -218,12 +218,9 @@ impl Store {
                 let suite_id: String = row.get(1)?;
                 let label: Option<String> = row.get(2)?;
                 let unique_id: Option<String> = row.get(3)?;
-                let stored_name: Option<String> = row.get(4)?;
-                let suite_name = stored_name
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        format_suite_name(&suite_id, label.as_deref(), unique_id.as_deref(), &run_id)
-                    });
+                let _stored_name: Option<String> = row.get(4)?;
+                let suite_name =
+                    format_suite_name(&suite_id, label.as_deref(), unique_id.as_deref(), &run_id);
                 let passed = row.get::<_, i64>(8)? as usize;
                 let failed = row.get::<_, i64>(9)? as usize;
                 let known_failed = row.get::<_, i64>(10)? as usize;
@@ -240,6 +237,7 @@ impl Store {
                     unique_id,
                     suite_name,
                     name: row.get(5)?,
+                    description: None,
                     status: row.get(6)?,
                     reason: row.get(7)?,
                     passed,
@@ -281,9 +279,7 @@ fn decode_snapshot(json: Option<String>) -> io::Result<Option<Snapshot>> {
     };
     let mut snapshot: Snapshot = serde_json::from_str(&text)
         .map_err(|err| Error::other(format!("corrupt scorecard snapshot: {err}")))?;
-    if snapshot.suite_name.is_empty()
-        && let (Some(suite_id), Some(run_id)) = (&snapshot.suite_id, &snapshot.run_id)
-    {
+    if let (Some(suite_id), Some(run_id)) = (&snapshot.suite_id, &snapshot.run_id) {
         snapshot.suite_name = format_suite_name(
             suite_id,
             snapshot.label.as_deref(),
@@ -291,6 +287,7 @@ fn decode_snapshot(json: Option<String>) -> io::Result<Option<Snapshot>> {
             run_id,
         );
     }
+    super::catalog::enrich_snapshot(&mut snapshot);
     Ok(Some(snapshot))
 }
 
