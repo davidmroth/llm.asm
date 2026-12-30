@@ -32,6 +32,7 @@ def suite_description(suite_id: str | None) -> str | None:
 HOME_SUITE_BY_GROUP = {
     "crash-safeguards": "crash-safeguards",
     "tool-calling": "tool-calling",
+    "gpu-check": "gpu-check",
     "quick-greedy": "quick-greedy",
     "variants": "greedy-23",
     "incidents": "greedy-23",

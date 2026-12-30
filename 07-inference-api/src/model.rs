@@ -52,6 +52,15 @@ pub trait Adapter: Sync {
     ) -> Option<String> {
         None
     }
+    fn correction_for_output(
+        &self,
+        input: &mut Vec<u8>,
+        tools: &[ToolSpec],
+        reason: &str,
+        _output: &str,
+    ) -> Option<String> {
+        self.correction(input, tools, reason)
+    }
     fn parse_calls(
         &self,
         _text: &str,

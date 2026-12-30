@@ -22,27 +22,32 @@ worker. Each `prefix_anchors` stderr line carries JSON counts in tokens:
 - `input`, `cached`: current prompt and actual GPU reuse.
 - `overlap`: deepest matching eligible prefix in prior history.
 - `fork`: deepest prefix where the current and a prior full next block differ.
-- `armed`: deepest prefix with two distinct full next blocks already seen
-  before this input. Repeating a path alone cannot qualify it.
+- `armed`: deepest prefix that either forks on this input or already has two
+  distinct full next blocks in prior history. Repeating a path alone cannot
+  qualify it.
 - `extra`: positive difference between armed depth and GPU reuse. This
   assumes an anchor were available; it is not a simulated restore hit.
 - `simulated`: deepest matching capture from an earlier completed prefill.
 - `simulated_extra`: tokens beyond actual GPU reuse that capture could
   replace. Use this rather than `extra` to evaluate the placement policy.
-- `capture`: deepest previously armed boundary strictly beyond both GPU
-  reuse and the simulated restore, recorded only after reaching decode.
-  A cancelled prefill can supply branch evidence but never a capture.
+- `capture`: deepest armed boundary strictly beyond both GPU reuse and the
+  simulated restore, recorded only after reaching decode. A cancelled
+  prefill can supply branch evidence but never a capture.
 
-For example, two distinct continuations establish a fork. A third request
-crossing it can capture it. Only a fourth can simulate a hit. Reports are
-emitted after generation. This models one additional checkpoint per input
-against observed GPU reuse, not transfer latency or actual GPU state.
+For example, the first request that diverges from a prior continuation
+establishes a fork and can capture it on that same completed prefill. The
+next matching request can simulate a hit. Reports are emitted after
+generation. This models one additional checkpoint per input against
+observed GPU reuse, not transfer latency or actual GPU state.
 
 Hash cumulative little-endian token IDs with BLAKE3 every 256 tokens,
 reserving eight current tokens when scoring. Partial next blocks provide
 no branch evidence. Keep up to 128 inputs (8 MiB maximum digest payload),
-dropping records aged six hours on load or the next observation. Captures
-expire six hours after creation independently of the observation window.
+dropping expired records on load or the next observation. `PREFIX_RETENTION_HOURS`
+defaults to six hours and sets the same lifetime for history, simulated
+captures and disk checkpoints. Simulated captures expire independently
+of the observation window. The disk store's fallback checkpoint on long
+cold inputs is not a learned fork and does not affect these simulations.
 No digests or token IDs are logged.
 Cross-client overlap is
 sensitive; do not enable on an untrusted shared service.
@@ -70,11 +75,14 @@ token proxies, not byte budgets, measured latency or actual restores.
 
 Set `PREFIX_ANCHOR_DIR` to an existing private directory dedicated to one
 trust domain and configuration, with one writer. Otherwise restart clears
-history. A versioned filename hashes canonical worker, model and PLE paths,
-sizes and modification times. This isolates typical release changes but
+history. A versioned filename hashes canonical model and PLE paths, sizes
+and modification times, plus the quantization flag. Replacing the worker
+binary keeps the same history. This isolates typical weight changes but
 is not content verification and must never authorize a real restore.
-Snapshots contain timestamps, prefix digests and simulated capture depths,
-not raw prompts or tensors. Treat them as sensitive.
+On upgrade, a missing current file is filled once from the previous
+worker-inclusive snapshot for the same launch command. Snapshots contain
+timestamps, prefix digests and simulated capture depths, not raw prompts
+or tensors. Treat them as sensitive.
 
 Startup rejects unreadable or malformed snapshots. After each request a
 private temporary MessagePack snapshot replaces the prior file atomically.

@@ -834,9 +834,12 @@ impl Job {
                         if !length
                             && tools.previous.is_none()
                             && generated < self.limit
-                            && let Some(prefix) =
-                                self.adapter
-                                    .correction(&mut self.input, &tools.specs, reason)
+                            && let Some(prefix) = self.adapter.correction_for_output(
+                                &mut self.input,
+                                &tools.specs,
+                                reason,
+                                &tools.buffer,
+                            )
                         {
                             if let Some(trace) = &mut tools.trace {
                                 trace.finish_pass(false);
@@ -1315,6 +1318,15 @@ impl Queue {
         self.reports.lock().unwrap().latest.clone()
     }
 
+    pub(crate) fn latest_expert_cache_live(&self) -> Option<crate::moe::ExpertCacheLive> {
+        self.reports
+            .lock()
+            .unwrap()
+            .latest
+            .as_ref()
+            .map(crate::moe::Snapshot::cache_summary)
+    }
+
     fn persist_model_account(&self) {
         let document = self.reports.lock().unwrap().document();
         let state = self.state.lock().unwrap();
@@ -1328,7 +1340,9 @@ impl Queue {
 
     fn record_completion(&self, mut job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
         let t = &job.telemetry;
+        let mut prefill_experts = None;
         if result.is_ok() && t.complete && !t.failed {
+            prefill_experts = job.moe.prefill_account();
             self.reports.lock().unwrap().publish(
                 job.entry.id,
                 job.conversation_id.as_deref(),
@@ -1384,6 +1398,7 @@ impl Queue {
                 "queued_at_s":job.entry.queued_at_s,
                 "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
                 "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
+                "prefill_experts":prefill_experts,
                 "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
             }));
             s.corrections += u64::from(job.is_correction());
@@ -1407,8 +1422,10 @@ impl Queue {
     async fn restart(&self, backend: &mut impl Backend, error: std::io::Error) {
         self.ready.store(false, Ordering::Relaxed);
         eprintln!("worker error: {error}");
+        crate::worker_pause::wait_while_paused().await;
         while let Err(e) = backend.recover().await {
             eprintln!("worker restart failed: {e}");
+            crate::worker_pause::wait_while_paused().await;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let mut s = self.state.lock().unwrap();
@@ -1420,8 +1437,10 @@ impl Queue {
     async fn restart_batch(&self, backend: &mut impl BatchBackend, error: std::io::Error) {
         self.ready.store(false, Ordering::Relaxed);
         eprintln!("batch worker error: {error}");
+        crate::worker_pause::wait_while_paused().await;
         while let Err(e) = backend.recover().await {
             eprintln!("batch worker restart failed: {e}");
+            crate::worker_pause::wait_while_paused().await;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let mut s = self.state.lock().unwrap();

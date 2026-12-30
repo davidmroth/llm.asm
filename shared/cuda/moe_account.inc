@@ -16,9 +16,11 @@ endstruc
 %define MOE_WRITE (2 * MoeCard_size)
 %define MOE_KEYS (48 * 512)
 %define MOE_BYTES (4 * MoeCard_size + MOE_KEYS * 4)
+%define MOE_EVICT_BYTES (MOE_KEYS * 4)
 
 %ifndef MOE_IMPLEMENTATION
 extern moe_enabled, moe_invalid, moe_reply, moe_reset
+extern moe_evictions, moe_evict_total, moe_record_eviction
 extern moe_begin, moe_end, moe_switch, moe_parallel, moe_window_wait
 extern moe_gpu_start, moe_gpu_end, moe_collect
 extern moe_stage_begin, moe_stage_end

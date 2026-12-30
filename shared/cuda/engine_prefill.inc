@@ -130,6 +130,8 @@ pf_run_deltanet_chunks:
     mov     r14d, edx
     mov     r15d, ecx
 
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     .dn_decode_rows
     cmp     byte [rel pf_reference], 0
     jne     .dn_serial
     ; Aliases W,U,Qd,Kd into dead g_d_pf_qkv and M,gexp into dead g_d_pf_hnorm
@@ -304,6 +306,57 @@ pf_run_deltanet_chunks:
 
     add     ebx, [rsp + 0]
     jmp     .lp
+
+; Grouped verify must update DeltaNet with the same one-token kernel as decode.
+; The chunk kernel is close, but a 1e-7 residual is enough to swap later experts.
+.dn_decode_rows:
+    xor     ebx, ebx
+.dn_decode_row:
+    cmp     ebx, [rel g_pf_B]
+    jae     .done
+    mov     eax, ebx
+    imul    eax, r14d
+    shl     rax, 2
+    add     rax, [rel g_d_pf_qkv_conv]
+    mov     [rel g_kargs + 0], rax
+    mov     eax, ebx
+    imul    eax, [rel g_cfg_linvh]
+    shl     rax, 2
+    mov     rcx, rax
+    add     rax, [rel g_d_pf_a]
+    add     rcx, [rel g_d_pf_b]
+    mov     [rel g_kargs + 8], rax
+    mov     [rel g_kargs + 16], rcx
+    mov     rax, [rel g_d_slab]
+    mov     rcx, rax
+    add     rax, [r12 + LD_ATTN_A6]
+    add     rcx, [r12 + LD_ATTN_A7]
+    mov     [rel g_kargs + 24], rax
+    mov     [rel g_kargs + 32], rcx
+    mov     rax, r13
+    imul    rax, [rel g_lin_ssm_stride]
+    add     rax, [rel g_d_lin_ssm]
+    mov     [rel g_kargs + 40], rax
+    mov     eax, ebx
+    imul    eax, r15d
+    shl     rax, 2
+    add     rax, [rel g_d_pf_attn_out]
+    mov     [rel g_kargs + 48], rax
+    mov     eax, [rel g_cfg_linkh]
+    mov     [rel g_kargs + 56], eax
+    mov     eax, [rel g_cfg_linvh]
+    mov     [rel g_kargs + 64], eax
+    mov     eax, [rel g_cfg_linhd]
+    mov     [rel g_kargs + 72], eax
+    mov     rdi, [rel fn_deltanet]
+    mov     esi, [rel g_cfg_linvh]
+    mov     edx, 1
+    mov     ecx, 128
+    mov     r8d, 1
+    mov     r9d, 10
+    call    dispatch_kernel
+    inc     ebx
+    jmp     .dn_decode_row
 
 .done:
     add     rsp, 16
@@ -635,6 +688,8 @@ pf_run_moe_and_shared:
     mov     r12, rdi
     mov     r13d, esi
 
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     .serial_verify_moe
     mov     rdi, [r12 + LD_MOE_ROUTER]
     mov     rsi, [rel g_d_pf_x]
     mov     rdx, [rel g_d_pf_router]
@@ -643,6 +698,8 @@ pf_run_moe_and_shared:
     cmp     ecx, 256
     jne     .generic_scores
     cmp     r8d, 2048
+    jne     .generic_scores
+    cmp     byte [rel g_verify_serial_dense], 0
     jne     .generic_scores
     test    dword [rel g_pf_B], 15
     jnz     .generic_scores
@@ -680,6 +737,7 @@ pf_run_moe_and_shared:
     mov     r8d, 1
     mov     r9d, 5
     call    dispatch_kernel
+    TRACE_LAYER prefill, 'R', g_d_pf_exp_ids, [rel g_cfg_topk]
 
     ; Reuse dead router scores for sorted slot -> original token * topk + rank.
     mov     rax, [rel g_d_pf_exp_ids]
@@ -717,6 +775,14 @@ pf_run_moe_and_shared:
     mov     r8d, [rel g_cfg_hidden]
     shr     r8d, 5
     call    run_quant_q8_bm
+    jmp     .dense_x_ready
+.serial_verify_moe:
+    mov     rdi, r12
+    mov     esi, r13d
+    call    moe_serial_verify_rows
+    TRACE_LAYER prefill, 'R', g_d_pf_exp_ids, [rel g_cfg_topk]
+    jmp     .moe_done
+.dense_x_ready:
 
     mark expert_conversion
     cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
@@ -989,10 +1055,493 @@ pf_run_moe_and_shared:
 
     mov     rax, [rel g_d_pf_sh_out]
     call    run_hc_inject_shared_b
+.moe_done:
     add     rsp, 8
     pop     r14
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; rdi=layer_desc, esi=layer. Router IDs are already in the prefill rows.
+; Each token then runs the same decode expert, shared-expert, and inject math.
+moe_serial_verify_rows:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 72
+    mov     r12, rdi
+    mov     ebp, esi
+    mov     rax, [rel g_d_h]
+    mov     [rsp + 8], rax
+    mov     rax, [rel g_d_x]
+    mov     [rsp + 16], rax
+    mov     rax, [rel g_d_y]
+    mov     [rsp + 24], rax
+    mov     rax, [rel g_d_hc_inj]
+    mov     [rsp + 32], rax
+    mov     rax, [rel g_d_exp_ids]
+    mov     [rsp + 40], rax
+    mov     rax, [rel g_d_exp_w]
+    mov     [rsp + 48], rax
+    xor     r15d, r15d
+.row:
+    cmp     r15d, [rel g_pf_B]
+    jae     .restore
+    mov     eax, r15d
+    imul    eax, [rel g_cfg_hidden]
+    mov     rdx, [rel g_d_pf_x]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_x], rdx
+    mov     rdx, [rel g_d_pf_y]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_y], rdx
+    mov     eax, r15d
+    imul    eax, [rel g_cfg_hc_d]
+    mov     rdx, [rel g_d_pf_h]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_h], rdx
+    mov     eax, r15d
+    imul    eax, [rel g_cfg_hc]
+    mov     rdx, [rel g_d_pf_hc_inj]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_hc_inj], rdx
+    mov     eax, r15d
+    imul    eax, [rel g_cfg_topk]
+    mov     rdx, [rel g_d_pf_exp_ids]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_exp_ids], rdx
+    mov     rdx, [rel g_d_pf_exp_w]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_exp_w], rdx
+
+    mov     rdi, [r12 + LD_MOE_ROUTER]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_router]
+    mov     ecx, [rel g_cfg_nexp]
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+
+    mov     rax, [rel g_d_router]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_exp_ids]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_exp_w]
+    mov     [rel g_kargs + 16], rax
+    mov     eax, [rel g_cfg_nexp]
+    mov     [rel g_kargs + 24], eax
+    mov     eax, [rel g_cfg_topk]
+    mov     [rel g_kargs + 32], eax
+    mov     rdi, [rel fn_moe_router]
+    mov     esi, 1
+    mov     edx, 1
+    mov     ecx, MODEL_ROUTER_BLOCK
+    mov     r8d, 1
+    mov     r9d, 5
+    call    dispatch_kernel
+
+    mov     rdi, [rel g_d_x]
+    mov     rsi, [rel g_d_xq]
+    mov     rdx, [rel g_d_xmeta]
+    mov     ecx, [rel g_cfg_hidden]
+    shr     ecx, 5
+    call    run_quant_q8
+
+    mov     rdi, r12
+    mov     esi, ebp
+    call    expert_cache_prepare_decode
+    mov     r13, rax
+    mov     edi, [rel g_cfg_topk]
+    call    run_routed_experts
+
+    mov     rdi, [r12 + LD_SH_GATE_UP_WQ]
+    mov     rsi, [r12 + LD_SH_GATE_UP_WS]
+    mov     rcx, [rel g_d_sh_gu]
+    mov     r8d, [rel g_cfg_sh_inter]
+    shl     r8d, 1
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4_preq
+
+    mov     rax, [rel g_d_sh_gu]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_sh_act]
+    mov     [rel g_kargs + 8], rax
+    mov     eax, [rel g_cfg_sh_inter]
+    mov     [rel g_kargs + 16], eax
+    mov     rdi, [rel fn_swiglu]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 3
+    call    dispatch_kernel
+
+    mov     rdi, [r12 + LD_SH_DOWN_WQ]
+    mov     rsi, [r12 + LD_SH_DOWN_WS]
+    mov     rdx, [rel g_d_sh_act]
+    mov     rcx, [rel g_d_sh_out]
+    mov     r8d, [rel g_cfg_hidden]
+    mov     r9d, [rel g_cfg_sh_inter]
+    call    run_gemv_q4
+
+    mov     rdi, [r12 + LD_SH_GATE_W]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_sh_glogit]
+    mov     ecx, 1
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+
+    mov     rax, [rel g_d_y]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_sh_out]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_sh_glogit]
+    mov     [rel g_kargs + 16], rax
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 24], eax
+    mov     rdi, [rel fn_add_gated]
+    lea     esi, [eax + 255]
+    shr     esi, 8
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 4
+    call    dispatch_kernel
+    call    run_hc_inject
+    inc     r15d
+    jmp     .row
+.restore:
+    mov     rax, [rsp + 8]
+    mov     [rel g_d_h], rax
+    mov     rax, [rsp + 16]
+    mov     [rel g_d_x], rax
+    mov     rax, [rsp + 24]
+    mov     [rel g_d_y], rax
+    mov     rax, [rsp + 32]
+    mov     [rel g_d_hc_inj], rax
+    mov     rax, [rsp + 40]
+    mov     [rel g_d_exp_ids], rax
+    mov     rax, [rsp + 48]
+    mov     [rel g_d_exp_w], rax
+    add     rsp, 72
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; rdi=layer_desc, rsi=full_idx. One decode attention step per verify row.
+full_attn_serial_rows:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 72
+    mov     r12, rdi
+    mov     ebp, esi
+    mov     rax, [rel g_d_x]
+    mov     [rsp + 8], rax
+    mov     rax, [rel g_d_y]
+    mov     [rsp + 16], rax
+    mov     r14d, [rel g_cfg_nheads]
+    imul    r14d, [rel g_cfg_head_dim]
+    mov     r15d, [rel g_cfg_nkvh]
+    imul    r15d, [rel g_cfg_head_dim]
+    xor     ebx, ebx
+.row:
+    cmp     ebx, [rel g_pf_B]
+    jae     .restore
+    mov     eax, ebx
+    imul    eax, [rel g_cfg_hidden]
+    mov     rdx, [rel g_d_pf_x]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_x], rdx
+    mov     rdx, [rel g_d_pf_y]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_y], rdx
+    mov     eax, [rel g_pf_start_pos]
+    add     eax, ebx
+    mov     [rel g_pos_host], eax
+    ; Each row keeps its own host slot until the stream copy finishes.
+    mov     [rsp + 32 + rbx * 4], eax
+    mov     rdi, [rel g_d_pos]
+    lea     rsi, [rsp + 32 + rbx * 4]
+    mov     edx, 4
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
+
+    mov     rdi, [r12 + LD_ATTN_A0_WQ]
+    mov     rsi, [r12 + LD_ATTN_A0_WS]
+    mov     rdx, [rel g_d_x]
+    mov     rcx, [rel g_d_qg]
+    lea     r8d, [r14d * 2]
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4
+    mov     rdi, [r12 + LD_ATTN_A1_WQ]
+    mov     rsi, [r12 + LD_ATTN_A1_WS]
+    mov     rcx, [rel g_d_k]
+    mov     r8d, r15d
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4_preq
+    mov     rdi, [r12 + LD_ATTN_A2_WQ]
+    mov     rsi, [r12 + LD_ATTN_A2_WS]
+    mov     rcx, [rel g_d_v]
+    mov     r8d, r15d
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4_preq
+
+    cmp     dword [rel g_cfg_idx_hd], 0
+    je      .skip_qsa
+    cmp     qword [r12 + LD_ATTN_A7], 0
+    je      .skip_qsa
+    mov     rax, [rel g_model_base]
+    add     rax, [rax + Q4H_OFF_GPU_SLAB]
+    add     rax, [r12 + LD_ATTN_A7]
+    mov     r13, rax
+    mov     rdi, [r13 + QSA_IDX_QK_WQ]
+    mov     rsi, [r13 + QSA_IDX_QK_WS]
+    mov     rcx, [rel g_d_idx_qk]
+    mov     r8d, [rel g_cfg_idx_nh]
+    add     r8d, [rel g_cfg_idx_kvh]
+    imul    r8d, [rel g_cfg_idx_hd]
+    mov     r9d, [rel g_cfg_hidden]
+    call    run_gemv_q4_preq
+    mov     rax, [rel g_d_idx_qk]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_slab]
+    mov     rcx, rax
+    add     rax, [r13 + QSA_IDX_Q_LN]
+    add     rcx, [r13 + QSA_IDX_K_LN]
+    mov     [rel g_kargs + 8], rax
+    mov     [rel g_kargs + 16], rcx
+    mov     rax, [rel g_d_idx_q]
+    mov     [rel g_kargs + 24], rax
+    mov     eax, ebp
+    imul    rax, [rel g_idx_tail_stride]
+    add     rax, [rel g_d_idx_tails]
+    mov     [rel g_kargs + 32], rax
+    mov     eax, ebp
+    imul    rax, [rel g_idx_k_layer_stride]
+    add     rax, [rel g_d_idx_k_caches]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_pos]
+    mov     [rel g_kargs + 48], rax
+    mov     eax, [rel g_cfg_idx_nh]
+    mov     [rel g_kargs + 56], eax
+    mov     eax, [rel g_cfg_idx_hd]
+    mov     [rel g_kargs + 64], eax
+    mov     eax, [rel g_cfg_rope_dim]
+    mov     [rel g_kargs + 72], eax
+    mov     eax, [rel g_cfg_rope_theta]
+    mov     [rel g_kargs + 80], eax
+    mov     eax, [rel g_cfg_rms_eps]
+    mov     [rel g_kargs + 88], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 96], rax
+    mov     rdi, [rel fn_qsa_prep]
+    mov     esi, 1
+    mov     edx, 1
+    mov     ecx, 128
+    mov     r8d, 1
+    mov     r9d, 13
+    call    dispatch_kernel
+    mov     rax, [rel g_d_idx_q]
+    mov     [rel g_kargs + 0], rax
+    mov     eax, ebp
+    imul    rax, [rel g_idx_k_layer_stride]
+    add     rax, [rel g_d_idx_k_caches]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_idx_scores]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_pos]
+    mov     [rel g_kargs + 24], rax
+    mov     eax, [rel g_cfg_idx_nh]
+    mov     [rel g_kargs + 32], eax
+    mov     eax, [rel g_cfg_idx_hd]
+    mov     [rel g_kargs + 40], eax
+    mov     eax, [rel g_cfg_idx_gbudget]
+    mov     [rel g_kargs + 48], eax
+    mov     rdi, [rel fn_qsa_score]
+    mov     esi, 256
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 7
+    call    dispatch_kernel
+    mov     rax, [rel g_d_idx_scores]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_idx_topk_groups]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_pos]
+    mov     [rel g_kargs + 16], rax
+    mov     eax, [rel g_cfg_idx_gbudget]
+    mov     [rel g_kargs + 24], eax
+    mov     rdi, [rel fn_qsa_topk]
+    mov     esi, 1
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 4
+    call    dispatch_kernel
+.skip_qsa:
+    mov     rdi, [rel g_d_k]
+    mov     rsi, [r12 + LD_ATTN_A6]
+    mov     rdx, [rel g_d_k]
+    mov     ecx, [rel g_cfg_nkvh]
+    mov     r8d, [rel g_cfg_head_dim]
+    mov     r9d, 1
+    call    run_rmsnorm
+    mov     rax, [rel g_d_qg]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_slab]
+    add     rax, [r12 + LD_ATTN_A5]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_k]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_v]
+    mov     [rel g_kargs + 24], rax
+    mov     eax, ebp
+    imul    rax, [rel g_kvq_layer_stride]
+    mov     rcx, rax
+    add     rax, [rel g_d_kq_caches]
+    add     rcx, [rel g_d_vq_caches]
+    mov     [rel g_kargs + 32], rax
+    mov     [rel g_kargs + 48], rcx
+    mov     eax, ebp
+    imul    rax, [rel g_kvs_layer_stride]
+    mov     rcx, rax
+    add     rax, [rel g_d_ks_caches]
+    add     rcx, [rel g_d_vs_caches]
+    mov     [rel g_kargs + 40], rax
+    mov     [rel g_kargs + 56], rcx
+    mov     rax, [rel g_d_q]
+    mov     [rel g_kargs + 64], rax
+    mov     rax, [rel g_d_gate]
+    mov     [rel g_kargs + 72], rax
+    mov     rax, [rel g_d_pos]
+    mov     [rel g_kargs + 80], rax
+    mov     eax, [rel g_cfg_nheads]
+    mov     [rel g_kargs + 88], eax
+    mov     eax, [rel g_cfg_nkvh]
+    mov     [rel g_kargs + 96], eax
+    mov     eax, [rel g_cfg_head_dim]
+    mov     [rel g_kargs + 104], eax
+    mov     eax, [rel g_cfg_rope_dim]
+    mov     [rel g_kargs + 112], eax
+    mov     eax, [rel g_cfg_rope_theta]
+    mov     [rel g_kargs + 120], eax
+    mov     eax, [rel g_cfg_rms_eps]
+    mov     [rel g_kargs + 128], eax
+    mov     rax, [rel g_d_mrope]
+    mov     [rel g_kargs + 136], rax
+    mov     rdi, [rel fn_rope_kv_q4]
+    mov     esi, [rel g_cfg_nheads]
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 18
+    call    dispatch_kernel
+    mov     rax, [rel g_d_q]
+    mov     [rel g_kargs + 0], rax
+    mov     eax, ebp
+    imul    rax, [rel g_kvq_layer_stride]
+    mov     rcx, rax
+    add     rax, [rel g_d_kq_caches]
+    add     rcx, [rel g_d_vq_caches]
+    mov     [rel g_kargs + 8], rax
+    mov     [rel g_kargs + 24], rcx
+    mov     eax, ebp
+    imul    rax, [rel g_kvs_layer_stride]
+    mov     rcx, rax
+    add     rax, [rel g_d_ks_caches]
+    add     rcx, [rel g_d_vs_caches]
+    mov     [rel g_kargs + 16], rax
+    mov     [rel g_kargs + 32], rcx
+    xor     eax, eax
+    cmp     dword [rel g_cfg_idx_hd], 0
+    je      .no_topk
+    cmp     qword [r12 + LD_ATTN_A7], 0
+    je      .no_topk
+    mov     rax, [rel g_d_idx_topk_groups]
+.no_topk:
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_gqa_part_o]
+    mov     [rel g_kargs + 48], rax
+    mov     rax, [rel g_d_gqa_part_ml]
+    mov     [rel g_kargs + 56], rax
+    mov     rax, [rel g_d_pos]
+    mov     [rel g_kargs + 64], rax
+    mov     eax, [rel g_cfg_nheads]
+    mov     [rel g_kargs + 72], eax
+    mov     eax, [rel g_cfg_nkvh]
+    mov     [rel g_kargs + 80], eax
+    mov     eax, [rel g_cfg_head_dim]
+    mov     [rel g_kargs + 88], eax
+    mov     eax, [rel g_cfg_idx_gbudget]
+    mov     [rel g_kargs + 96], eax
+    mov     dword [rel g_kargs + 104], SPLIT_K
+    mov     rdi, [rel fn_gqa_splitk]
+    mov     eax, [rel g_cfg_nheads]
+    xor     edx, edx
+    div     dword [rel g_cfg_nkvh]
+    add     eax, 7
+    shr     eax, 3
+    imul    eax, [rel g_cfg_nkvh]
+    mov     esi, eax
+    mov     edx, SPLIT_K
+    mov     ecx, 32
+    mov     r8d, 8
+    mov     r9d, 14
+    call    dispatch_kernel
+    mov     rax, [rel g_d_gqa_part_o]
+    mov     [rel g_kargs + 0], rax
+    mov     rax, [rel g_d_gqa_part_ml]
+    mov     [rel g_kargs + 8], rax
+    mov     rax, [rel g_d_gate]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_attn_out]
+    mov     [rel g_kargs + 24], rax
+    mov     esi, [rel g_cfg_nheads]
+    mov     [rel g_kargs + 32], esi
+    mov     eax, [rel g_cfg_head_dim]
+    mov     [rel g_kargs + 40], eax
+    mov     dword [rel g_kargs + 48], SPLIT_K
+    mov     rdi, [rel fn_gqa_reduce]
+    mov     edx, 1
+    mov     ecx, 256
+    mov     r8d, 1
+    mov     r9d, 7
+    call    dispatch_kernel
+    mov     rdi, [r12 + LD_ATTN_A3]
+    mov     rsi, [r12 + LD_ATTN_A4]
+    mov     rdx, [rel g_d_attn_out]
+    mov     rcx, [rel g_d_y]
+    mov     r8d, [rel g_cfg_hidden]
+    mov     r9d, r14d
+    call    run_gemv_q4
+    inc     ebx
+    jmp     .row
+.restore:
+    mov     rdi, [rel g_stream]
+    call    cuda_stream_sync
+    mov     rax, [rsp + 8]
+    mov     [rel g_d_x], rax
+    mov     rax, [rsp + 16]
+    mov     [rel g_d_y], rax
+    add     rsp, 72
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
     pop     rbx
     ret
 
@@ -1019,6 +1568,8 @@ qwen4_prefill_chunk:
     mov     [rsp + 0], rdi      ; tok_ids
     mov     [rel g_pf_start_pos], esi
     mov     [rel g_pf_B], edx
+    extern expert_ram_begin_prefill
+    call    expert_ram_begin_prefill
     mov     qword [rsp + 8], 0  ; lin_idx
     mov     qword [rsp + 16], 0 ; full_idx
     cmp     byte [rel pf_profile], 0
@@ -1026,8 +1577,6 @@ qwen4_prefill_chunk:
 %ifdef MODEL_DUAL_GPU
     cmp     byte [rel g_dual_gpu], 0
     je      .single_sample
-    test    esi, esi
-    jnz     .stage_input
     jmp     .sample
 .single_sample:
 %endif
@@ -1111,8 +1660,9 @@ prefill_stage_inputs:
 
 .start_layers:
     ; Release the pinned inputs before the CPU stages the next chunk.
+    extern prefill_yield_sync
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
     mark upload
     add     rsp, 32
     pop     rbx
@@ -1213,6 +1763,11 @@ layer_lp_common:
     imul    rax, LD_SIZE
     add     rax, [rel g_layer_descs]
     mov     r12, rax
+    ; Start RAM readahead for this layer's likely experts while attention runs.
+    extern expert_ram_prefetch_layer
+    mov     rdi, r12
+    mov     esi, ebp
+    call    expert_ram_prefetch_layer
 
     ; Optional PLE layer
     cmp     dword [r12 + LD_HAS_PLE], 0
@@ -1225,6 +1780,7 @@ layer_lp_common:
     mark ple
 
 .do_attn_hc:
+    TRACE_LAYER prefill, 'I', g_d_pf_h, [rel g_cfg_hc_d]
     mov     rdi, [r12 + LD_AHC_NORM]
     mov     rsi, [r12 + LD_AHC_DOWN_WQ]
     mov     rdx, [r12 + LD_AHC_DOWN_WS]
@@ -1232,6 +1788,7 @@ layer_lp_common:
     mov     r8,  [r12 + LD_AHC_UP_WS]
     mov     r9,  [r12 + LD_AHC_INJECT]
     call    run_hc_mix_b
+    TRACE_LAYER prefill, 'N', g_d_pf_x, [rel g_cfg_hidden]
     mark mix_weights
 
     cmp     dword [r12 + LD_LAYER_TYPE], LAYER_FULL_ATTN
@@ -1272,6 +1829,8 @@ layer_lp_common:
     jne     .separate_controls
     cmp     r8d, 2048
     jne     .separate_controls
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     .separate_controls
     test    dword [rel g_pf_B], 3
     jnz     .separate_controls
     mov     r10, [rel g_d_slab]
@@ -1292,6 +1851,10 @@ layer_lp_common:
     ; conv1d_silu_batched(qkv, cstate, w, qkv_conv, B, qkv_dim, convk, 1)
 .controls_done:
     mark linear_gates
+    TRACE_LAYER prefill, 'Q', g_d_pf_qkv, r14d
+    TRACE_LAYER prefill, 'Z', g_d_pf_z, r15d
+    TRACE_LAYER prefill, 'U', g_d_pf_a, [rel g_cfg_linvh]
+    TRACE_LAYER prefill, 'V', g_d_pf_b, [rel g_cfg_linvh]
     mov     rax, [rel g_d_pf_qkv]
     mov     [rel g_kargs + 0], rax
     mov     rax, [rsp + 8]      ; lin_idx
@@ -1318,11 +1881,13 @@ layer_lp_common:
     mov     r9d, 8
     call    dispatch_kernel
 
+    TRACE_LAYER prefill, 'C', g_d_pf_qkv_conv, r14d
     mov     rdi, r12
     mov     rsi, [rsp + 8]
     mov     edx, r14d
     mov     ecx, r15d
     call    pf_run_deltanet_chunks
+    TRACE_LAYER prefill, 'D', g_d_pf_attn_out, r15d
     mark linear_attention
 
     ; Whole warps can pack the gated output directly for the projection.
@@ -1343,8 +1908,12 @@ layer_lp_common:
     mov     eax, [rel g_cfg_rms_eps]
     mov     [rel g_kargs + 56], eax
     xor     eax, eax
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     .gated_fp32
     test    dword [rel g_cfg_linhd], 31
-    cmovz   rax, [rel g_d_pf_xq]
+    jnz     .gated_fp32
+    mov     rax, [rel g_d_pf_xq]
+.gated_fp32:
     mov     [rel g_kargs + 64], rax
     mov     rax, [rel g_d_pf_xmeta]
     mov     [rel g_kargs + 72], rax
@@ -1363,6 +1932,8 @@ layer_lp_common:
     mov     r9d, r15d
     test    dword [rel g_cfg_linhd], 31
     jnz     .pack_separately
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     .pack_separately
     call    run_gemm_q4_tc_preq
     jmp     .linear_projected
 .pack_separately:
@@ -1372,6 +1943,14 @@ layer_lp_common:
     jmp     .attn_inject
 
 .do_full_attn:
+    cmp     byte [rel g_verify_serial_dense], 0
+    je      .batched_full_attn
+    mov     rdi, r12
+    mov     rsi, [rsp + 16]
+    call    full_attn_serial_rows
+    inc     qword [rsp + 16]
+    jmp     .attn_inject
+.batched_full_attn:
     ; --- Full GQA Attention + Q4_0 KV + QSA ---
     mov     r14d, [rel g_cfg_nheads]
     imul    r14d, [rel g_cfg_head_dim] ; q_dim
@@ -1571,7 +2150,9 @@ layer_lp_common:
 
 .attn_inject:
     mark projections
+    TRACE_LAYER prefill, 'Y', g_d_pf_y, [rel g_cfg_hidden]
     call    run_hc_inject_b
+    TRACE_LAYER prefill, 'A', g_d_pf_h, [rel g_cfg_hc_d]
     mark mix_inject
 
     mov     rdi, [r12 + LD_MHC_NORM]
@@ -1581,12 +2162,26 @@ layer_lp_common:
     mov     r8,  [r12 + LD_MHC_UP_WS]
     mov     r9,  [r12 + LD_MHC_INJECT]
     call    run_hc_mix_b
-
+    TRACE_LAYER prefill, 'M', g_d_pf_x, [rel g_cfg_hidden]
     mark mix_weights
     mov     rdi, r12
     mov     esi, ebp
     call    pf_run_moe_and_shared
+    TRACE_LAYER prefill, 'E', g_d_pf_h, [rel g_cfg_hc_d]
     mark shared_and_merge
+
+    ; Prefetch the next layer while this residual is still being merged.
+    mov     eax, ebp
+    inc     eax
+    cmp     eax, [rsp + 32]
+    jae     .no_next_ram
+    imul    rax, LD_SIZE
+    add     rax, [rel g_layer_descs]
+    mov     rdi, rax
+    mov     esi, ebp
+    inc     esi
+    call    expert_ram_prefetch_layer
+.no_next_ram:
 
     inc     ebp
     jmp     layer_lp_common

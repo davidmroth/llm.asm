@@ -1,4 +1,7 @@
-use super::{Reply, Reports, heat::AccountError, heat::KEYS, read_pass};
+use super::{
+    Reply, Reports, heat::AccountError, heat::KEYS, read_evictions, read_pass,
+    wire::measured_evictions_trailer,
+};
 use std::io::ErrorKind;
 
 fn trailer() -> Vec<u8> {
@@ -9,6 +12,27 @@ async fn measured() -> Reply {
     let mut reply = Reply::default();
     reply.include(read_pass(&mut trailer().as_slice()).await.unwrap());
     reply
+}
+
+#[tokio::test]
+async fn request_history_counts_both_read_cards_and_excludes_decode() {
+    let mut reply = measured().await;
+    let reading = reply.prefill_account().unwrap();
+    assert_eq!(reading.stages, [7, 8, 42, 6, 4]);
+    assert_eq!((reading.picks, reading.cached_picks), (2000, 1500));
+    assert_eq!(
+        (reading.uploads, reading.bytes, reading.faults),
+        (30, 122880, 3)
+    );
+    reply.include(read_pass(&mut trailer().as_slice()).await.unwrap());
+    assert_eq!(reply.prefill_account().unwrap().uploads, 60);
+}
+
+#[tokio::test]
+async fn missing_pass_does_not_report_partial_prefill_measurements() {
+    let mut reply = measured().await;
+    reply.include(None);
+    assert!(reply.prefill_account().is_none());
 }
 
 #[tokio::test]
@@ -202,4 +226,54 @@ async fn inconsistent_histogram_drops_only_the_measurement() {
     let mut bytes = trailer();
     *bytes.last_mut().unwrap() = 1;
     assert!(read_pass(&mut bytes.as_slice()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn eviction_trailer_decodes_merges_and_ranks_top_specialists() {
+    let evc1 = measured_evictions_trailer(&[(512 * 3 + 7, 4), (9, 2)]);
+    let evc2 = measured_evictions_trailer(&[(512 * 3 + 7, 3), (512 * 47 + 1, 10)]);
+    let mut reply = measured().await;
+    reply.include_evictions(read_evictions(&mut evc1.as_slice()).await.unwrap());
+    reply.include_evictions(read_evictions(&mut evc2.as_slice()).await.unwrap());
+    let mut reports = Reports::default();
+    reports.publish(9, Some("chat"), reply);
+    let churn = reports.latest.unwrap().eviction_churn.unwrap();
+    assert_eq!(churn.total, 19);
+    assert_eq!(churn.distinct, 3);
+    assert_eq!(churn.max_per_expert, 10);
+    assert_eq!(churn.top_experts[0].layer, 47);
+    assert_eq!(churn.top_experts[0].expert, 1);
+    assert_eq!(churn.top_experts[0].evictions, 10);
+    assert_eq!(churn.top_experts[1].layer, 3);
+    assert_eq!(churn.top_experts[1].expert, 7);
+    assert_eq!(churn.top_experts[1].evictions, 7);
+    assert_eq!(churn.top_experts[2].key, 9);
+    assert_eq!(churn.top_experts[2].evictions, 2);
+}
+
+#[tokio::test]
+async fn eviction_trailer_drains_zero_length_and_rejects_bad_header() {
+    let mut stream = &b"EVC1\0\0\0\0next"[..];
+    assert!(read_evictions(&mut stream).await.unwrap().is_none());
+    assert_eq!(stream, b"next");
+    let err = read_evictions(&mut &b"EVC2"[..]).await.err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "expected EVC1 trailer");
+    let err = read_evictions(&mut &b"EVC1\xff\xff\xff\xff"[..])
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "invalid EVC1 size");
+}
+
+#[tokio::test]
+async fn legacy_snapshot_without_eviction_churn_deserializes_cleanly() {
+    let mut reports = Reports::default();
+    reports.publish(5, Some("chat"), measured().await);
+    let json = serde_json::to_string(&reports.document()).unwrap();
+    assert!(!json.contains("eviction_churn"));
+    let parsed: super::Document = serde_json::from_str(&json).unwrap();
+    let restored = Reports::from_document(parsed).unwrap();
+    assert!(restored.latest.unwrap().eviction_churn.is_none());
 }

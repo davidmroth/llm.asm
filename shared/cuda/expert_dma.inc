@@ -2,6 +2,10 @@
 ; expert_cache.asm is the owner of the bytes; this file only publishes them.
 %define DMA_OFF_EXP_IDS     0
 %define DMA_OFF_SLOT_IDS    128
+; Each device owns a pinned header. Its compact weights stay immutable
+; through the HtoD, even while the other device is being staged.
+%define DMA_OFF_PAIR_W      256
+%define PAIR_MAX_TOPK       ((DMA_OFF_SLOT_IDS - DMA_OFF_EXP_IDS) / 4)
 %define DMA_OFF_PF_IN       4096
 %define DMA_OFF_PF_WAVE     69632
 %define PF_TASKS_MAX_BYTES  65536

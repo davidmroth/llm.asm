@@ -132,6 +132,7 @@ run_on_host() {
   require_file "$PLE"
   require_file "$HOST_CTL"
   require_file "$SCORE"
+  python3 "$EVAL_DIR/gpu_pause_guard.py"
   capture_live_spec
   trap restore_live EXIT
   exec 9>"$LOCK"

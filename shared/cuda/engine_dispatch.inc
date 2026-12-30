@@ -391,6 +391,8 @@ run_quant_q8_mix:
 ; Uses g_pf_B as batch size B.
 ; ----------------------------------------------------------------------------
 run_gemm_q4_tc:
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     run_gemm_q4_serial_rows
     push    rdi
     push    rsi
     push    rcx
@@ -414,6 +416,8 @@ run_gemm_q4_tc:
 ; Reuses existing g_d_pf_xq/g_d_pf_xmeta for Tensor Core Q4xQ8 GEMM.
 ; ----------------------------------------------------------------------------
 run_gemm_q4_tc_preq:
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     run_gemm_q4_serial_preq
     mov     rax, [rel g_d_slab]
     lea     r10, [rax + rdi]
     lea     r11, [rax + rsi]
@@ -456,6 +460,8 @@ run_gemm_q4_tc_preq:
 ; Helper: run_gemm_f32_b(rdi=w_off, rsi=d_x, rdx=d_y, ecx=M, r8d=K)
 ; ----------------------------------------------------------------------------
 run_gemm_f32_b:
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     run_gemm_f32_serial_rows
     xor     r10d, r10d
     xor     r11d, r11d
 run_gemm_f32_pair_b:
@@ -531,6 +537,8 @@ run_rmsnorm_outputs:
 ; Batched Hyper-Connection mixer over g_d_pf_h -> g_d_pf_x (+ g_d_pf_hc_inj).
 ; ----------------------------------------------------------------------------
 run_hc_mix_b:
+    cmp     byte [rel g_verify_serial_dense], 0
+    jne     hc_mix_serial_rows
     push    rbx
     push    r12
     push    r13
@@ -691,3 +699,165 @@ run_hc_inject_shared_b:
     mov     r8d, 1
     mov     r9d, 8
     jmp     dispatch_kernel
+
+; ----------------------------------------------------------------------------
+; Grouped verify keeps serial Q4 dense math. Tensor Core reductions drift from
+; dp4a decode even when the residual rows match on entry.
+; ----------------------------------------------------------------------------
+extern g_verify_serial_dense
+extern g_verify_dense_x
+
+; rdi=wq, rsi=ws, rdx=x, rcx=y, r8d=M, r9d=K
+run_gemm_q4_serial_rows:
+    mov     [rel g_verify_dense_x], rdx
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    mov     r15, rcx
+    mov     ebp, r8d
+    mov     ebx, r9d
+    xor     ecx, ecx
+.row:
+    cmp     ecx, [rel g_pf_B]
+    jae     .done
+    mov     [rsp], rcx
+    mov     eax, ecx
+    imul    eax, ebx
+    lea     rdx, [r14 + rax * 4]
+    mov     eax, [rsp]
+    imul    eax, ebp
+    lea     rcx, [r15 + rax * 4]
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     r8d, ebp
+    mov     r9d, ebx
+    call    run_gemv_q4
+    mov     rcx, [rsp]
+    inc     ecx
+    jmp     .row
+.done:
+    add     rsp, 8
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+run_gemm_q4_serial_preq:
+    mov     rdx, [rel g_verify_dense_x]
+    jmp     run_gemm_q4_serial_rows
+
+; rdi=w, rsi=x, rdx=y, ecx=M, r8d=K
+run_gemm_f32_serial_rows:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    mov     ebp, ecx
+    mov     ebx, r8d
+    xor     r15d, r15d
+.row:
+    cmp     r15d, [rel g_pf_B]
+    jae     .done
+    mov     eax, r15d
+    imul    eax, ebx
+    lea     rsi, [r13 + rax * 4]
+    mov     eax, r15d
+    imul    eax, ebp
+    lea     rdx, [r14 + rax * 4]
+    mov     rdi, r12
+    mov     ecx, ebp
+    mov     r8d, ebx
+    call    run_gemv_f32
+    inc     r15d
+    jmp     .row
+.done:
+    add     rsp, 8
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+hc_mix_serial_rows:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, 40
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    mov     r15, rcx
+    mov     rbx, r8
+    mov     rbp, r9
+    mov     rax, [rel g_d_h]
+    mov     [rsp + 8], rax
+    mov     rax, [rel g_d_x]
+    mov     [rsp + 16], rax
+    mov     rax, [rel g_d_hc_inj]
+    mov     [rsp + 24], rax
+    xor     ecx, ecx
+.row:
+    cmp     ecx, [rel g_pf_B]
+    jae     .done
+    mov     [rsp], ecx
+    mov     eax, ecx
+    imul    eax, [rel g_cfg_hc_d]
+    mov     rdx, [rel g_d_pf_h]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_h], rdx
+    mov     eax, ecx
+    imul    eax, [rel g_cfg_hidden]
+    mov     rdx, [rel g_d_pf_x]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_x], rdx
+    mov     eax, ecx
+    imul    eax, [rel g_cfg_hc]
+    mov     rdx, [rel g_d_pf_hc_inj]
+    lea     rdx, [rdx + rax * 4]
+    mov     [rel g_d_hc_inj], rdx
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     rcx, r15
+    mov     r8, rbx
+    mov     r9, rbp
+    call    run_hc_mix
+    mov     ecx, [rsp]
+    inc     ecx
+    jmp     .row
+.done:
+    mov     rax, [rsp + 8]
+    mov     [rel g_d_h], rax
+    mov     rax, [rsp + 16]
+    mov     [rel g_d_x], rax
+    mov     rax, [rsp + 24]
+    mov     [rel g_d_hc_inj], rax
+    add     rsp, 40
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret

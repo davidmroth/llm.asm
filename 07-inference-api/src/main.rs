@@ -1,9 +1,12 @@
 mod anchors;
 mod batch;
-mod dashboard;
-mod disk;
+mod engine;
+mod expert_cache;
 mod model;
 mod moe;
+mod prefix_checkpoint;
+mod prefix_ram;
+mod prefix_retention;
 mod pretokenize;
 mod q4w4;
 mod qwen;
@@ -14,11 +17,12 @@ mod tests;
 mod tool_calling_tests;
 mod vision;
 mod worker;
+mod worker_pause;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, OriginalUri, Path, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode, Uri},
     response::{
         IntoResponse, Redirect, Response, Sse,
         sse::{Event as SseEvent, KeepAlive},
@@ -39,6 +43,8 @@ struct App {
     queue: Arc<Queue>,
     model: &'static str,
     adapter: &'static dyn model::Adapter,
+    engine: Option<engine::Engine>,
+    expert_cache: expert_cache::ExpertCacheSource,
 }
 
 fn error(message: &str) -> Value {
@@ -143,6 +149,27 @@ async fn cancel(State(app): State<App>, Path(id): Path<u64>) -> Response {
     } else {
         failure(404, "request not found")
     }
+}
+
+async fn telemetry(State(app): State<App>) -> Json<Value> {
+    Json(json!({
+        "model": app.model,
+        "ready": app.queue.ready.load(Ordering::Relaxed),
+        "context_limit": app.adapter.context_limit(),
+        "engine": app.engine,
+        "stats": app.queue.stats(),
+        "queue": app.queue.snapshot(),
+        "history": app.queue.history(),
+        "anchors": app.queue.comparison(),
+        "moe": app.queue.latest_moe(),
+    }))
+}
+
+async fn expert_cache(State(app): State<App>) -> Json<expert_cache::ExpertCacheReport> {
+    Json(expert_cache::ExpertCacheReport {
+        persisted: app.expert_cache.snapshot(),
+        live: app.queue.latest_expert_cache_live(),
+    })
 }
 
 async fn metrics(State(app): State<App>) -> String {
@@ -409,15 +436,8 @@ async fn openapi() -> Json<Value> {
         "/queue",
         "/queue/{id}",
         "/metrics",
-        "/dashboard",
-        "/dashboard/requests",
-        "/dashboard/data",
-        "/dashboard/model",
-        "/dashboard/model/data",
-        "/dashboard/scorecard",
-        "/dashboard/scorecard/data",
-        "/dashboard/scorecard/runs",
-        "/dashboard/metrics",
+        "/telemetry",
+        "/expert-cache",
         "/openapi.json",
     ] {
         paths[path] = json!({"get":{"responses":{"200":{"description":"Successful request"}}}});
@@ -463,62 +483,70 @@ async fn openapi() -> Json<Value> {
     )
 }
 
-fn dashboard_routes(runtime: dashboard::Runtime) -> Router<App> {
+fn dashboard_ui_redirects() -> Router<App> {
     Router::new()
-        .route("/", get(dashboard::page))
-        .route("/requests", get(dashboard::page))
-        .route("/metrics", get(metrics))
-        .route("/model", get(moe::page))
-        .route("/model/data", get(moe::data))
-        .route("/model/view.js", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("moe/view.js"))
-        }))
-        .route("/model/view.css", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("moe/view.css"))
-        }))
-        .route("/nav.css", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("nav.css"))
-        }))
-        .route("/nav.js", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("nav.js"))
-        }))
-        .route("/scorecard", get(dashboard::scorecard::page))
-        .route("/scorecard/data", get(dashboard::scorecard::data))
-        .route("/scorecard/runs", get(dashboard::scorecard::runs))
-        .route("/scorecard/runs/{run_id}", get(dashboard::scorecard::run_by_id))
-        .route("/scorecard/suites", get(dashboard::scorecard::suites))
-        .route("/scorecard/tests", get(dashboard::scorecard::tests))
-        .route("/scorecard/launch", post(dashboard::scorecard::launch_suite))
-        .route("/scorecard/events", post(dashboard::scorecard::ingest))
-        .route("/scorecard/ws", get(dashboard::scorecard::ws))
-        .route("/scorecard.css", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/css")], include_str!("dashboard/scorecard.css"))
-        }))
-        .route("/scorecard.js", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/javascript")], include_str!("dashboard/scorecard.browser.js"))
-        }))
-        .route("/data", get(dashboard::data))
-        .layer(axum::Extension(runtime))
+        .route("/", get(redirect_to_dashboard_ui))
+        .route("/requests", get(redirect_to_dashboard_ui))
+        .route("/metrics", get(redirect_to_dashboard_ui))
+        .route("/model", get(redirect_to_dashboard_ui))
+        .route("/model/view.js", get(redirect_to_dashboard_ui))
+        .route("/model/view.css", get(redirect_to_dashboard_ui))
+        .route("/nav.css", get(redirect_to_dashboard_ui))
+        .route("/dashboard.css", get(redirect_to_dashboard_ui))
+        .route("/nav.js", get(redirect_to_dashboard_ui))
+        .route("/scorecard", get(redirect_to_dashboard_ui))
+        .route("/scorecard.css", get(redirect_to_dashboard_ui))
+        .route("/scorecard.js", get(redirect_to_dashboard_ui))
 }
 
-fn redirect_to(path: &'static str) -> impl Fn() -> std::future::Ready<Redirect> + Clone {
-    move || std::future::ready(Redirect::permanent(path))
+async fn redirect_to_dashboard_ui(OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Redirect {
+    Redirect::permanent(&dashboard_ui_url(&headers, &uri))
+}
+
+fn dashboard_ui_url(headers: &HeaderMap, uri: &Uri) -> String {
+    let origin = dashboard_ui_origin(headers);
+    match uri.query() {
+        Some(query) => format!("{origin}{}?{query}", uri.path()),
+        None => format!("{origin}{}", uri.path()),
+    }
+}
+
+fn dashboard_ui_origin(headers: &HeaderMap) -> String {
+    if let Ok(origin) = env::var("DASHBOARD_ORIGIN") {
+        return origin.trim_end_matches('/').to_owned();
+    }
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let hostname = host
+        .rsplit_once(':')
+        .filter(|(_, port)| port.chars().all(|ch| ch.is_ascii_digit()))
+        .map(|(name, _)| name)
+        .unwrap_or(host);
+    format!("http://{hostname}:8081")
 }
 
 fn legacy_dashboard_redirects() -> Router<App> {
     Router::new()
-        .route("/requests", get(redirect_to("/dashboard/requests")))
-        .route("/model", get(redirect_to("/dashboard/model")))
-        .route("/model/data", get(redirect_to("/dashboard/model/data")))
-        .route("/model/view.js", get(redirect_to("/dashboard/model/view.js")))
-        .route("/model/view.css", get(redirect_to("/dashboard/model/view.css")))
-        .route("/nav.css", get(redirect_to("/dashboard/nav.css")))
-        .route("/nav.js", get(redirect_to("/dashboard/nav.js")))
+        .route("/requests", get(redirect_to_dashboard_ui))
+        .route("/model", get(redirect_to_dashboard_ui))
+        .route("/model/data", get(redirect_to_dashboard_ui))
+        .route("/model/view.js", get(redirect_to_dashboard_ui))
+        .route("/model/view.css", get(redirect_to_dashboard_ui))
+        .route("/nav.css", get(redirect_to_dashboard_ui))
+        .route("/nav.js", get(redirect_to_dashboard_ui))
 }
 
-fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
+fn routes(app: App) -> Router {
     Router::new()
         .route("/openapi.json", get(openapi))
+        .route("/favicon.svg", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], include_str!("favicon.svg"))
+        }))
+        .route("/favicon.ico", get(|| async {
+            axum::response::Redirect::temporary("/favicon.svg")
+        }))
         .route("/health", get(|| async { StatusCode::OK }))
         .route("/ready", get(ready))
         .route("/v1/models", get(models))
@@ -528,7 +556,9 @@ fn routes(app: App, dashboard: dashboard::Runtime) -> Router {
         .route("/queue", get(queue))
         .route("/queue/{id}", get(status).delete(cancel))
         .route("/metrics", get(metrics))
-        .nest("/dashboard", dashboard_routes(dashboard))
+        .route("/telemetry", get(telemetry))
+        .route("/expert-cache", get(expert_cache))
+        .nest("/dashboard", dashboard_ui_redirects())
         .merge(legacy_dashboard_redirects())
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(app)
@@ -583,7 +613,12 @@ async fn main() -> io::Result<()> {
         }
     };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    let (model, adapter, runtime): (&str, &'static dyn model::Adapter, _) = match args.as_slice() {
+    let (model, adapter, engine, expert_cache): (
+        &str,
+        &'static dyn model::Adapter,
+        Option<engine::Engine>,
+        expert_cache::ExpertCacheSource,
+    ) = match args.as_slice() {
         [arg] if arg == "--mock" => {
             let delay = Duration::from_millis(setting("MOCK_DELAY_MS", 10)? as u64);
             if batch.max_batch > 1 {
@@ -595,20 +630,28 @@ async fn main() -> io::Result<()> {
             } else {
                 tokio::spawn(queue.clone().run(worker::Mock(delay)));
             }
-            ("mock", &model::PlainText, dashboard::Runtime::for_db(db_path))
+            (
+                "mock",
+                &model::PlainText,
+                None,
+                expert_cache::ExpertCacheSource::from_env(None),
+            )
         }
-        [worker, _, _] => {
+        [worker, model_path, _] => {
             if batch.max_batch > 1 {
                 return Err(io::Error::other(
                     "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
                 ));
             }
-            let runtime = dashboard::Runtime::for_worker_with_db(worker.as_ref(), 1, Some(db_path));
+            let engine = engine::Engine::identify(worker.as_ref())
+                .inspect_err(|err| eprintln!("Worker identity unavailable: {err}"))
+                .ok();
+            let cache = expert_cache::ExpertCacheSource::from_env(Some(model_path.as_ref()));
             let backend = worker::Worker::start(args, qwen::Qwen).await?;
             tokio::spawn(queue.clone().run(backend));
-            (qwen::MODEL, &qwen::Qwen, runtime)
+            (qwen::MODEL, &qwen::Qwen, engine, cache)
         }
-        [worker, model, ple, flag, gguf] if flag == "--q2-gguf" || flag == "--q2-gguf-512k" => {
+        [worker, model_path, ple, flag, gguf] if flag == "--q2-gguf" || flag == "--q2-gguf-512k" => {
             if batch.max_batch > 1 {
                 return Err(io::Error::other(
                     "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
@@ -619,29 +662,29 @@ async fn main() -> io::Result<()> {
             } else {
                 &qwen::Profile::FlashNext512K
             };
-            let files = vec![worker.clone(), model.clone(), ple.clone(), gguf.clone()];
+            let engine = engine::Engine::identify(worker.as_ref())
+                .inspect_err(|err| eprintln!("Worker identity unavailable: {err}"))
+                .ok();
+            let cache = expert_cache::ExpertCacheSource::from_env(Some(model_path.as_ref()));
+            let files = vec![worker.clone(), model_path.clone(), ple.clone(), gguf.clone()];
             let backend = worker::Worker::start(files, *profile).await?;
             tokio::spawn(queue.clone().run(backend));
-            (
-                "qwen3.8-flash-next",
-                profile,
-                dashboard::Runtime::for_worker_with_db(worker.as_ref(), 2, Some(db_path)),
-            )
+            ("qwen3.8-flash-next", profile, engine, cache)
         }
-        [worker, model, ple, flag] if flag == "--dual-gpu" => {
+        [worker, model_path, ple, flag] if flag == "--dual-gpu" => {
             if batch.max_batch > 1 {
                 return Err(io::Error::other(
                     "MAX_BATCH_SIZE > 1 requires a Q4B1 multi-slot worker",
                 ));
             }
-            let files = vec![worker.clone(), model.clone(), ple.clone()];
+            let engine = engine::Engine::identify(worker.as_ref())
+                .inspect_err(|err| eprintln!("Worker identity unavailable: {err}"))
+                .ok();
+            let cache = expert_cache::ExpertCacheSource::from_env(Some(model_path.as_ref()));
+            let files = vec![worker.clone(), model_path.clone(), ple.clone()];
             let backend = worker::Worker::start(files, qwen::Profile::FlashNextQ4).await?;
             tokio::spawn(queue.clone().run(backend));
-            (
-                "qwen3.8-flash-next",
-                &qwen::Profile::FlashNextQ4,
-                dashboard::Runtime::for_worker_with_db(worker.as_ref(), 2, Some(db_path)),
-            )
+            ("qwen3.8-flash-next", &qwen::Profile::FlashNextQ4, engine, cache)
         }
         _ => {
             return Err(io::Error::other(
@@ -653,14 +696,13 @@ async fn main() -> io::Result<()> {
     let counters = queue.clone();
     axum::serve(
         listener,
-        routes(
-            App {
-                queue,
-                model,
-                adapter,
-            },
-            runtime,
-        )
+        routes(App {
+            queue,
+            model,
+            adapter,
+            engine,
+            expert_cache,
+        })
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let counters = counters.clone();

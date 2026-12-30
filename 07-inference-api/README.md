@@ -277,9 +277,12 @@ route specification. `MOCK_DELAY_MS` controls mock delay per fragment.
 
 ## Prefix reuse and telemetry
 
-Open `/dashboard` in a browser on the same host and port as the API.
-Related pages live under that path: `/dashboard/requests`, `/dashboard/model`,
-`/dashboard/metrics`, and `/dashboard/scorecard`.
+Open the standalone dashboard on port 8081, for example
+`http://ai.home.arpa:8081/dashboard`. Related pages live under that path:
+`/dashboard/requests`, `/dashboard/model`, `/dashboard/metrics`, and
+`/dashboard/scorecard`. The API publishes inference facts at `/telemetry`
+and redirects the old page URLs to port 8081. Dashboard views, GPU
+readings, and the scorecard live on the dashboard service.
 The scorecard is the official test suite. Every test must be published
 there as its own named row. See `eval/QUALITY.md`.
 Expand a finished request to see when it entered the queue in your browser's
@@ -300,21 +303,22 @@ Use an opaque ID, never a secret. Omit it or send `null` for numeric labels.
 Numeric request IDs still identify individual jobs for cancellation.
 
 Open `/dashboard/requests` for the last 1,000 finished jobs. Inference health links there
-instead of listing them, and that page polls `/dashboard/data` every two seconds,
+instead of listing them, and that page polls the dashboard `/dashboard/data` every two seconds,
 loading 12 groups per page on demand. Requests that share a conversation ID are
 one collapsed group; a request with no conversation ID is its own group, labeled
 by the numeric request ID. Expand a group to see its average prefill, decode,
 and first-token times, plus each request's reuse, prefill, decode, and output.
 The latest All page also shows the active generation as a placeholder row until
 its completed metrics are available; it is not included in the finished-job
-counts. `/dashboard/data?page=1&filter=all` starts with the newest page.
+counts. The dashboard serves `/dashboard/data?page=1&filter=all` from API
+`/telemetry`.
 Filters (`all`, `hits`, `cold`, `tools`, `issues`) apply before grouping.
 `history` and `view.requests` contain the requests in that page's groups;
 `view.group_count` is the number of groups after the filter. Charts and filter
 counts use the full retained window. Both routes use the same
 optional bearer authentication as the API. No external assets or analytics.
-GPU data requires `nvidia-smi` on the server. `gpus` and `view.gpus` list
-the worker's configured devices, labeled by physical GPU index; `gpu` and
+GPU data requires `nvidia-smi` on the dashboard host. `gpus` and `view.gpus` list
+the configured devices, labeled by physical GPU index; `gpu` and
 `view.gpu` retain the first reading for older clients. GPU active time is the
 fraction of the sample interval with a kernel running on that device, **not**
 percent of peak arithmetic throughput or per-process occupancy. VRAM used is
@@ -387,7 +391,10 @@ counting retries or tool turns as independent sessions. Discovery alone does not
 Set `PREFIX_ANCHORS=1` alongside `PREFIX_DISCOVERY=1` for optional
 [adaptive prefix anchor telemetry](./anchors.md). Set `PREFIX_ANCHOR_DIR`
 to an existing private directory to persist the bounded fingerprint history
-across restarts. Without it, history stays in memory. Neither mode stores KV. After the first simulation
+across restarts. History is keyed on the model weights and quantization, so
+a same-model worker rebuild keeps learned forks. The first observed fork
+arms a checkpoint that the same completed prefill can capture. Without the
+directory, history stays in memory. Neither mode stores KV. After the first simulation
 report, the Cache Intelligence tab compares adaptive, fixed and terminal LRU policies.
 The recovery chart and fork depth bars cover up to 60 completed prefills.
 The trend compares the last ten with the previous ten in percentage points.
@@ -409,22 +416,50 @@ directory with mode 0700 and set `PREFIX_KV_DIR` to its absolute path with
 `PREFIX_DISCOVERY=1 PREFIX_ANCHORS=1`. Leave it unset in production until
 output equivalence and latency have been verified. Use one writer and one
 trusted client domain. Files contain **plaintext token IDs and model state**.
-Use encrypted storage. The worker, weights and PLE file are hashed at startup;
-keep them immutable. Only identical content shares a namespace.
+Use encrypted storage. Startup records the weights and PLE path, size, and
+modification time, plus the quantization flag, instead of hashing the full
+files. Keep those weight files immutable. Replacing the worker binary does
+not start a new checkpoint namespace. Restore still accepts checkpoints
+written under the previous worker-inclusive identity.
 
-`Q4S2` extends discovery: after token IDs the API sends armed and restore
+`Q4S3` extends discovery: after token IDs the API sends armed and restore
 depths. On a GPU miss the longest eligible exact prefix with a verified
-checksum is restored. During prefill, frame `0xfffffffe` plus depth announces
+checksum is restored. A cold text prompt with no match or learned fork
+also arms a 32,768-token checkpoint if its terminal boundary is deeper.
+This gives a long prompt a restart point before a later suffix edit; a
+learned fork takes precedence. During prefill, frame `0xfffffffe` plus depth announces
 a capture at a crossed armed or terminal boundary. For both directions the
 worker specifies each byte count (up to 4 MiB), terminated by zero.
-Images never participate. `prefix_disk` logs actual captures and restores;
-the comparison tab still models the original GPU-only baseline. Overview
-includes restored tokens. No simulated cache is used as inference state.
+Images never participate. `prefix_checkpoint.rs` owns the disk store and
+`Q4S3` wire choreography. It skips rewriting a fresh checkpoint whose prefix
+and checksum already match, refreshes that file's expiry, suppresses duplicate
+armed anchors before the worker streams them, and logs `prefix_disk` captures,
+skips, and restores. The comparison tab still models the original GPU-only
+baseline. Overview includes restored tokens. No simulated cache is used as
+inference state.
 
 This prototype performs synchronous full snapshots on the request path.
-Allow 16 GiB for committed `.q4kv` files plus staging space for one more.
-Oldest files are evicted first; six-hour expiry is checked at startup,
-lookup and publication, not while idle. Disk errors can interrupt a request.
+Allow 16 GiB total for terminal `.q4kv` and intermediate `.q4anchor` files
+plus staging space for one more. Under pressure, up to half the budget
+protects recent intermediate checkpoints from terminal churn. Other files
+are evicted oldest first. Older releases do not manage `.q4anchor` files;
+include them in cleanup when rolling back.
+
+`PREFIX_RETENTION_HOURS` sets the lifetime for both the disk store and
+anchor history (1–168 whole hours, default 6). Use `24` for overnight
+resumes only where keeping plaintext prompt tokens that long is acceptable.
+Expiration is checked at startup, lookup and publication, not while idle.
+Disk errors can interrupt a request.
+
+`prefix_disk` logs lookup/verification, restore transfer and snapshot
+durations in microseconds. On measured completions, dashboard `/dashboard/data`
+history includes `prefill_experts` with both GPUs' read-only totals:
+`stages` in nanoseconds (estimated drive stall, CPU staging, upload, routed
+math, peer wait), route counts, uploads, bytes and faults. These overlap
+and cannot be summed to infer wall time. Unmeasured rows may omit the
+field or return null. Compare `prefill_us` against like-for-like prompts:
+the synthetic Q4D3 benchmark omits Q4S3 transfers and repeats 1,000 IDs.
+
 Before relying on it, compare deterministic outputs with disk disabled,
 then enabled, after worker restart, and after a changed suffix. Check that
 `prefix_disk restored=` appears only for matching eligible text prefixes.

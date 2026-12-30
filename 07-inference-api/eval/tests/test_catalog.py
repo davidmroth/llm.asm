@@ -77,6 +77,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(suite_title("tool-calling"), "Tool calling")
         self.assertEqual(suite_title("fast-suite"), "Fast suite")
         self.assertEqual(suite_title("eval-checks"), "Eval checks")
+        self.assertEqual(suite_title("gpu-check"), "GPU check")
         self.assertEqual(suite_title("greedy-23"), "Greedy 23")
 
     def test_crash_test_description_names_the_failure(self) -> None:
@@ -94,6 +95,8 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(catalog["suites"]["all-tests"]["launch_script"], "run-all-tests.sh")
         self.assertTrue(catalog["suites"]["fast-suite"]["launch_from_scorecard"])
         self.assertTrue(catalog["suites"]["greedy-23"]["launch_from_scorecard"])
+        self.assertTrue(catalog["suites"]["gpu-check"]["launch_from_scorecard"])
+        self.assertEqual(catalog["suites"]["gpu-check"]["launch_script"], "run-gpu-check.sh")
         self.assertTrue(catalog["suites"]["quick-greedy"]["launch_from_scorecard"])
 
     def test_every_catalog_test_has_a_known_group(self) -> None:
@@ -105,7 +108,7 @@ class CatalogTests(unittest.TestCase):
             if entry.get("group") not in known_groups
         ]
         self.assertEqual(missing, [])
-        self.assertEqual(len(catalog["tests"]), 231)
+        self.assertEqual(len(catalog["tests"]), 285)
 
 
 if __name__ == "__main__":

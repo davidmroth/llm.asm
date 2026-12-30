@@ -21,6 +21,10 @@ default rel
 
 %define ENGINE_CORE_OWNER 1
 %include "engine_state.inc"
+%ifdef EXPERIMENTAL_DECODE_PAIR
+%include "expert_dma.inc"
+extern peer_bytes
+%endif
 
 extern sys_exit_group
 extern write_cstr
@@ -29,6 +33,7 @@ extern write_u64
 extern cuda_load_ptx_mod_raw
 extern cuda_get_fn_raw
 extern cuda_htod_async
+extern cuda_htod
 extern cuda_dtoh_async
 extern cuda_launch
 extern cuda_stream_sync
@@ -250,6 +255,9 @@ global engine_forward_token
 global qwen4_forward_token
 global engine_prefill_chunk
 global qwen4_prefill_chunk
+global engine_verify_chunk
+global engine_predict_head
+global engine_launch_head
 
 %ifdef MODEL_DUAL_GPU
 extern cuda_init_device, cuda_stream_create, cuda_check_or_die
@@ -305,6 +313,14 @@ engine_init_peer:
     lea     rsi, [rel peer_nl]
     call    write_cstr
 %ifdef EXPERIMENTAL_DECODE_PAIR
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .skip_pair
+    cmp     qword [rel peer_bytes], 0
+    je      .skip_pair
+    mov     eax, [rel g_cfg_topk]
+    dec     eax
+    cmp     eax, PAIR_MAX_TOPK
+    jae     .invalid
     mov     rdi, [rel peer_rt + CU_RT_CTX]
     xor     esi, esi
     call    cuCtxEnablePeerAccess wrt ..plt
@@ -312,6 +328,7 @@ engine_init_peer:
     lea     rsi, [rel peer_access_back]
     call    cuda_check_or_die
     call    decode_pair_init
+.skip_pair:
 %endif
     add     rsp, 8
 .done:
@@ -343,6 +360,12 @@ switch_device:
     push    rdi
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
+%ifdef EXPERT_LOOKAHEAD
+    ; This card's last kernel has retired. Its LRU and pinned ring still
+    ; belong to this context until swap_device installs the other card.
+    extern lookahead_release_card
+    call    lookahead_release_card
+%endif
 %ifdef MOE_ACCOUNT
     call    moe_switch
 %endif
@@ -357,7 +380,6 @@ global swap_device
 swap_device:
     sub     rsp, 8
     call    swap_peer_prefill
-    add     rsp, 8
     SWAP_DEVICE_BLOCK g_mod_gemv, handles_end, peer_handles
     mov     rax, [rel g_stream]
     mov     rdx, [rel peer_stream]
@@ -365,15 +387,14 @@ swap_device:
     mov     [rel g_stream], rdx
     call    swap_expert_cache
     call    prefill_note_swap
+    add     rsp, 8
     ret
 %ifdef EXPERIMENTAL_DECODE_PAIR
-; Switch cards without waiting for the other card's expert math.
+; No serial fence here. Collect timing samples only after the next router
+; download, when the previous layer's cross-device join has retired.
 global switch_context
 switch_context:
     push    rdi
-%ifdef MOE_ACCOUNT
-    call    moe_switch
-%endif
     mov     rax, [rsp]
     mov     rdi, [rax + CU_RT_CTX]
     call    cuCtxSetCurrent wrt ..plt
@@ -625,9 +646,26 @@ engine_capture_graphs:
     add     rsp, 8
     ret
 
+; Read the active device's row before its scratch buffer is reused. A device
+; switch here would also redirect the remaining kernels in this layer.
+%macro TRACE_LAYER 4
+%ifdef EXPERT_LOOKAHEAD
+    extern layer_dump_%1, g_layer_dump
+    cmp     byte [rel g_layer_dump], 0
+    je      %%done
+    mov     edi, ebp
+    mov     esi, %2
+    mov     rdx, [rel %3]
+    mov     ecx, %4
+    call    layer_dump_%1
+%%done:
+%endif
+%endmacro
+
 %include "engine_dispatch.inc"
 %ifdef EXPERIMENTAL_DECODE_PAIR
 %include "decode_pair.inc"
 %endif
 %include "engine_decode.inc"
 %include "engine_prefill.inc"
+%include "engine_verify.inc"

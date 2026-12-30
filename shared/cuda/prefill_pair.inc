@@ -9,8 +9,12 @@ pair_residual: resq 2
 pair_ple:      resq 1
 pair_span:     resd 1
 pair_rest:     resd 1
+pair_count:    resd 1
 pair_snapshot: resb 1
 
+%ifdef PREFILL_WIDE
+%include "prefill_windows.inc"
+%endif
 section .text
 global prefill_pair_reserve
 global prefill_pair_release
@@ -142,6 +146,7 @@ engine_prefill_group:
     mov     ebx, [rel g_pf_capacity]
     mov     r12, rdi
     mov     r13d, esi
+    mov     dword [rel pair_count], 2
     cmp     edx, ebx
     cmovb   ebx, edx
     test    ebx, ebx
@@ -149,12 +154,23 @@ engine_prefill_group:
     lea     eax, [rbx*2]
     cmp     edx, eax
     jb      .maybe_half
+%ifdef PREFILL_WIDE
+    sub     rsp, 16
+    mov     [rsp], edx
+%endif
     call    pair_ready
+%ifdef PREFILL_WIDE
+    mov     edi, [rsp]
+    add     rsp, 16
+%endif
     test    eax, eax
     jz      .single
     mov     [rel pair_span], ebx
     mov     [rel pair_rest], ebx
     mov     byte [rel pair_snapshot], 0
+%ifdef PREFILL_WIDE
+    call    plan_extra_windows
+%endif
     jmp     .run
 .maybe_half:
     cmp     ebx, 64
@@ -198,10 +214,28 @@ engine_prefill_group:
     mov     rdi, r12
     mov     esi, r13d
     call    run_windows
+%ifdef PREFILL_WIDE
+    ; Both streams are drained and the peer joined, or no thread started.
+    ; Return the loan even when the scheduler must fall back to serial.
+    cmp     dword [rel pair_count], PF_WINDOWS
+    jne     .returned
+    sub     rsp, 16
+    mov     [rsp], eax
+    call    expert_cache_return_windows
+    mov     eax, [rsp]
+    add     rsp, 16
+.returned:
+%endif
     test    eax, eax
     jz      .single
     mov     ebx, [rel pair_span]
     add     ebx, [rel pair_rest]
+%ifdef PREFILL_WIDE
+    cmp     dword [rel pair_count], 2
+    je      .out
+    mov     eax, [rel g_pf_capacity]
+    lea     ebx, [rbx + rax*2]
+%endif
     jmp     .out
 .no_half:
     add     rsp, 16
@@ -222,6 +256,12 @@ engine_prefill_group:
 ; into each peer window on its first layer. PLE stays on card 0.
 fill_chunk_pair:
     mov     eax, [rel pair_span]
+%ifdef PREFILL_WIDE
+    cmp     dword [rel pair_count], 2
+    je      .first_size
+    mov     eax, [rel g_pf_capacity]
+.first_size:
+%endif
     mov     rcx, [rel saved_h0]
     mov     r8, [rel saved_ple0]
     mov     r10, rsi
@@ -235,12 +275,41 @@ fill_chunk_pair:
     lea     rsi, [rsi + rax*4]
     add     edx, eax
     mov     eax, [rel pair_rest]
+%ifdef PREFILL_WIDE
+    cmp     dword [rel pair_count], 2
+    je      .second_size
+    mov     eax, [rel g_pf_capacity]
+.second_size:
+%endif
     mov     rcx, [rel pair_residual]
     mov     r8, [rel pair_ple]
     mov     r10, rsi
     mov     r11, [rel saved_h1]
 %ifdef PREFILL_layered
     mov     r11, [rel pair_residual + 8]
+%endif
+%ifdef PREFILL_WIDE
+    cmp     dword [rel pair_count], 2
+    je      .second
+    call    .fill
+    mov     rcx, [rel handoff]
+    mov     r11, [rel wide_residual + 8]
+    mov     r8, [rel wide_ple]
+    call    .advance
+    mov     eax, [rel pair_span]
+    call    .fill
+    call    .advance
+    mov     eax, [rel pair_rest]
+    mov     rcx, [rel wide_residual]
+    add     r8, [rel wide_ple_step]
+    add     r11, [rel wide_peer_step]
+    jmp     .fill
+.advance:
+    add     rdi, WIN_SIZE
+    lea     r10, [r10 + rax*4]
+    add     edx, eax
+    ret
+.second:
 %endif
     cmp     byte [rel pair_snapshot], 0
     je      .fill
@@ -251,14 +320,14 @@ fill_chunk_pair:
     mov     [rdi + WIN_SOURCE], r10
     mov     [rdi + WIN_H], rcx
     mov     [rdi + WIN_PLE], r8
-    mov     [rdi + 2*WIN_SIZE + WIN_B], eax
-    mov     [rdi + 2*WIN_SIZE + WIN_START], edx
-    mov     [rdi + 2*WIN_SIZE + WIN_H], r11
-    mov     [rdi + 2*WIN_SIZE + WIN_PLE], r8
-    mov     qword [rdi + 2*WIN_SIZE + WIN_SOURCE], 0
+    mov     [rdi + PF_WINDOWS*WIN_SIZE + WIN_B], eax
+    mov     [rdi + PF_WINDOWS*WIN_SIZE + WIN_START], edx
+    mov     [rdi + PF_WINDOWS*WIN_SIZE + WIN_H], r11
+    mov     [rdi + PF_WINDOWS*WIN_SIZE + WIN_PLE], r8
+    mov     qword [rdi + PF_WINDOWS*WIN_SIZE + WIN_SOURCE], 0
     cmp     byte [rel pair_snapshot], 0
     jne     .filled
-    mov     [rdi + 2*WIN_SIZE + WIN_SOURCE], rcx
+    mov     [rdi + PF_WINDOWS*WIN_SIZE + WIN_SOURCE], rcx
 .filled:
     ret
 

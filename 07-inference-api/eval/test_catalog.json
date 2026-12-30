@@ -2,7 +2,7 @@
   "suites": {
     "all-tests": {
       "name": "All tests",
-      "description": "Runs every official suite together: eval checks, crash safeguards, tool calling, greedy 23, quick 23 greedy, and the fast suite.",
+      "description": "Runs every official suite together: eval checks, crash safeguards, tool calling, the GPU check, greedy 23, quick 23 greedy, and the fast suite.",
       "launch_script": "run-all-tests.sh",
       "launch_from_scorecard": true
     },
@@ -28,6 +28,12 @@
       "name": "Tool calling",
       "description": "Checks that wrap-up still produces a valid tool call, bad arguments are corrected or rejected, and Pi-like read and bash arguments stay intact.",
       "launch_script": "run-tool-calling.sh",
+      "launch_from_scorecard": true
+    },
+    "gpu-check": {
+      "name": "GPU check",
+      "description": "Reads the 4,096-token prompt on both cards, once serial and once split. Cold and warm tokens must be 248046, and warm prefill must stay above 550 tok/s.",
+      "launch_script": "run-gpu-check.sh",
       "launch_from_scorecard": true
     },
     "eval-checks": {
@@ -56,7 +62,8 @@
     "prefill-replay": "Prefill replay",
     "handoff": "Harness handoff",
     "mutations": "Harness mutations",
-    "worker-mock": "Mocked worker protocol"
+    "worker-mock": "Mocked worker protocol",
+    "gpu-check": "GPU check"
   },
   "tests": {
     "unit-tests": {
@@ -286,7 +293,7 @@
     },
     "quick-unicode": {
       "name": "Keep generics and Unicode text",
-      "description": "Change the label from flee → rear to flee — flank and keep the generic and Unicode characters.",
+      "description": "Change the label from flee \u2192 rear to flee \u2014 flank and keep the generic and Unicode characters.",
       "group": "quick-greedy"
     },
     "quick-journey": {
@@ -667,6 +674,11 @@
     "test_descendant_pids_lists_children_before_parents": {
       "name": "Descendant pids lists children before parents",
       "description": "Descendant pids lists children before parents. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_is_worker_command_matches_the_worker_binary_name": {
+      "name": "Worker command matches the worker binary name",
+      "description": "The host helper recognizes the Flash Next worker binary and leaves the dashboard API alone.",
       "group": "eval-unit"
     },
     "test_flock_pid_matches_the_inode_field": {
@@ -1212,6 +1224,271 @@
     "test_sink_stamps_the_shared_all_tests_trigger": {
       "name": "Sink stamps the shared All tests trigger",
       "description": "Every suite started by one All tests click carries the same trigger id, suite, and start time.",
+      "group": "eval-unit"
+    },
+    "gpu-serial-token": {
+      "name": "Serial prefill returns token 248046",
+      "description": "The 4,096-token serial read must return 248046 on the cold and warm passes, with the half schedule off.",
+      "group": "gpu-check"
+    },
+    "gpu-serial-speed": {
+      "name": "Serial prefill stays above 550 tok/s",
+      "description": "The warm serial 4,096-token read must stay above 550 tok/s and keep at least half of expert uses on the cards.",
+      "group": "gpu-check"
+    },
+    "gpu-split-token": {
+      "name": "Split prefill returns token 248046",
+      "description": "The 4,096-token split read must return 248046 on the cold and warm passes, with both cards running.",
+      "group": "gpu-check"
+    },
+    "gpu-split-speed": {
+      "name": "Split prefill stays above 550 tok/s",
+      "description": "The warm split 4,096-token read must stay above 550 tok/s and keep at least half of expert uses on the cards.",
+      "group": "gpu-check"
+    },
+    "test_gpu_serial_and_split_pass_logs_clear_every_row": {
+      "name": "GPU serial and split pass logs clear every row",
+      "description": "GPU serial and split pass logs clear every row. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gpu_cold_token_196_fails_the_serial_token_row": {
+      "name": "GPU cold token 196 fails the serial token row",
+      "description": "GPU cold token 196 fails the serial token row. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gpu_slow_prefill_fails_the_serial_speed_row": {
+      "name": "GPU slow prefill fails the serial speed row",
+      "description": "GPU slow prefill fails the serial speed row. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gpu_split_requires_both_cards": {
+      "name": "GPU split requires both cards",
+      "description": "GPU split requires both cards. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_gpu_missing_split_log_fails_the_split_rows": {
+      "name": "GPU missing split log fails the split rows",
+      "description": "GPU missing split log fails the split rows. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_abc_matches_the_blake3_vector": {
+      "name": "Abc matches the blake3 vector",
+      "description": "Abc matches the blake3 vector. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_empty_input_matches_the_blake3_vector": {
+      "name": "Empty input matches the blake3 vector",
+      "description": "Empty input matches the blake3 vector. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_incremental_update_matches_a_single_hash": {
+      "name": "Incremental update matches a single hash",
+      "description": "Incremental update matches a single hash. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_live_turn_slice_keeps_cached_prefix_and_new_tokens": {
+      "name": "Live turn slice keeps cached prefix and new tokens",
+      "description": "Live turn slice keeps cached prefix and new tokens. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_live_turn_slice_rejects_a_short_checkpoint": {
+      "name": "Live turn slice rejects a short checkpoint",
+      "description": "Live turn slice rejects a short checkpoint. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_recover_depth_reads_the_filename_hash": {
+      "name": "Recover depth reads the filename hash",
+      "description": "Recover depth reads the filename hash. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_terminal_depth_matches_the_live_119600_prompt": {
+      "name": "Terminal depth matches the live 119600 prompt",
+      "description": "Terminal depth matches the live 119600 prompt. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_pair_routes_are_reported_when_present": {
+      "name": "Pair routes are reported when present",
+      "description": "Pair routes are reported when present. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_busy_queue_blocks_the_pause": {
+      "name": "A busy queue blocks the pause",
+      "description": "A busy queue blocks the pause. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_recent_live_chat_request_blocks_the_pause": {
+      "name": "A recent live chat request blocks the pause",
+      "description": "A recent live chat request blocks the pause. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_an_approved_pause_is_allowed_while_the_chat_is_active": {
+      "name": "An approved pause is allowed while the chat is active",
+      "description": "An approved pause is allowed while the chat is active. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_an_idle_chat_and_empty_queue_allow_the_pause": {
+      "name": "An idle chat and empty queue allow the pause",
+      "description": "An idle chat and empty queue allow the pause. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_exclusive_gpu_scripts_call_the_pause_guard": {
+      "name": "Exclusive gpu scripts call the pause guard",
+      "description": "Exclusive gpu scripts call the pause guard. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_an_exact_match_at_4096_still_does_not_count_live_speed": {
+      "name": "An exact match at 4096 still does not count live speed",
+      "description": "An exact match at 4096 still does not count live speed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_an_exact_match_at_live_context_counts_speed": {
+      "name": "An exact match at live context counts speed",
+      "description": "An exact match at live context counts speed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_the_known_grouped_mismatch_does_not_count_speed": {
+      "name": "The known grouped mismatch does not count speed",
+      "description": "The known grouped mismatch does not count speed. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_4096_token_bench_is_not_live_shaped": {
+      "name": "A 4096 token bench is not live shaped",
+      "description": "A 4096 token bench is not live shaped. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_short_reply_is_not_live_shaped": {
+      "name": "A short reply is not live shaped",
+      "description": "A short reply is not live shaped. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_choose_cached_keeps_a_110k_boundary": {
+      "name": "Choose cached keeps a 110k boundary",
+      "description": "Choose cached keeps a 110k boundary. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_request_5003_is_a_live_shaped_turn": {
+      "name": "Request 5003 is a live shaped turn",
+      "description": "Request 5003 is a live shaped turn. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_score_history_reports_decode_dominated_live_wait": {
+      "name": "Score history reports decode dominated live wait",
+      "description": "Score history reports decode dominated live wait. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_choose_cached_keeps_the_live_117760_prefix": {
+      "name": "Choose cached keeps the live 117760 prefix",
+      "description": "Choose cached keeps the live 117760 prefix. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_restore_checkpoint_for_selects_the_cached_depth": {
+      "name": "Restore checkpoint for selects the cached depth",
+      "description": "Restore checkpoint for selects the cached depth. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_restore_checkpoint_for_returns_none_without_that_depth": {
+      "name": "Restore checkpoint for returns none without that depth",
+      "description": "Restore checkpoint for returns none without that depth. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_write_token_file_stores_little_endian_ids": {
+      "name": "Write token file stores little endian ids",
+      "description": "Write token file stores little endian ids. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_saved_checkpoint_can_supply_the_cached_restore_file": {
+      "name": "A saved checkpoint can supply the cached restore file",
+      "description": "A saved checkpoint can supply the cached restore file. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_never_reads_uncommitted_tokens": {
+      "name": "It never reads uncommitted tokens",
+      "description": "It never reads uncommitted tokens. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_prefers_the_longest_then_latest_suffix": {
+      "name": "It prefers the longest then latest suffix",
+      "description": "It prefers the longest then latest suffix. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_stops_at_the_first_rejection": {
+      "name": "It stops at the first rejection",
+      "description": "It stops at the first rejection. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_commits_the_bonus_token_after_a_full_match": {
+      "name": "It commits the bonus token after a full match",
+      "description": "It commits the bonus token after a full match. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_counts_rounds_with_no_match": {
+      "name": "It counts rounds with no match",
+      "description": "It counts rounds with no match. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_longer_history_can_see_an_earlier_repeat": {
+      "name": "A longer history can see an earlier repeat",
+      "description": "A longer history can see an earlier repeat. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_skips_turns_below_the_live_context": {
+      "name": "It skips turns below the live context",
+      "description": "It skips turns below the live context. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_the_indexed_lookup_matches_the_backward_scan": {
+      "name": "The indexed lookup matches the backward scan",
+      "description": "The indexed lookup matches the backward scan. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_a_longer_required_suffix_skips_short_repeats": {
+      "name": "A longer required suffix skips short repeats",
+      "description": "A longer required suffix skips short repeats. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_it_scores_only_the_saved_generated_prefix": {
+      "name": "It scores only the saved generated prefix",
+      "description": "It scores only the saved generated prefix. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_matching_layer_residuals_report_no_difference": {
+      "name": "Matching layer residuals report no difference",
+      "description": "Matching serial and batched residual dumps report no first difference. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_first_layer_residual_drift_is_reported": {
+      "name": "First layer residual drift is reported",
+      "description": "The compare tool names the first layer and stage where batched residuals drift. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_router_mismatch_is_reported_at_the_first_layer": {
+      "name": "Router mismatch is reported at the first layer",
+      "description": "A router ID mismatch is reported before later residual drift. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_decode_probe_counts_physical_reads_separately_from_minor_faults": {
+      "name": "Decode probe counts physical reads separately from minor faults",
+      "description": "Decode SSD reads stay separate from prefill and from minor page faults. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_decode_probe_rejects_a_decreasing_read_counter": {
+      "name": "Decode probe rejects a decreasing read counter",
+      "description": "A decreasing physical read counter is rejected instead of treated as zero traffic. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_prefetch_precision_is_hits_divided_by_issued": {
+      "name": "Prefetch precision is hits divided by issued",
+      "description": "Prefetch hit precision is hits divided by issued speculative reads. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_ram_upgrade_needs_the_full_q4_slab_plus_reserve": {
+      "name": "RAM upgrade needs the full Q4 slab plus reserve",
+      "description": "A 62 GiB host that cannot hold the Q4 slab plus reserve is recommended a 96 GiB upgrade. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
+    "test_current_ram_is_enough_when_the_working_set_fits": {
+      "name": "Current RAM is enough when the working set fits",
+      "description": "No RAM upgrade is recommended when the measured working set already fits. This CPU eval check does not use the GPUs.",
       "group": "eval-unit"
     }
   }

@@ -9,8 +9,11 @@ typedef struct {
     uint64_t picks, cached, uploads, bytes, faults;
 } Card;
 extern struct { Card cards[4]; uint32_t heat[KEYS]; } moe_reply;
+extern uint32_t moe_evictions[KEYS];
+extern uint64_t moe_evict_total;
 extern uint8_t moe_enabled, moe_invalid;
 extern void moe_reset(void), moe_begin(unsigned), moe_end(void), moe_switch(void);
+extern void moe_record_eviction(unsigned);
 extern void moe_gpu_start(void *, unsigned), moe_gpu_end(void *), moe_collect(void);
 extern void moe_prefill_routes(unsigned, const void *);
 extern void moe_decode_routes(unsigned, const uint32_t *, unsigned);
@@ -99,13 +102,61 @@ static void test_transfer_counters_are_not_gpu_time(void) {
     assert(card.bytes == 4096 && card.uploads == 1 && !card.upload);
     assert(card.stage + card.drive <= 1000000);
 }
+static void test_stage_spans_are_isolated_per_device(void) {
+    moe_reset();
+    moe_begin(WRITE);
+    pf_installed = 0;
+    moe_stage_begin();
+    now += 1000000;
+    pf_installed = 1;
+    moe_stage_begin();
+    now += 250000;
+    moe_stage_end(2048);
+    pf_installed = 0;
+    moe_stage_end(4096);
+    assert(moe_reply.cards[2].bytes == 4096 && moe_reply.cards[2].uploads == 1);
+    assert(moe_reply.cards[3].bytes == 2048 && moe_reply.cards[3].uploads == 1);
+    assert(moe_reply.cards[2].stage + moe_reply.cards[2].drive <= 1250000);
+    assert(moe_reply.cards[3].stage + moe_reply.cards[3].drive <= 250000);
+}
+static void test_collect_keeps_an_open_gpu_sample(void) {
+    moe_reset();
+    moe_begin(WRITE);
+    measure(UPLOAD, 2000000);
+    moe_gpu_start(&slots[pf_installed], MATH);
+    now += 1000000;
+    moe_collect();
+    moe_gpu_end(&slots[pf_installed]);
+    moe_collect();
+    moe_end();
+    assert(moe_reply.cards[2].upload == 2000000);
+    assert(moe_reply.cards[2].math == 1000000);
+    assert(!moe_invalid);
+}
 static void test_failed_sample_is_discarded(void) {
+    moe_reset();
     fail_timing = 1;
     measure(MATH, 500000);
     moe_collect();
     assert(moe_invalid && !moe_reply.cards[2].math);
     moe_reset();
     assert(!moe_invalid);
+}
+static void test_eviction_churn_tracks_keys_and_resets(void) {
+    moe_reset();
+    moe_enabled = 0;
+    moe_record_eviction(7);
+    assert(moe_evict_total == 0 && moe_evictions[7] == 0);
+    moe_enabled = 1;
+    moe_record_eviction(7);
+    moe_record_eviction(7);
+    moe_record_eviction(47 * 512 + 3);
+    moe_record_eviction(KEYS); /* out of bounds ignored */
+    assert(moe_evict_total == 3);
+    assert(moe_evictions[7] == 2);
+    assert(moe_evictions[47 * 512 + 3] == 1);
+    moe_reset();
+    assert(moe_evict_total == 0 && moe_evictions[7] == 0);
 }
 int main(void) {
     measure(MATH, 1);
@@ -114,5 +165,8 @@ int main(void) {
     test_pass_accounts_for_each_card();
     test_routes_are_layer_specific_and_tiles_are_counted_once();
     test_transfer_counters_are_not_gpu_time();
+    test_stage_spans_are_isolated_per_device();
+    test_collect_keeps_an_open_gpu_sample();
     test_failed_sample_is_discarded();
+    test_eviction_churn_tracks_keys_and_resets();
 }

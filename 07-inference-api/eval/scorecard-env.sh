@@ -4,7 +4,7 @@
 SCRIPT_EVAL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_ROOT="$(cd "$SCRIPT_EVAL/../.." && pwd)"
 CONTAINER="${ASM_EVAL_CONTAINER:-dev-env}"
-SCORECARD_URL="${ASM_SCORECARD_URL:-http://127.0.0.1:8080}"
+SCORECARD_URL="${ASM_SCORECARD_URL:-http://127.0.0.1:8081}"
 
 container_ready() {
   command -v docker >/dev/null 2>&1 && docker inspect "$CONTAINER" >/dev/null 2>&1
@@ -46,7 +46,7 @@ ensure_host_cargo
 
 # The live API exports worker and vision settings for production.
 # Cargo tests start fake workers and must not inherit those paths.
-unset PREFIX_DISCOVERY PREFIX_ANCHORS PREFIX_ANCHOR_DIR PREFIX_CACHE PREFIX_KV_DIR
+unset PREFIX_DISCOVERY PREFIX_ANCHORS PREFIX_ANCHOR_DIR PREFIX_CACHE PREFIX_KV_DIR PREFIX_RETENTION_HOURS
 unset FLASH_NEXT_VISION_BIN FLASH_NEXT_VISION_WEIGHTS QWEN4_VISION_BIN QWEN4_VISION_WEIGHTS
 unset VISION_CUDA_VISIBLE_DEVICES VISION_MAX_PIXELS
 # Nested docker must use the local Pi oracle image for this machine.

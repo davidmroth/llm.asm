@@ -12,6 +12,7 @@ default rel
 extern g_expert_cache_mode, g_cfg_nlayers, g_cfg_nexp
 section .rodata
 moe_offer: db "ASM_MOE_V1=1", 0
+evict_offer: db "ASM_MOE_EVICT_V1=1", 0
 %endif
 
 %define PROMPT_BYTES (4 * 1024 * 1024)
@@ -28,6 +29,7 @@ extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq
 extern engine_init, engine_reset, engine_prefix, engine_forward_token
 %include "prefill.inc"
 extern tok_encode_bpe, sys_write_all, sys_exit_group
+extern expertCache_save
 %include "prompt_bpe.inc"
 
 %ifdef MODEL_DUAL_GPU
@@ -55,6 +57,8 @@ preserve: resb 1
 trace_tokens: resb 1
 %ifdef MOE_ACCOUNT
 moe_requested: resb 1
+evict_requested: resb 1
+evict_enabled: resb 1
 %endif
 anchor: resd 1
 sample_k: resd 1
@@ -73,11 +77,21 @@ _start:
     test    rdi, rdi
     jz      .options
     add     rbx, 8
+    mov     r12, rdi
     lea     rsi, [rel moe_offer]
     call    str_eq
     test    eax, eax
-    jz      .environment
+    jz      .check_evict_offer
     mov     byte [moe_requested], 1
+    jmp     .environment
+.check_evict_offer:
+    mov     rdi, r12
+    lea     rsi, [rel evict_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .environment
+    mov     byte [evict_requested], 1
+    jmp     .environment
 .options:
 %endif
 %ifdef MODEL_Q2_GGUF
@@ -170,6 +184,10 @@ _start:
     jne     .context
     mov     byte [moe_enabled], 1
     bts     eax, 31
+    cmp     byte [evict_requested], 1
+    jne     .context
+    mov     byte [evict_enabled], 1
+    bts     eax, 30
 .context:
 %endif
     call    send_word
@@ -472,6 +490,7 @@ _start:
     mov     eax, -6
     call    send_word
 .complete:
+    call    expertCache_save
 %ifdef MOE_ACCOUNT
     cmp     byte [moe_enabled], 0
     je      .request
@@ -487,11 +506,26 @@ _start:
     call    sys_write_all
     test    rax, rax
     jnz     fail
+    cmp     byte [evict_enabled], 0
+    je      .request
+    mov     eax, 'EVC1'
+    call    send_word
+    cmp     byte [moe_invalid], 0
+    jne     .reject
+    mov     eax, MOE_EVICT_BYTES
+    call    send_word
+    mov     edi, 1
+    lea     rsi, [moe_evictions]
+    mov     edx, MOE_EVICT_BYTES
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
 %endif
     jmp     .request
 .reject:
     xor     eax, eax
     call    send_word
+    call    expertCache_save
     jmp     .request
 
 ; The prompt text buffer is dead during decode. Keep the top K ordered
@@ -745,8 +779,10 @@ read_exact:
     jnz     read_exact
     ret
 closed:
+    call    expertCache_save
     xor     edi, edi
     jmp     sys_exit_group
 fail:
+    call    expertCache_save
     mov     edi, 1
     jmp     sys_exit_group

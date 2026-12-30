@@ -1,3 +1,4 @@
+mod eviction;
 mod heat;
 pub(crate) mod journal;
 #[cfg(test)]
@@ -7,27 +8,11 @@ mod wire;
 #[cfg(test)]
 pub(crate) use wire::measured_trailer;
 
-use axum::{
-    Json,
-    extract::State,
-    http::header,
-    response::{Html, IntoResponse},
-};
+use eviction::EvictionChurn;
 use heat::{AccountError, Coverage, SessionRecord, Sessions};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use wire::{CAPABILITY, read_pass};
-
-pub(crate) async fn page() -> Html<&'static str> {
-    Html(include_str!("page.html"))
-}
-
-pub(crate) async fn data(State(app): State<crate::App>) -> impl IntoResponse {
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(app.queue.latest_moe()),
-    )
-}
+pub(crate) use wire::{CAPABILITY, EVICT_CAPABILITY, read_evictions, read_pass};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Card {
@@ -61,10 +46,20 @@ pub(crate) struct Pass {
 #[derive(Default)]
 pub(crate) struct Reply {
     pass: Option<Pass>,
+    evictions: Option<Vec<u64>>,
     incomplete: bool,
 }
 
 impl Reply {
+    /// Retain only prefill counters in request history. Card times overlap;
+    /// they measure work across GPUs, not elapsed wall time.
+    pub(crate) fn prefill_account(&self) -> Option<Card> {
+        let pass = self.pass.as_ref().filter(|_| !self.incomplete)?;
+        let mut reading = pass.cards[0];
+        reading.add(&pass.cards[1]);
+        Some(reading)
+    }
+
     // Tool correction can run a second pass within the same user reply.
     pub(crate) fn include(&mut self, measurement: Option<Pass>) {
         let Some(pass) = measurement else {
@@ -82,6 +77,57 @@ impl Reply {
             *total += count;
         }
     }
+
+    pub(crate) fn include_evictions(&mut self, counts: Option<Vec<u64>>) {
+        let Some(counts) = counts else {
+            return;
+        };
+        let Some(existing) = self.evictions.as_mut() else {
+            self.evictions = Some(counts);
+            return;
+        };
+        for (total, count) in existing.iter_mut().zip(counts) {
+            *total = total.saturating_add(count);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ExpertCacheLive {
+    pub request: u64,
+    pub reading: [CacheCounters; 2],
+    pub writing: [CacheCounters; 2],
+    pub combined: CacheCounters,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eviction_churn: Option<EvictionSummary>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct CacheCounters {
+    pub picks: u64,
+    pub cached_picks: u64,
+    pub uploads: u64,
+    pub bytes: u64,
+    pub faults: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct EvictionSummary {
+    pub total: u64,
+    pub distinct: usize,
+    pub max_per_expert: u64,
+}
+
+impl From<Card> for CacheCounters {
+    fn from(card: Card) -> Self {
+        Self {
+            picks: card.picks,
+            cached_picks: card.cached_picks,
+            uploads: card.uploads,
+            bytes: card.bytes,
+            faults: card.faults,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -93,6 +139,25 @@ pub(crate) struct Snapshot {
     total_ns: u64,
     largest: Option<usize>,
     heat: Coverage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eviction_churn: Option<EvictionChurn>,
+}
+
+impl Snapshot {
+    /// Compact live VRAM cache stats for the expert cache API.
+    pub(crate) fn cache_summary(&self) -> ExpertCacheLive {
+        ExpertCacheLive {
+            request: self.request,
+            reading: self.reading.map(CacheCounters::from),
+            writing: self.writing.map(CacheCounters::from),
+            combined: CacheCounters::from(self.combined),
+            eviction_churn: self.eviction_churn.as_ref().map(|churn| EvictionSummary {
+                total: churn.total,
+                distinct: churn.distinct,
+                max_per_expert: churn.max_per_expert,
+            }),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -124,6 +189,10 @@ impl Reports {
             total_ns,
             largest,
             heat: self.sessions.observe(conversation, &pass.histogram),
+            eviction_churn: reply
+                .evictions
+                .as_deref()
+                .map(EvictionChurn::from_counts),
         });
     }
 

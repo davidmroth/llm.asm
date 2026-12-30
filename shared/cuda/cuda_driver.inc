@@ -8,6 +8,11 @@
 
 %define CUDA_SUCCESS            0
 %define PF_MAX_B                8192
+%ifdef PREFILL_WIDE
+%define PF_WINDOWS              4
+%else
+%define PF_WINDOWS              2
+%endif
 %define QUANT_BM_MAX_ROWS       (65535 * 65535)
 
 ; --- Q4_0 Split Block Format (block size = 32) ---

@@ -10,6 +10,9 @@
 *.sqlite*
 build/
 /07-inference-api/target/
+/08-dashboard/.linux-target/
+/08-dashboard/.linux-dashboard-cargo/
+/08-dashboard/backend/target/
 runs/
 models/
 data/

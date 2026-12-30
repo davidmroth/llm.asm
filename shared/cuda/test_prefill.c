@@ -50,7 +50,9 @@ static void test_chunk_limit_follows_the_prompt(void) {
 }
 
 static void test_max_grant_covers_one_schedule(void) {
-#ifdef PREFILL_PAIR
+#ifdef PREFILL_WIDE
+    assert(prefill_max_grant() == 4 * CAPACITY);
+#elif defined(PREFILL_PAIR)
     assert(prefill_max_grant() == 2 * CAPACITY);
 #else
     assert(prefill_max_grant() == CAPACITY);

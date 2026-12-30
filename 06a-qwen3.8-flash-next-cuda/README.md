@@ -61,7 +61,7 @@ to return to the original model. Benchmarks exclude startup weight uploads.
 ## Host-cached Q4 benchmarking
 
 Keep the `.asmbin` on local NVMe. Dual-GPU Tensor Core prefill uses up to
-4096 tokens per chunk, limited by context and memory. Measure the full
+8192 tokens per chunk, limited by context and memory. Measure the full
 prompt including expert transfers with:
 
 ```sh
@@ -71,6 +71,55 @@ prompt including expert transfers with:
 
 Report first and repeat runs separately: each invocation creates empty GPU
 caches, but filesystem pages can survive between runs.
+
+### Experimental layered Q4 prefill
+
+`make PREFILL=layered OVERLAP=1 SUPERCHUNK=1 all worker test-cpu` builds
+`build/layered-overlap-wide/` separately from the two-window build. Add
+`CACHE_LRU=1` for a matched recency-only control in `-wide-lru/`. These are
+build switches, not settings that can change while a cache is populated.
+
+`STREAM_STAGING=1` adds `-nt` to the build directory. It streams large
+expert copies into the pinned upload ring without first reading destination
+cache lines. The worker fences writes before GPU transfer. Small copies,
+unaligned destinations and hosts without OS-enabled AVX2 use `memcpy`.
+Keep the default copy as the control. Confirmed prefill misses start
+readahead for every unique expert that still leaves an 8 GiB available-memory
+reserve. Predictions stay capped at 64 experts.
+
+With 8K scratch on each card a grant can span up to 32K, with one expert
+ranking per layer. The worker still stops at each checkpoint. During a
+four-window grant the snapshot handoff buffer holds one extra residual.
+The remaining temporary data borrows the ends of the expert gate-weight
+buffers. Both cards must have room before either cache is changed. The
+borrowed slots are removed from eviction lists and any overlapping weights
+are invalidated. Once both streams finish, the empty slots are available
+for experts again, without reallocating GPU memory or flushing the rest
+of the cache. A small grant, insufficient room or an unavailable handoff
+keeps the original pair or serial path.
+
+For an isolated worker, run `python3 ../07-inference-api/eval/worker_prefill_compare.py
+WORKER MODEL PLE 65536 --follow-ups 3`. The synthetic request and follow-ups measure
+time from the first prefill grant to ready, excluding the last input used for
+decode. Check the greedy IDs (including stop), prefix lengths, uploads and
+elapsed times against the same run with the installed worker. Cold means no
+GPU prefix or expert entries; the filesystem cache is not flushed. The 4K
+scorecard is a regression check, not evidence of wide-window performance.
+
+For a storage comparison, add `--storage` to each run and save stdout alone
+as JSONL. Run `python3 ../07-inference-api/eval/compare_prefill_storage.py
+control.jsonl candidate.jsonl` for the 65,536-token / three-follow-up case.
+It checks every prefix and continuation before reporting prompt and cached
+times separately. Compare starting model residency and repeat in reverse order;
+equal resident bytes alone do not guarantee the same pages are warm.
+Linux `read_bytes` includes readahead; fault wait counts off-CPU time during
+staging with major faults. Neither is the total time spent on disk. Both
+cards' counters can overlap and must not be added to wall time.
+
+For RAM hits, build `make PREFILL=layered OVERLAP=1 SUPERCHUNK=1 ram-probe`
+with the same experiment flags. `flash-next-ram-probe` reports fully
+resident bundles just before staging on stderr. Its extra residency checks
+affect timings; use the ordinary worker for speed comparisons.
 
 For the binary worker, append `--dual-gpu` after any protocol selector:
 `./build/flash-next-worker "$model" "$model.ple.bin" --dual-gpu`.

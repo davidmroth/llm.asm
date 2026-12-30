@@ -26,6 +26,7 @@ run_suite() {
 run_suite run-eval-checks.sh
 run_suite run-crash-safeguards.sh
 run_suite run-tool-calling.sh
+run_suite run-gpu-check.sh
 run_suite run-greedy-23.sh
 run_suite run-quick-greedy.sh --target "${ASM_QUICK_TARGET:-http://127.0.0.1:8080}"
 run_suite run-fast-suite.sh --target "${ASM_QUICK_TARGET:-http://127.0.0.1:8080}"

@@ -140,6 +140,30 @@ def stop_process_tree(root: int) -> None:
     _signal([pid for pid in pids if _alive(pid)], signal.SIGKILL)
 
 
+def is_worker_command(argv: list[str]) -> bool:
+    """True when argv names the Flash Next worker binary."""
+    return any(Path(part).name == "flash-next-worker" for part in argv)
+
+
+def worker_pids(root: int) -> list[int]:
+    """Worker descendants of the inference API, children before parents."""
+    found: list[int] = []
+    for pid in descendant_pids(root, _ppid_map()):
+        try:
+            argv = _cmdline(pid)
+        except OSError:
+            continue
+        if is_worker_command(argv):
+            found.append(pid)
+    return found
+
+
+def stop_workers(root: int) -> None:
+    """Stop worker trees and leave the dashboard API running."""
+    for pid in worker_pids(root):
+        stop_process_tree(pid)
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -208,7 +232,10 @@ def _command_cmdline(pid_text: str) -> int:
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("usage: host_ctl.py capture | lock-pid PATH | cmdline PID | stop PID | launch SPEC", file=sys.stderr)
+        print(
+            "usage: host_ctl.py capture | lock-pid PATH | cmdline PID | stop PID | stop-workers PID | launch SPEC",
+            file=sys.stderr,
+        )
         return 64
     command = argv[1]
     if command == "capture":
@@ -220,10 +247,16 @@ def main(argv: list[str]) -> int:
     if command == "stop" and len(argv) == 3:
         stop_process_tree(int(argv[2]))
         return 0
+    if command == "stop-workers" and len(argv) == 3:
+        stop_workers(int(argv[2]))
+        return 0
     if command == "launch" and len(argv) == 3:
         launch_spec(json.loads(Path(argv[2]).read_text()))
         return 0
-    print("usage: host_ctl.py capture | lock-pid PATH | cmdline PID | stop PID | launch SPEC", file=sys.stderr)
+    print(
+        "usage: host_ctl.py capture | lock-pid PATH | cmdline PID | stop PID | stop-workers PID | launch SPEC",
+        file=sys.stderr,
+    )
     return 64
 
 

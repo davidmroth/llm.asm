@@ -21,6 +21,7 @@ stream_layer_distinct:  resd 1
 stream_miss_seq:        resd 1
 stream_copy_armed:      resb 1
 stream_tbl_armed:       resb 1
+global stream_active_bank
 stream_active_bank:     resb 1
 stream_pad:             resb 5
 

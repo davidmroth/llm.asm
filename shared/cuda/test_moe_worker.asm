@@ -41,6 +41,9 @@ global engine_init, engine_prepare_positions, engine_reset, engine_prefix
 global prefill_consume, engine_forward_token, engine_fit_prefill_chunk
 global tok_encode_bpe, engine_snapshot, cuda_htod, cuda_dtoh
 global cuEventCreate, cuEventRecord, cuEventElapsedTime
+global expertCache_save
+expertCache_save:
+    ret
 engine_init:
     lea rax, [offsets]
     mov [g_ctx + CTX_TOK_OFFS_PTR], rax

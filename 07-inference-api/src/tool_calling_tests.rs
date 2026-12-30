@@ -135,6 +135,8 @@ fn flash_next_app(queue: std::sync::Arc<Queue>) -> App {
         queue,
         model: qwen::MODEL,
         adapter: &qwen::Profile::FlashNextQ4,
+        engine: None,
+        expert_cache: Default::default(),
     }
 }
 
@@ -413,4 +415,123 @@ async fn wrap_up_visible_length_stall_is_not_a_finished_tool_turn() {
             assert!(parsed.get("choices").is_none());
         }
     }
+}
+
+fn outcome_and_todos_tools() -> Vec<crate::model::ToolSpec> {
+    vec![
+        crate::model::ToolSpec {
+            name: "report_turn_outcome".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["success", "summary"],
+                "additionalProperties": false,
+                "properties": {
+                    "success": { "type": "boolean" },
+                    "summary": { "type": "string" },
+                    "evidence": { "type": "string" },
+                    "reason": { "type": "string" }
+                }
+            }),
+        },
+        crate::model::ToolSpec {
+            name: "update_conversation_todos".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["items"],
+                "additionalProperties": false,
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "title"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }),
+        },
+    ]
+}
+
+fn decoded_correction_text(input: &[u8]) -> String {
+    let mut out = String::new();
+    let mut offset = 0usize;
+    while offset + 4 <= input.len() {
+        let len = u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap());
+        offset += 4;
+        if len == 0 {
+            break;
+        }
+        if len & 0x8000_0000 != 0 {
+            continue;
+        }
+        let n = len as usize;
+        out.push_str(&String::from_utf8_lossy(&input[offset..offset + n]));
+        offset += n;
+    }
+    out
+}
+
+#[test]
+fn correction_names_unexpected_argument_tool_and_allowed_parameters() {
+    let adapter = crate::qwen::Profile::FlashNext;
+    let tools = outcome_and_todos_tools();
+    let bad = "<tool_call>\n<function=report_turn_outcome>\n<parameter=success>\ntrue\n</parameter>\n<parameter=summary>\ndone\n</parameter>\n<parameter=composerId>\n01a2a420\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        adapter.parse_calls(bad, &tools, 1, false),
+        Err("unexpected tool argument")
+    );
+    let mut input = vec![0u8; 4];
+    let prefix = adapter
+        .correction_for_output(&mut input, &tools, "unexpected tool argument", bad)
+        .unwrap();
+    assert_eq!(prefix, "<tool_call>\n<function=");
+    let text = decoded_correction_text(&input);
+    assert!(text.contains("unexpected tool argument 'composerId' on 'report_turn_outcome'"), "got: {text}");
+    assert!(text.contains("allowed: evidence, reason, success, summary"), "got: {text}");
+    assert!(text.contains("required: success, summary"), "got: {text}");
+}
+
+#[test]
+fn correction_names_nested_unexpected_argument_path() {
+    let adapter = crate::qwen::Profile::FlashNext;
+    let tools = outcome_and_todos_tools();
+    let bad = "<tool_call>\n<function=update_conversation_todos>\n<parameter=items>\n[{\"id\":\"1\",\"title\":\"ok\",\"parameter_0\":\"bad\"}]\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        adapter.parse_calls(bad, &tools, 1, false),
+        Err("unexpected tool argument")
+    );
+    let mut input = vec![0u8; 4];
+    adapter
+        .correction_for_output(&mut input, &tools, "unexpected tool argument", bad)
+        .unwrap();
+    let text = decoded_correction_text(&input);
+    assert!(text.contains("items[0].parameter_0"), "got: {text}");
+    assert!(text.contains("update_conversation_todos"), "got: {text}");
+    assert!(text.contains("allowed: id, title"), "got: {text}");
+}
+
+#[test]
+fn correction_names_invalid_typed_argument_details() {
+    let adapter = crate::qwen::Profile::FlashNext;
+    let tools = outcome_and_todos_tools();
+    let bad = "<tool_call>\n<function=report_turn_outcome>\n<parameter=success>\nyes\n</parameter>\n<parameter=summary>\ndone\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        adapter.parse_calls(bad, &tools, 1, false),
+        Err("invalid typed tool argument")
+    );
+    let mut input = vec![0u8; 4];
+    adapter
+        .correction_for_output(&mut input, &tools, "invalid typed tool argument", bad)
+        .unwrap();
+    let text = decoded_correction_text(&input);
+    assert!(
+        text.contains("invalid typed tool argument 'success' on 'report_turn_outcome' (expected boolean)"),
+        "got: {text}"
+    );
 }

@@ -44,7 +44,7 @@ async page => {
     await refresh.click({timeout});
     const overview = page.getByRole('region', {name: 'Latest reply'});
     await visible(overview.getByRole('heading', {name: 'Copy to GPU'}));
-    requireState(await overview.locator('strong').innerText() === '45%', 'Wrong largest share');
+    requireState(await overview.locator('strong').innerText() === '45.0%', 'Wrong largest share');
     const cards = [0, 1].map(index => page.getByRole('article', {name: `GPU ${index}`}));
     for (const column of cards) {
       await visible(column.getByRole('heading', {name: 'Prompt reading'}));

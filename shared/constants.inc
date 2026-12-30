@@ -10,6 +10,7 @@
 %define SYS_fstat           5
 %define SYS_mmap            9
 %define SYS_munmap          11
+%define SYS_mincore         27
 %define SYS_clone           56
 %define SYS_exit            60
 %define SYS_futex           202
@@ -18,7 +19,9 @@
 %define SYS_clock_gettime   228
 %define SYS_exit_group      231
 %define SYS_openat          257
+%define MADV_WILLNEED       3
 %define MADV_DONTNEED       4
+%define PAGE_BYTES          4096
 
 ; --- Linux file / mmap / clone / futex constants ---
 %define AT_FDCWD            -100

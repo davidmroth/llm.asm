@@ -34,6 +34,14 @@ _WRITE = re.compile(
     r"^Write GPU ([01]) ns:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$",
     re.MULTILINE,
 )
+_HITS = re.compile(
+    r"^Expert hits :\s+([0-9]+(?:\.[0-9]+)?)%\s+\((\d+)/(\d+),\s+(\d+)\s+HtoD loads\)\s*$",
+    re.MULTILINE,
+)
+_PAIR = re.compile(
+    r"^Pair routes : gpu0\s+(\d+)\s+gpu1\s+(\d+)\s*$",
+    re.MULTILINE,
+)
 
 
 class DecodeTimingError(ValueError):
@@ -68,6 +76,9 @@ class DecodeTiming:
     ms_per_token: float
     tokens: int
     cards: tuple[CardWrite, CardWrite]
+    hit_pct: float | None = None
+    pair_gpu0: int | None = None
+    pair_gpu1: int | None = None
 
 
 def parse_decode_log(text: str) -> DecodeTiming:
@@ -88,12 +99,17 @@ def parse_decode_log(text: str) -> DecodeTiming:
         )
         for gpu in (0, 1)
     )
+    hits = _HITS.search(text)
+    pair = _PAIR.search(text)
     return DecodeTiming(
         first_token=int(token_match.group(1)),
         decode_tok_s=float(decode_match.group(1)),
         ms_per_token=float(decode_match.group(2)),
         tokens=int(decode_match.group(3)),
         cards=cards,  # type: ignore[arg-type]
+        hit_pct=float(hits.group(1)) if hits else None,
+        pair_gpu0=int(pair.group(1)) if pair else None,
+        pair_gpu1=int(pair.group(2)) if pair else None,
     )
 
 
@@ -111,6 +127,17 @@ def describe(report: DecodeTiming) -> str:
             f"GPU {card.gpu}: largest {card.largest}; "
             f"card wait {card.wait_share * 100:.1f}%"
         )
+    if report.hit_pct is not None:
+        lines.append(f"expert hits: {report.hit_pct:.2f}%")
+    if report.pair_gpu0 is not None and report.pair_gpu1 is not None:
+        lines.append(f"pair routes: gpu0 {report.pair_gpu0} gpu1 {report.pair_gpu1}")
+    serial = 0.0
+    total = 0.0
+    for card in report.cards:
+        total += sum(card.stages_ns)
+        serial += sum(card.stages_ns) - card.stages_ns[4]
+    if total:
+        lines.append(f"serial remainder: {serial / total * 100:.1f}% of write-stage activity")
     return "\n".join(lines)
 
 

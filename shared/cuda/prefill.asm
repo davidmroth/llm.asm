@@ -39,7 +39,7 @@ global prefill_max_grant
 prefill_max_grant:
     mov     rax, [rel g_pf_capacity]
 %ifdef PREFILL_PAIR
-    add     rax, rax
+    imul    rax, PF_WINDOWS
 %endif
     ret
 

@@ -125,4 +125,4 @@ echo "===ENV==="
 pid=$(ps -eo pid,cmd | awk '/releases\/omit-prior-thinking\/inference-api/ && !/awk/ {print $1; exit}')
 tr '\0' '\n' < /proc/$pid/environ | grep -E '^ASM_TRACE|^ASM_TOOL_TRACE'
 echo "===SCORECARD==="
-curl -sS -m 5 http://127.0.0.1:8080/dashboard/scorecard/suites | python3 -c 'import json,sys; d=json.load(sys.stdin); print("suites", len(d.get("suites", [])))'
+curl -sS -m 5 http://127.0.0.1:8081/dashboard/scorecard/suites | python3 -c 'import json,sys; d=json.load(sys.stdin); print("suites", len(d.get("suites", [])))'

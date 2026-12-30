@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from host_ctl import descendant_pids, flock_pid, gpus_are_idle, parse_used_mib
+from host_ctl import descendant_pids, flock_pid, gpus_are_idle, is_worker_command, parse_used_mib
 
 
 class HostControlTests(unittest.TestCase):
@@ -26,6 +26,10 @@ class HostControlTests(unittest.TestCase):
 
     def test_descendant_pids_lists_children_before_parents(self) -> None:
         self.assertEqual(descendant_pids(1, {2: 1, 3: 2, 4: 1}), [3, 2, 4])
+
+    def test_is_worker_command_matches_the_worker_binary_name(self) -> None:
+        self.assertTrue(is_worker_command(["/opt/releases/prefill-overlap/flash-next-worker", "model"]))
+        self.assertFalse(is_worker_command(["/opt/releases/gpu-check-scorecard/inference-api"]))
 
 
 if __name__ == "__main__":

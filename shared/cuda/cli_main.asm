@@ -39,6 +39,8 @@ extern tok_write_stdout
 
 extern engine_init
 extern engine_forward_token
+extern engine_reset
+extern engine_verify_chunk
 %include "prefill.inc"
 extern prefill_zero_recurrent
 extern g_pf_capacity
@@ -70,10 +72,17 @@ msg_usage:      db "Usage: ", MODEL_BIN_NAME, " -m <model.asmbin> [--ple <ple.bi
 %endif
                 db " [--reference-prefill] [--serial-prefill] [--gpu-experts-only]"
 %ifdef MODEL_DUAL_GPU
-                db " [--dump-residual]"
+                db " [--dump-residual] [--dump-layer-residual]"
+%endif
+%ifdef EXPERT_LOOKAHEAD
+                db " [--batched-verify]"
 %endif
                 db 10
-                db " [--raw] [--think] [--force-tokens] [-n <tokens>]", 10, 0
+%ifdef EXPERT_LOOKAHEAD
+                db " --dual-gpu (--bench-prefill <N> | --token-file <path> [--restore-checkpoint <path> --cached <N>]) (--expert-lookahead | --grouped-lookahead | --exact-lookahead) [-n <tokens>]", 10, 0
+%else
+                db " [--raw] [--think] [--force-tokens] [--oracle-verify] [-n <tokens>]", 10, 0
+%endif
 %ifdef MODEL_Q2_GGUF
 extern g_q2_path
 flag_q2: db "--q2-gguf", 0
@@ -86,7 +95,23 @@ flag_serial: db "--serial-prefill",0
 flag_gpu_experts: db "--gpu-experts-only",0
 %ifdef MODEL_DUAL_GPU
 flag_dump: db "--dump-residual",0
+flag_layer_dump: db "--dump-layer-residual",0
 extern g_pf_dump
+extern g_layer_dump
+extern layer_dump_set_origin
+%endif
+%ifdef EXPERT_LOOKAHEAD
+flag_batched_verify: db "--batched-verify",0
+extern g_force_batched_verify
+extern lookahead_exact
+extern g_ram_decode_prefetches, g_ram_prefill_prefetches
+extern g_ram_prefetch_hits, g_ram_prefetch_wasted
+extern cli_live_mode
+msg_ram_decode: db "Decode RAM prefetch: ",0
+msg_ram_prefill: db " prefill=",0
+msg_ram_hits: db " hits=",0
+msg_ram_wasted: db " wasted=",0
+msg_ids_hdr: db "Generated token IDs: ",0
 %endif
 extern g_pf_force_serial
 extern g_cpu_expert_off
@@ -129,6 +154,11 @@ msg_hits_hdr:   db "Expert hits : ", 0
 msg_hits_pct:   db "% (", 0
 msg_hits_comma: db ", ", 0
 msg_hits_tail:  db " HtoD loads)", 10, 0
+%ifdef EXPERIMENTAL_DECODE_PAIR
+msg_pair_hdr:   db "Pair routes : gpu0 ", 0
+msg_pair_mid:   db " gpu1 ", 0
+extern pair_route_gpu0, pair_route_gpu1, decode_pair_reset_routes
+%endif
 msg_nl:         db 10, 0
 
 flag_m:         db "-m", 0
@@ -145,6 +175,19 @@ flag_bench_pre: db "--bench-prefill", 0
 flag_raw:       db "--raw", 0
 flag_think:     db "--think", 0
 flag_force:     db "--force-tokens", 0
+%ifdef EXPERT_LOOKAHEAD
+extern report_draft
+flag_oracle:    db "--expert-lookahead", 0
+flag_grouped:   db "--grouped-lookahead", 0
+flag_exact:     db "--exact-lookahead", 0
+flag_tokens:    db "--token-file", 0
+flag_restore:   db "--restore-checkpoint", 0
+flag_cached:    db "--cached", 0
+extern cli_load_token_file, cli_restore_checkpoint, cli_save_decode_state
+extern cli_load_decode_state, cli_decode_snapshot_path, cli_live_mode
+%else
+flag_oracle:    db "--oracle-verify", 0
+%endif
 flag_n:         db "-n", 0
 
 align 8
@@ -166,12 +209,20 @@ g_n_tokens:     resq 1
 g_raw_mode:     resq 1
 g_think_mode:   resq 1
 g_force_tokens: resq 1
+g_oracle_mode:  resq 1
+%define ORACLE_MAX_TOKENS 4096
+g_oracle_toks:  resd ORACLE_MAX_TOKENS
+%ifdef EXPERT_LOOKAHEAD
+g_token_file:   resq 1
+g_restore_path: resq 1
+g_cached_depth: resq 1
+%endif
 g_t0_ns:        resq 1
 %define PROMPT_BYTES (4 * 1024 * 1024)
 g_file_path: resq 1
 g_file_stat: resb STAT_SIZE
 g_prompt_toks:  resd PROMPT_BYTES + 16
-g_bp_chunk_toks: resd PF_MAX_B * 2
+g_bp_chunk_toks: resd PF_MAX_B * PF_WINDOWS
 %include "prompt_bpe.inc"
 
 section .text
@@ -344,6 +395,18 @@ _start:
     call    str_eq
     test    eax, eax
     jnz     .opt_dump
+    mov     rdi, rbx
+    lea     rsi, [rel flag_layer_dump]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_layer_dump
+%endif
+%ifdef EXPERT_LOOKAHEAD
+    mov     rdi, rbx
+    lea     rsi, [rel flag_batched_verify]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_batched_verify
 %endif
     mov     rdi, rbx
     lea     rsi, [rel flag_file]
@@ -373,6 +436,39 @@ _start:
     call    str_eq
     test    eax, eax
     jnz     .opt_force
+
+    mov     rdi, rbx
+    lea     rsi, [rel flag_oracle]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_oracle
+%ifdef EXPERT_LOOKAHEAD
+    mov     rdi, rbx
+    lea     rsi, [rel flag_grouped]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_grouped
+    mov     rdi, rbx
+    lea     rsi, [rel flag_exact]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_exact
+    mov     rdi, rbx
+    lea     rsi, [rel flag_tokens]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_tokens
+    mov     rdi, rbx
+    lea     rsi, [rel flag_restore]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_restore
+    mov     rdi, rbx
+    lea     rsi, [rel flag_cached]
+    call    str_eq
+    test    eax, eax
+    jnz     .opt_cached
+%endif
 
     mov     rdi, rbx
     lea     rsi, [rel flag_n]
@@ -442,6 +538,16 @@ _start:
     mov     byte [rel g_pf_dump], 1
     inc     r14
     jmp     .arg_lp
+.opt_layer_dump:
+    mov     byte [rel g_layer_dump], 1
+    inc     r14
+    jmp     .arg_lp
+%endif
+%ifdef EXPERT_LOOKAHEAD
+.opt_batched_verify:
+    mov     byte [rel g_force_batched_verify], 1
+    inc     r14
+    jmp     .arg_lp
 %endif
 .opt_file:
     inc     r14
@@ -470,6 +576,34 @@ _start:
     inc     r14
     jmp     .arg_lp
 
+%ifdef EXPERT_LOOKAHEAD
+.opt_tokens:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rax, [r13 + r14 * 8]
+    mov     [rel g_token_file], rax
+    inc     r14
+    jmp     .arg_lp
+.opt_restore:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rax, [r13 + r14 * 8]
+    mov     [rel g_restore_path], rax
+    inc     r14
+    jmp     .arg_lp
+.opt_cached:
+    inc     r14
+    cmp     r14, r12
+    jge     .usage
+    mov     rdi, [r13 + r14 * 8]
+    call    parse_u64
+    mov     [rel g_cached_depth], rax
+    inc     r14
+    jmp     .arg_lp
+%endif
+
 .opt_raw:
     mov     qword [rel g_raw_mode], 1
     inc     r14
@@ -484,6 +618,21 @@ _start:
     mov     qword [rel g_force_tokens], 1
     inc     r14
     jmp     .arg_lp
+
+%ifdef EXPERT_LOOKAHEAD
+.opt_exact:
+    mov     byte [rel g_cpu_expert_off], 1
+    mov     qword [rel g_oracle_mode], 3
+    jmp     .opt_force
+.opt_grouped:
+    ; The grouped trace covers every routed expert, not a CPU/GPU subset.
+    mov     byte [rel g_cpu_expert_off], 1
+    mov     qword [rel g_oracle_mode], 2
+    jmp     .opt_force
+%endif
+.opt_oracle:
+    mov     qword [rel g_oracle_mode], 1
+    jmp     .opt_force
 
 .opt_n:
     inc     r14
@@ -525,6 +674,51 @@ _start:
 .check_model:
     cmp     qword [rel g_model_path], 0
     je      .usage
+    cmp     qword [rel g_oracle_mode], 0
+    je      .validated
+%ifdef EXPERT_LOOKAHEAD
+    cmp     byte [rel g_dual_gpu], 1
+    jne     .usage
+%endif
+%ifdef MODEL_Q2_GGUF
+    cmp     qword [rel g_q2_path], 0
+    jne     .usage
+%endif
+    cmp     qword [rel g_prompt_str], 0
+    jne     .usage
+    mov     rax, [rel g_n_tokens]
+    cmp     rax, 2
+    jb      .usage
+    cmp     rax, ORACLE_MAX_TOKENS
+    ja      .usage
+%ifdef EXPERT_LOOKAHEAD
+    cmp     qword [rel g_token_file], 0
+    jne     .live_prompt
+%endif
+    cmp     qword [rel g_bench_prefill], 0
+    je      .usage
+    jmp     .prompt_fits
+%ifdef EXPERT_LOOKAHEAD
+.live_prompt:
+    cmp     qword [rel g_bench_prefill], 0
+    jne     .usage
+    cmp     qword [rel g_restore_path], 0
+    je      .live_cached_ok
+    mov     rax, [rel g_cached_depth]
+    test    rax, rax
+    jz      .usage
+    test    rax, 255
+    jnz     .usage
+.live_cached_ok:
+%endif
+.prompt_fits:
+    mov     rax, [rel g_n_tokens]
+    dec     rax
+    add     rax, [rel g_bench_prefill]
+    jc      .usage
+    cmp     rax, [rel g_max_seq]
+    ja      .usage
+.validated:
 
     mov     edi, 1
     lea     rsi, [rel msg_banner]
@@ -642,7 +836,11 @@ _start:
     call    write_cstr
 .skip_exp_banner:
 
-    ; Check if --bench-prefill <N> or -p <prompt> was given
+    ; Check if --bench-prefill <N>, --token-file, or -p <prompt> was given
+%ifdef EXPERT_LOOKAHEAD
+    cmp     qword [rel g_token_file], 0
+    jne     .live_token_mode
+%endif
     cmp     qword [rel g_bench_prefill], 0
     jne     .bench_prefill_mode
     mov     rdi, [rel g_file_path]
@@ -742,56 +940,46 @@ _start:
     mov     byte [rel g_have_first], 1
     jmp     .prefill_done
 
+%ifdef EXPERT_LOOKAHEAD
+.live_token_mode:
+    mov     byte [rel moe_enabled], 1
+    call    moe_reset
+    xor     edi, edi
+    call    moe_begin
+    mov     rdi, [rel g_token_file]
+    lea     rsi, [rel g_prompt_toks]
+    mov     edx, 1048576
+    call    cli_load_token_file
+    cmp     eax, 2
+    jl      .bad_input
+    mov     r12d, eax
+    mov     [rel g_bench_prefill], r12
+    mov     dword [rel cli_live_mode], 1
+    mov     rax, [rel g_n_tokens]
+    dec     rax
+    add     rax, r12
+    cmp     rax, [rel g_max_seq]
+    ja      .bad_input
+    call    sys_clock_ns
+    mov     [rel g_t0_ns], rax
+    call    cli_live_first
+    mov     ebx, eax
+    mov     [rel g_first_token], eax
+    mov     byte [rel g_have_first], 1
+    mov     edi, r12d
+    call    cli_save_live_state
+    test    eax, eax
+    jnz     .bad_input
+    jmp     .prefill_done
+%endif
+
 .bench_prefill_mode:
     mov     r12, [rel g_bench_prefill]
     mov     byte [rel bench_pass], 0
     call    sys_clock_ns
     mov     [rel g_t0_ns], rax
-    xor     r14d, r14d
-    lea     r15, [r12 - 1]      ; batch_limit = N - 1
-.bp_lp:
-    cmp     r14, r15
-    jge     .bp_last
-    mov     rax, r15
-    sub     rax, r14
-    mov     rbx, rax
-    call    prefill_max_grant
-    cmp     rbx, rax
-    cmova   rbx, rax
-    lea     r13, [rel g_bp_chunk_toks]
-    xor     r8d, r8d
-    mov     r9d, 1000
-.bp_fill:
-    cmp     r8, rbx
-    jge     .bp_call
-    lea     eax, [r14d + r8d]
-    xor     edx, edx
-    div     r9d
-    lea     eax, [edx + 100]
-    mov     [r13 + r8 * 4], eax
-    inc     r8
-    jmp     .bp_fill
-.bp_call:
-    mov     rdi, r13
-    mov     esi, r14d
-    mov     edx, ebx
-    call    prefill_consume
-    test    rax, rax
-    jz      .bad_input
-    add     r14, rax
-    jmp     .bp_lp
-
-.bp_last:
-    cmp     r14, r12
-    jge     .prefill_done
-    mov     eax, r14d
-    xor     edx, edx
-    mov     ecx, 1000
-    div     ecx
-    lea     edi, [edx + 100]
-    mov     esi, r14d
-    mov     edx, 1
-    call    engine_forward_token
+.bp_run:
+    call    cli_bench_first
     mov     ebx, eax
     mov     [rel g_first_token], eax
     mov     byte [rel g_have_first], 1
@@ -827,9 +1015,7 @@ _start:
     call    moe_reset
     xor     edi, edi
     call    moe_begin
-    xor     r14d, r14d
-    lea     r15, [r12 - 1]
-    jmp     .bp_lp
+    jmp     .bp_run
 
 .prefill_done:
     call    sys_clock_ns
@@ -883,9 +1069,13 @@ _start:
     call    print_first_token
 
 .start_decode:
+    mov     r14, r12            ; the last prompt position has already been consumed
     cmp     byte [rel moe_enabled], 0
     je      .decode_clock
     call    moe_reset
+%ifdef EXPERIMENTAL_DECODE_PAIR
+    call    decode_pair_reset_routes
+%endif
 .decode_clock:
     call    sys_clock_ns
     mov     r15, rax            ; t0_ns
@@ -904,6 +1094,17 @@ _start:
     je      .print_perf
 .keep_writing:
 
+%ifdef EXPERT_LOOKAHEAD
+    ; Text-mode scoring is offline and bounded by the same token buffer as replay.
+    cmp     qword [rel g_n_tokens], ORACLE_MAX_TOKENS
+    ja      .store_done
+%else
+    cmp     qword [rel g_oracle_mode], 0
+    je      .store_done
+%endif
+    lea     rax, [rel g_oracle_toks]
+    mov     [rax + r13 * 4], ebx
+.store_done:
     mov     edi, ebx
     call    tok_write_stdout
 
@@ -911,27 +1112,15 @@ _start:
     cmp     r13, [rel g_n_tokens]
     jge     .print_perf
 
-    push    r13
-    push    r14
-    push    rbx
     mov     edi, MOE_WRITE
     call    moe_begin
-    pop     rbx
-    pop     r14
-    pop     r13
     mov     edi, ebx
     mov     esi, r14d
     mov     edx, 1              ; compute_logits = 1
     call    engine_forward_token
     mov     ebx, eax
-    push    r13
-    push    r14
-    push    rbx
     call    moe_collect
     call    moe_end
-    pop     rbx
-    pop     r14
-    pop     r13
     inc     r14
     jmp     .dec_lp
 
@@ -1011,9 +1200,30 @@ _start:
     lea     rsi, [rel msg_perf_toks]
     call    write_cstr
     add     rsp, 16
+%ifdef EXPERT_LOOKAHEAD
+    cmp     qword [rel g_prompt_str], 0
+    je      .skip_draft
+    cmp     qword [rel g_bench_prefill], 0
+    jne     .skip_draft
+    cmp     qword [rel g_n_tokens], ORACLE_MAX_TOKENS
+    ja      .skip_draft
+    lea     rdi, [rel g_prompt_toks]
+    mov     rsi, r12
+    lea     rdx, [rel g_oracle_toks]
+    mov     rcx, r13
+    call    report_draft
+.skip_draft:
+%endif
     cmp     byte [rel moe_enabled], 0
-    je      .exit_ok
+    je      .after_write
     call    print_write_stages
+.after_write:
+%ifdef EXPERT_LOOKAHEAD
+    call    print_ram_prefetch
+    cmp     dword [rel cli_live_mode], 0
+    je      .exit_ok
+    call    print_generated_ids
+%endif
 
 .exit_ok:
     cmp     dword [rel g_expert_cache_mode], 0
@@ -1053,7 +1263,30 @@ _start:
     mov     edi, 1
     lea     rsi, [rel msg_hits_tail]
     call    write_cstr
+%ifdef EXPERIMENTAL_DECODE_PAIR
+    mov     edi, 1
+    lea     rsi, [rel msg_pair_hdr]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel pair_route_gpu0]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_pair_mid]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel pair_route_gpu1]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+%endif
 .do_exit:
+    cmp     qword [rel g_oracle_mode], 0
+    je      .success
+    call    cli_oracle_verify
+    mov     edi, eax
+    call    sys_exit_group
+.success:
     xor     edi, edi
     call    sys_exit_group
 
@@ -1193,3 +1426,184 @@ print_write_stages:
     pop     r12
     pop     rbx
     ret
+
+%ifdef EXPERT_LOOKAHEAD
+print_ram_prefetch:
+    mov     edi, 1
+    lea     rsi, [rel msg_ram_decode]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ram_decode_prefetches]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ram_prefill]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ram_prefill_prefetches]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ram_hits]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ram_prefetch_hits]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ram_wasted]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ram_prefetch_wasted]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    ret
+
+; r13 = generated token count. Prints the serial Q4 IDs for exact-match scoring.
+print_generated_ids:
+    push    rbx
+    push    r13
+    mov     edi, 1
+    lea     rsi, [rel msg_ids_hdr]
+    call    write_cstr
+    xor     ebx, ebx
+.ids:
+    cmp     rbx, [rsp]
+    jge     .ids_done
+    mov     edi, 1
+    lea     rax, [rel g_oracle_toks]
+    mov     esi, [rax + rbx * 4]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_sp]
+    call    write_cstr
+    inc     rbx
+    jmp     .ids
+.ids_done:
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     r13
+    pop     rbx
+    ret
+%endif
+
+%ifdef EXPERT_LOOKAHEAD
+; Restore a live prefix when asked, then consume the remaining prompt tokens.
+; r12 = prompt length. Returns the first generated token.
+cli_live_first:
+    push    rbx
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    xor     r14d, r14d
+    cmp     qword [rel g_restore_path], 0
+    je      .prefill
+    mov     rdi, [rel g_restore_path]
+    mov     esi, [rel g_cached_depth]
+    call    cli_restore_checkpoint
+    test    eax, eax
+    jnz     _start.bad_input
+    mov     r14, [rel g_cached_depth]
+.prefill:
+    lea     r15, [r12 - 1]
+.live_lp:
+    cmp     r14, r15
+    jge     .last
+    mov     rax, r15
+    sub     rax, r14
+    mov     rbx, rax
+    call    prefill_max_grant
+    cmp     rbx, rax
+    cmova   rbx, rax
+    lea     rdi, [rel g_prompt_toks]
+    lea     rdi, [rdi + r14 * 4]
+    mov     esi, r14d
+    mov     edx, ebx
+    call    prefill_consume
+    test    rax, rax
+    jz      _start.bad_input
+    add     r14, rax
+    jmp     .live_lp
+.last:
+    lea     rax, [rel g_prompt_toks]
+    mov     edi, [rax + r14 * 4]
+    mov     esi, r14d
+    mov     edx, 1
+    call    engine_forward_token
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbx
+    ret
+
+cli_save_live_state:
+    push    rdi
+    sub     rsp, 8
+    call    cli_decode_snapshot_path
+    mov     rdi, rax
+    mov     rsi, [rsp + 8]
+    add     rsp, 8
+    pop     rax
+    jmp     cli_save_decode_state
+%endif
+
+; Shared by cold fill, warm fill and every replay. r12 = prompt length.
+cli_bench_first:
+    push    rbx
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    xor     r14d, r14d
+    lea     r15, [r12 - 1]      ; batch_limit = N - 1
+.bp_lp:
+    cmp     r14, r15
+    jge     .bp_last
+    mov     rax, r15
+    sub     rax, r14
+    mov     rbx, rax
+    call    prefill_max_grant
+    cmp     rbx, rax
+    cmova   rbx, rax
+    lea     r13, [rel g_bp_chunk_toks]
+    xor     r8d, r8d
+    mov     r9d, 1000
+.bp_fill:
+    cmp     r8, rbx
+    jge     .bp_call
+    lea     eax, [r14d + r8d]
+    xor     edx, edx
+    div     r9d
+    lea     eax, [edx + 100]
+    mov     [r13 + r8 * 4], eax
+    inc     r8
+    jmp     .bp_fill
+.bp_call:
+    mov     rdi, r13
+    mov     esi, r14d
+    mov     edx, ebx
+    call    prefill_consume
+    test    rax, rax
+    jz      _start.bad_input
+    add     r14, rax
+    jmp     .bp_lp
+
+.bp_last:
+    mov     eax, r14d
+    xor     edx, edx
+    mov     ecx, 1000
+    div     ecx
+    lea     edi, [edx + 100]
+    mov     esi, r14d
+    mov     edx, 1
+    call    engine_forward_token
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbx
+    ret
+
+%include "cli_oracle.inc"

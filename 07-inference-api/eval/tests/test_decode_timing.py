@@ -29,6 +29,7 @@ First token: {token}
 Decode speed: {tok_s:.2f} tok/s (30.21 ms/tok, {tokens} tokens)
 Write GPU 0 ns: 10 20 30 40 {gpu0_wait}
 Write GPU 1 ns: 11 21 31 41 {gpu1_wait}
+Expert hits : 90.84% (56628/62335, 5707 HtoD loads)
 """
 
 
@@ -38,6 +39,14 @@ class DecodeTimingTests(unittest.TestCase):
         self.assertEqual(score_failures(report), [])
         self.assertIn("GPU 0: largest card wait", describe(report))
         self.assertIn("GPU 1: largest card wait", describe(report))
+        self.assertIn("expert hits: 90.84%", describe(report))
+        self.assertIn("serial remainder:", describe(report))
+
+    def test_pair_routes_are_reported_when_present(self) -> None:
+        report = parse_decode_log(_log() + "Pair routes : gpu0 240 gpu1 240\n")
+        self.assertEqual(report.pair_gpu0, 240)
+        self.assertEqual(report.pair_gpu1, 240)
+        self.assertIn("pair routes: gpu0 240 gpu1 240", describe(report))
 
     def test_a_wrong_token_is_not_a_baseline(self) -> None:
         report = parse_decode_log(_log(token=196))

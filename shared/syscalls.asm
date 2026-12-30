@@ -18,6 +18,8 @@ global sys_mmap_file
 global sys_mmap_anon
 global sys_munmap
 global sys_madvise
+global sys_mincore
+global sys_read
 global sys_mem_available
 global sys_write_all
 global sys_clock_ns
@@ -65,31 +67,116 @@ sys_madvise:
     ret
 
 ; ----------------------------------------------------------------------------
+; int64 sys_mincore(void *addr, uint64 length, unsigned char *vec)
+; addr must be page-aligned. Each vec byte reports one page.
+; ----------------------------------------------------------------------------
+sys_mincore:
+    mov     eax, SYS_mincore
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_read(int fd, void *buf, uint64 len)
+; ----------------------------------------------------------------------------
+sys_read:
+    mov     eax, SYS_read
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
 ; uint64 sys_mem_available(void)
-; Bytes of free plus buffer RAM from sysinfo, or 0 when the call fails.
-; mem_unit sits at byte 104 of the x86-64 sysinfo struct.
+; Bytes Linux reports as MemAvailable, or 0 when the value cannot be read.
+; This includes reclaimable page cache, which is the RAM tier for mmap'd experts.
 ; ----------------------------------------------------------------------------
 sys_mem_available:
-    sub     rsp, 128
-    mov     rdi, rsp
-    mov     eax, SYS_sysinfo
-    syscall
+    push    rbx
+    push    r12
+    sub     rsp, 2048
+    lea     rdi, [rel meminfo_path]
+    call    sys_openat_ro
     test    rax, rax
-    jnz     .none
-    mov     rax, [rsp + 40]     ; freeram
-    add     rax, [rsp + 56]     ; bufferram
-    mov     ecx, [rsp + 104]    ; mem_unit
-    test    ecx, ecx
-    jnz     .scale
-    mov     ecx, 1
-.scale:
-    imul    rax, rcx
-    add     rsp, 128
+    js      .none
+    mov     ebx, eax
+    mov     edi, ebx
+    mov     rsi, rsp
+    mov     edx, 2047
+    call    sys_read
+    mov     r12, rax
+    mov     edi, ebx
+    call    sys_close
+    test    r12, r12
+    jle     .none
+    mov     byte [rsp + r12], 0
+    mov     rdi, rsp
+    call    parse_mem_available
+    add     rsp, 2048
+    pop     r12
+    pop     rbx
     ret
 .none:
     xor     eax, eax
-    add     rsp, 128
+    add     rsp, 2048
+    pop     r12
+    pop     rbx
     ret
+
+; rdi = meminfo text. rax = MemAvailable bytes, or 0.
+parse_mem_available:
+    mov     rsi, rdi
+.line:
+    cmp     byte [rsi], 0
+    je      .none
+    lea     rdi, [rel meminfo_key]
+    mov     rdx, rsi
+.key:
+    mov     al, [rdi]
+    test    al, al
+    jz      .value
+    cmp     al, [rdx]
+    jne     .next
+    inc     rdi
+    inc     rdx
+    jmp     .key
+.value:
+    mov     rsi, rdx
+.skip:
+    cmp     byte [rsi], ' '
+    jne     .digits
+    inc     rsi
+    jmp     .skip
+.digits:
+    xor     eax, eax
+.digit:
+    movzx   ecx, byte [rsi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .scale
+    imul    rax, 10
+    add     rax, rcx
+    inc     rsi
+    jmp     .digit
+.scale:
+    shl     rax, 10
+    ret
+.next:
+    cmp     byte [rsi], 0
+    je      .none
+    cmp     byte [rsi], 10
+    je      .advance
+    inc     rsi
+    jmp     .next
+.advance:
+    inc     rsi
+    jmp     .line
+.none:
+    xor     eax, eax
+    ret
+
+section .rodata
+meminfo_path: db "/proc/meminfo", 0
+meminfo_key:  db "MemAvailable:", 0
+
+section .text
 
 ; ----------------------------------------------------------------------------
 ; int64 sys_close(int fd)

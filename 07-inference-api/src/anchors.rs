@@ -1,3 +1,4 @@
+use crate::prefix_retention::DEFAULT_TTL as TTL;
 use std::{
     collections::VecDeque,
     ffi::OsString,
@@ -10,7 +11,6 @@ const BLOCK: usize = 256;
 const WINDOW: usize = 128;
 const BUDGET: usize = 524288;
 const INTERVAL: usize = 2048;
-const TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Observation {
@@ -88,6 +88,8 @@ pub struct History {
     terminal: Cache,
     #[serde(skip)]
     file: Option<PathBuf>,
+    #[serde(skip)]
+    retention: Option<Duration>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -177,34 +179,44 @@ impl Comparison {
 }
 
 impl History {
+    pub(crate) fn in_memory() -> io::Result<Self> {
+        Ok(Self {
+            retention: Some(crate::prefix_retention::from_env()?),
+            ..Self::default()
+        })
+    }
+
+    /// Open persisted history bound to model weights and quantization.
+    ///
+    /// Replacing the worker binary keeps the same file. A previous
+    /// worker-inclusive snapshot is migrated once when the new file is absent.
     pub fn open(
         dir: OsString,
         command: &[OsString],
         profile: crate::qwen::Profile,
     ) -> io::Result<Self> {
-        let mut scope = blake3::Hasher::new();
-        scope.update(b"anchor-history-v2");
-        if let Some(flag) = profile.expert_flag() {
-            scope.update(flag.as_bytes());
+        let dir = PathBuf::from(dir);
+        let current = dir.join(history_filename(&model_identity(command, profile)?));
+        if current.exists() {
+            return Self::load(current);
         }
-        for arg in command {
-            let path = std::fs::canonicalize(arg)?;
-            let meta = path.metadata()?;
-            scope.update(path.as_os_str().as_encoded_bytes());
-            scope.update(&meta.len().to_le_bytes());
-            scope.update(
-                &meta
-                    .modified()?
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_err(io::Error::other)?
-                    .as_nanos()
-                    .to_le_bytes(),
-            );
+        let legacy = dir.join(history_filename(&legacy_worker_identity(command, profile)?));
+        if legacy.exists() {
+            let mut history = Self::read(legacy)?;
+            history.file = Some(current);
+            history.save()?;
+            return Ok(history);
         }
-        Self::load(PathBuf::from(dir).join(format!("{}.anchors", scope.finalize())))
+        Self::load(current)
     }
 
     fn load(file: PathBuf) -> io::Result<Self> {
+        let history = Self::read(file)?;
+        history.save()?;
+        Ok(history)
+    }
+
+    fn read(file: PathBuf) -> io::Result<Self> {
         let mut history = Self {
             file: Some(file.clone()),
             ..Default::default()
@@ -216,7 +228,7 @@ impl History {
                 }
                 history = rmp_serde::from_read(std::io::BufReader::new(source))
                     .map_err(io::Error::other)?;
-                history.file = Some(file.clone());
+                history.file = Some(file);
                 if history.paths.len() > WINDOW
                     || history.paths.iter().any(|p| p.path.len() > 524288 / BLOCK)
                     || [&history.adaptive, &history.fixed, &history.terminal]
@@ -235,8 +247,8 @@ impl History {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        history.retention = Some(crate::prefix_retention::from_env()?);
         history.expire(SystemTime::now());
-        history.save()?;
         Ok(history)
     }
 
@@ -254,12 +266,13 @@ impl History {
     }
 
     fn expire(&mut self, now: SystemTime) {
+        let ttl = self.retention.unwrap_or(TTL);
         self.paths
-            .retain(|p| now.duration_since(p.at).is_ok_and(|age| age < TTL));
+            .retain(|p| now.duration_since(p.at).is_ok_and(|age| age < ttl));
         for cache in [&mut self.adaptive, &mut self.fixed, &mut self.terminal] {
             cache
                 .0
-                .retain(|c| now.duration_since(c.at).is_ok_and(|age| age < TTL));
+                .retain(|c| now.duration_since(c.at).is_ok_and(|age| age < ttl));
         }
     }
 
@@ -284,8 +297,10 @@ impl History {
             })
             .collect();
 
-        // Only earlier paths can qualify an anchor. Two different prior
-        // continuations prove a fork, regardless of duplicate requests.
+        // Only earlier paths can qualify an anchor. The first observed fork
+        // arms a checkpoint so this prefill can capture it. Two different
+        // prior continuations also arm, even when this input repeats one of
+        // them. Repeating a path alone cannot qualify it.
         for (i, prefix) in path
             .iter()
             .enumerate()
@@ -304,6 +319,7 @@ impl History {
                     }
                     if path.get(i + 1).is_some_and(|next| next != child) {
                         report.fork = depth;
+                        report.armed = depth;
                     }
                 }
             }
@@ -362,12 +378,68 @@ impl History {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .expect("valid checkpoint time")
                     .as_secs()
-                    + TTL.as_secs(),
+                    + self.retention.unwrap_or(TTL).as_secs(),
             })
             .collect();
         eprintln!("prefix_anchors {}", serde_json::to_string(&report)?);
         self.save()
     }
+}
+
+fn history_filename(scope: &blake3::Hash) -> String {
+    format!("{scope}.anchors")
+}
+
+/// Bind persisted anchors to weights, PLE, and quantization. Path, size, and
+/// mtime change when a weight file is replaced. The worker binary is omitted
+/// so a same-model rebuild keeps learned fork history.
+fn model_identity(command: &[OsString], profile: crate::qwen::Profile) -> io::Result<blake3::Hash> {
+    identity_from_files(b"anchor-history-v3", model_files(command), profile)
+}
+
+/// Previous namespace that also hashed the worker binary. Open still reads
+/// those files so an API upgrade can keep history already on disk.
+fn legacy_worker_identity(
+    command: &[OsString],
+    profile: crate::qwen::Profile,
+) -> io::Result<blake3::Hash> {
+    identity_from_files(b"anchor-history-v2", command, profile)
+}
+
+fn model_files(command: &[OsString]) -> &[OsString] {
+    command.get(1..).unwrap_or(&[])
+}
+
+fn identity_from_files(
+    version: &[u8],
+    files: &[OsString],
+    profile: crate::qwen::Profile,
+) -> io::Result<blake3::Hash> {
+    let mut scope = blake3::Hasher::new();
+    scope.update(version);
+    if let Some(flag) = profile.expert_flag() {
+        scope.update(flag.as_bytes());
+    }
+    for arg in files {
+        hash_launch_file(&mut scope, arg)?;
+    }
+    Ok(scope.finalize())
+}
+
+fn hash_launch_file(scope: &mut blake3::Hasher, arg: &OsString) -> io::Result<()> {
+    let path = std::fs::canonicalize(arg)?;
+    let meta = path.metadata()?;
+    scope.update(path.as_os_str().as_encoded_bytes());
+    scope.update(&meta.len().to_le_bytes());
+    scope.update(
+        &meta
+            .modified()?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -444,10 +516,8 @@ mod tests {
         let mut tokens = vec![0; BLOCK * 8];
         for (child, cached, completed, capture) in [
             (0, 0, true, 0),
-            (1, 0, true, 0),
-            (2, BLOCK, true, 0),
-            (3, 0, false, BLOCK),
-            (4, 0, true, BLOCK),
+            (1, 0, false, BLOCK),
+            (2, 0, true, BLOCK),
         ] {
             tokens[BLOCK * 4] = child;
             let mut report = history.observe(&tokens, cached, SystemTime::now());
@@ -461,8 +531,60 @@ mod tests {
         restored.finish(&mut hit, true).unwrap();
         assert_eq!(hit.inventory[0].recovered, BLOCK as u64);
         assert_eq!(restored.observe(&tokens, BLOCK, now).simulated_extra, 0);
-        let expired = restored.observe(&tokens, 0, now + TTL);
+        let expiry = now + restored.retention.unwrap_or(TTL);
+        let expired = restored.observe(&tokens, 0, expiry);
         assert_eq!((expired.simulated, expired.expired), (0, 1));
+    }
+
+    #[test]
+    fn overnight_history_can_still_arm_a_fork_until_the_configured_expiry() {
+        let ttl = Duration::from_secs(24 * 3600);
+        let mut history = History {
+            retention: Some(ttl),
+            ..History::default()
+        };
+        let start = SystemTime::now();
+        let mut tokens = vec![0; BLOCK * 8];
+        history.observe(&tokens, 0, start);
+        tokens[BLOCK * 4] = 1;
+        let later = start + Duration::from_secs(8 * 3600);
+        let mut branch = history.observe(&tokens, 0, later);
+        assert_eq!(branch.armed, BLOCK);
+        history.finish(&mut branch, true).unwrap();
+        let expiry = (later + ttl)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(branch.inventory[0].expires, expiry.as_secs());
+        assert_eq!(history.observe(&tokens, 0, later + ttl).simulated, 0);
+    }
+
+    #[test]
+    fn test_it_captures_on_the_first_completed_fork() {
+        let mut history = History::default();
+        let now = SystemTime::now();
+        let mut tokens = vec![0; BLOCK * 8];
+        let mut first = history.observe(&tokens, 0, now);
+        assert_eq!((first.fork, first.armed, first.capture), (0, 0, 0));
+        history.finish(&mut first, true).unwrap();
+
+        tokens[BLOCK * 4] = 1;
+        let mut branch = history.observe(&tokens, 0, now);
+        assert_eq!((branch.fork, branch.armed, branch.capture), (BLOCK, BLOCK, BLOCK));
+        history.finish(&mut branch, true).unwrap();
+
+        let mut hit = history.observe(&tokens, 0, now);
+        assert_eq!(hit.simulated_extra, BLOCK);
+        history.finish(&mut hit, true).unwrap();
+    }
+
+    #[test]
+    fn test_it_does_not_arm_when_a_path_is_only_repeated() {
+        let mut history = History::default();
+        let now = SystemTime::now();
+        let tokens = vec![0; BLOCK * 8];
+        history.observe(&tokens, 0, now);
+        let repeated = history.observe(&tokens, 0, now);
+        assert_eq!((repeated.fork, repeated.armed, repeated.capture), (0, 0, 0));
     }
 
     #[test]
@@ -475,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn only_prior_distinct_branches_arm_the_same_prefix() {
+    fn first_fork_arms_the_same_prefix_and_repeats_keep_it_armed() {
         let mut history = History::default();
         let now = SystemTime::now();
         let mut tokens = vec![0; BLOCK * 8];
@@ -483,12 +605,122 @@ mod tests {
         history.observe(&tokens, 0, now);
         tokens[BLOCK * 4] = 1;
         let branch = history.observe(&tokens, 0, now);
-        assert_eq!((branch.fork, branch.armed), (BLOCK, 0));
+        assert_eq!((branch.fork, branch.armed), (BLOCK, BLOCK));
         assert_eq!(history.observe(&tokens, BLOCK, now).extra, 0);
         assert_eq!(history.observe(&tokens[..263 * 4], 0, now).armed, 0);
         assert_eq!(history.observe(&tokens[..264 * 4], 0, now).extra, BLOCK);
         tokens[0] = 2;
         assert_eq!(history.observe(&tokens, 0, now).overlap, 0);
+    }
+
+    fn write_launch_files(dir: &tempfile::TempDir) -> [OsString; 3] {
+        let worker = dir.path().join("worker");
+        let model = dir.path().join("model");
+        let ple = dir.path().join("ple");
+        std::fs::write(&worker, b"worker-bytes").unwrap();
+        std::fs::write(&model, b"model-bytes").unwrap();
+        std::fs::write(&ple, b"ple-bytes").unwrap();
+        [worker.into(), model.into(), ple.into()]
+    }
+
+    fn persist_overlap(dir: &tempfile::TempDir, files: &[OsString]) {
+        let mut history =
+            History::open(dir.path().as_os_str().to_owned(), files, crate::qwen::Profile::FlashNextQ4)
+                .unwrap();
+        let tokens = vec![0; 264 * 4];
+        let mut report = history.observe(&tokens, 0, SystemTime::now());
+        history.finish(&mut report, true).unwrap();
+    }
+
+    #[test]
+    fn test_it_keeps_learned_history_when_the_worker_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = write_launch_files(&dir);
+        persist_overlap(&dir, &files);
+        std::fs::write(&files[0], b"worker-bytes-replaced").unwrap();
+        let mut restored =
+            History::open(dir.path().as_os_str().to_owned(), &files, crate::qwen::Profile::FlashNextQ4)
+                .unwrap();
+        let tokens = vec![0; 264 * 4];
+        assert_eq!(restored.observe(&tokens, 0, SystemTime::now()).overlap, BLOCK);
+        assert_ne!(
+            legacy_worker_identity(&files, crate::qwen::Profile::FlashNextQ4).unwrap(),
+            model_identity(&files, crate::qwen::Profile::FlashNextQ4).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_it_starts_fresh_history_when_a_weight_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = write_launch_files(&dir);
+        persist_overlap(&dir, &files);
+        std::fs::write(&files[1], b"model-bytes-replaced").unwrap();
+        let mut restored =
+            History::open(dir.path().as_os_str().to_owned(), &files, crate::qwen::Profile::FlashNextQ4)
+                .unwrap();
+        assert_eq!(
+            restored.observe(&vec![0; 264 * 4], 0, SystemTime::now()).overlap,
+            0
+        );
+    }
+
+    #[test]
+    fn test_it_isolates_history_when_quantization_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = write_launch_files(&dir);
+        persist_overlap(&dir, &files);
+        let mut other = History::open(
+            dir.path().as_os_str().to_owned(),
+            &files,
+            crate::qwen::Profile::FlashNext512K,
+        )
+        .unwrap();
+        assert_eq!(
+            other.observe(&vec![0; 264 * 4], 0, SystemTime::now()).overlap,
+            0
+        );
+    }
+
+    #[test]
+    fn test_it_migrates_history_from_the_legacy_worker_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = write_launch_files(&dir);
+        let legacy = dir.path().join(history_filename(
+            &legacy_worker_identity(&files, crate::qwen::Profile::FlashNextQ4).unwrap(),
+        ));
+        let mut history = History::load(legacy.clone()).unwrap();
+        let tokens = vec![0; 264 * 4];
+        let mut report = history.observe(&tokens, 0, SystemTime::now());
+        history.finish(&mut report, true).unwrap();
+
+        let mut restored =
+            History::open(dir.path().as_os_str().to_owned(), &files, crate::qwen::Profile::FlashNextQ4)
+                .unwrap();
+        assert_eq!(restored.observe(&tokens, 0, SystemTime::now()).overlap, BLOCK);
+        let current = dir.path().join(history_filename(
+            &model_identity(&files, crate::qwen::Profile::FlashNextQ4).unwrap(),
+        ));
+        assert!(current.exists());
+        assert!(legacy.exists());
+    }
+
+    #[test]
+    fn test_it_prefers_current_history_over_the_legacy_worker_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = write_launch_files(&dir);
+        persist_overlap(&dir, &files);
+        let legacy = dir.path().join(history_filename(
+            &legacy_worker_identity(&files, crate::qwen::Profile::FlashNextQ4).unwrap(),
+        ));
+        std::fs::write(&legacy, b"invalid").unwrap();
+        let mut restored =
+            History::open(dir.path().as_os_str().to_owned(), &files, crate::qwen::Profile::FlashNextQ4)
+                .unwrap();
+        assert_eq!(
+            restored.observe(&vec![0; 264 * 4], 0, SystemTime::now()).overlap,
+            BLOCK
+        );
+        assert_eq!(std::fs::read(legacy).unwrap(), b"invalid");
     }
 
     #[test]

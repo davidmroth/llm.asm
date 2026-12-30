@@ -1,0 +1,8 @@
+Expert cache: 15696/24576 experts (63.87% resident, 41385.94 MiB VRAM)
+Resident fill: 80365 ms
+Cold token: 248046
+Cold parallel: 0
+Prefill     : 4096 prompt tokens (1335.85 tok/s, TTFT 3066.21 ms)
+Warm parallel: 0
+First token: 248046
+Expert hits : 81.08% (15742/19416, 3674 HtoD loads)

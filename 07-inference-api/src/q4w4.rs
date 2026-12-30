@@ -8,7 +8,7 @@
 
 /// Prefill chunk finished; more prompt tokens remain.
 pub const PREFILL_PROGRESS: u32 = 0xffff_ffff;
-/// Disk snapshot follows this word.
+/// Disk snapshot follows this word, preceding the prefill progress or ready frame for the same grant.
 pub const SNAPSHOT: u32 = 0xffff_fffe;
 /// Sampled decode candidate list follows this word.
 pub const SAMPLING: u32 = 0xffff_fffd;

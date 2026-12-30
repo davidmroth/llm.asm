@@ -1,7 +1,7 @@
 # Quality checks
 
 The official test suite is the live scorecard at
-`http://ai.home.arpa:8080/dashboard/scorecard`. Every test must be visible
+`http://ai.home.arpa:8081/dashboard/scorecard`. Every test must be visible
 there as its own named row. A local unit-test run that never publishes to
 the scorecard is not part of the official suite. The page has one suite
 dropdown. Choose **All tests** or one suite, then click **Run**. All tests
@@ -9,9 +9,12 @@ starts every official suite together.
 
 Eval checks publishes each Python eval test that belongs to that suite,
 each prefill replay check, and each harness CI check as its own row.
-Tool calling Python tests stay in the Tool calling suite. Fast suite
-runs the Eval checks rows, then the quick 23 greedy edits. Greedy 23
-publishes the original 12 variants, 5 incidents, and 6 held-out tasks.
+Tool calling Python tests stay in the Tool calling suite. The GPU check
+reads the 4,096-token prompt serial and split, and publishes token and
+speed rows as each pass finishes. The dashboard stays up during that
+check so the scorecard can show the live run. Fast suite runs the Eval checks rows, then the quick 23
+greedy edits. Greedy 23 publishes the original 12 variants, 5 incidents,
+and 6 held-out tasks.
 One Run click is one trigger. Every test from that click stays in one
 collapsed group, and the group header shows the date and time of the click.
 
@@ -25,8 +28,13 @@ edit benchmark is the short exact-copy check. The agent-loop gate is the
 production-shaped check: a tool-using repair turn must finish without a
 phrase loop, an output-cap cutoff, exhausted thinking and zero tool calls,
 stalled re-reads, or an unfinished repair. The CPU check covers the
-prefill scheduler without the GPUs. The GPU bench records speed and is
-separate from the accuracy gates.
+prefill scheduler without the GPUs. The GPU check is the official dual-GPU
+prefill gate: cold and warm token 248046, both cards on the split pass,
+and warm speed above 550 tok/s.
+
+```sh
+07-inference-api/eval/run-gpu-check.sh
+```
 
 ```sh
 07-inference-api/eval/run-agent-loop.sh --transcript CHAT.json
@@ -97,6 +105,21 @@ not elapsed time.
 ```sh
 07-inference-api/eval/run-decode-timing.sh
 07-inference-api/eval/run-decode-timing.sh --check-log DECODE
+```
+
+The 4,096-token GPU and decode checks are not the live chat rate. Score a
+future candidate on a live-shaped turn: about 110K cached tokens, about
+1K new prompt tokens, then thousands of generated tokens. Grouped Q4
+checking must match serial decode before any speculative speed counts.
+On 2026-12-29 the grouped checker was switched to the serial decode
+kernels and matched 64/64 and 256/256 at 4,096 context. That lab match
+still does not count as live speed.
+Exclusive GPU pauses stay blocked while the live chat is active unless
+`ASM_ALLOW_LIVE_PAUSE=1`.
+
+```sh
+07-inference-api/eval/run-live-turn.sh
+07-inference-api/eval/grouped_decode_gate.py --check-log GROUPED.log
 ```
 
 ### Recorded decode timing, 2026-12-22, host-cached Q4

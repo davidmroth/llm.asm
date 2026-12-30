@@ -91,6 +91,7 @@ async fn check_picker(
         queue: Queue::new(1, 4096),
         model,
         adapter,
+        engine: None, expert_cache: Default::default(),
     };
     let Json(list) = models(State(app.clone())).await;
     assert_eq!(list["data"].as_array().unwrap().len(), 5);
@@ -153,6 +154,7 @@ async fn model_discovery_reports_adapter_capabilities() {
             queue: Queue::new(1, 256),
             model: name,
             adapter,
+            engine: None, expert_cache: Default::default(),
         };
         let Json(list) = models(State(app.clone())).await;
         let response = one_model(State(app), Path(name.to_owned())).await;
@@ -227,6 +229,25 @@ async fn finish_measured(queue: &Arc<Queue>, conversation: Option<&str>) {
 }
 
 #[tokio::test]
+async fn prefill_counters_survive_later_requests_and_dashboard_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    let queue = Queue::open(1, 256, &db).unwrap();
+    finish_measured(&queue, Some("chat")).await;
+    finish_measured(&queue, Some("chat")).await;
+    drop(queue);
+
+    let reopened = Queue::open(1, 256, &db).unwrap();
+    let history = reopened.history();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["id"], 1);
+    let reading = &history[0]["prefill_experts"];
+    assert_eq!(reading["stages"], json!([7, 8, 42, 6, 4]));
+    assert_eq!(reading["uploads"], 30);
+    assert_eq!(reading["faults"], 3);
+}
+
+#[tokio::test]
 async fn model_page_shows_the_saved_reply_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dashboard.sqlite");
@@ -286,80 +307,69 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            routes(
-                App {
-                    queue,
-                    model: "mock",
-                    adapter: &model::PlainText,
-                },
-                dashboard::Runtime::default(),
-            ),
+            routes(App {
+                queue,
+                model: "mock",
+                adapter: &model::PlainText,
+                engine: None, expert_cache: Default::default(),
+            }),
         )
         .await
         .unwrap();
     });
+
+    for path in ["/telemetry", "/metrics", "/favicon.svg", "/queue"] {
+        let response = http_get(addr, path).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "{path} should stay on the API: {response}"
+        );
+    }
+
+    for path in [
+        "/dashboard/scorecard/data",
+        "/dashboard/scorecard/runs",
+        "/dashboard/scorecard/suites",
+        "/dashboard/scorecard/tests",
+        "/dashboard/data",
+        "/dashboard/model/data",
+        "/dashboard/expert-cache/data",
+    ] {
+        let response = http_get(addr, path).await;
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "{path} should leave the API: {response}"
+        );
+    }
 
     for path in [
         "/dashboard",
         "/dashboard/requests",
         "/dashboard/model",
         "/dashboard/scorecard",
-        "/dashboard/scorecard/data",
-        "/dashboard/scorecard/runs",
-        "/dashboard/scorecard/suites",
-        "/dashboard/scorecard/tests",
+        "/dashboard/metrics",
         "/dashboard/scorecard.css",
         "/dashboard/scorecard.js",
-        "/dashboard/metrics",
-        "/dashboard/data",
-        "/dashboard/model/data",
         "/dashboard/nav.js",
         "/dashboard/nav.css",
+        "/dashboard/dashboard.css",
         "/dashboard/model/view.js",
         "/dashboard/model/view.css",
-        "/metrics",
+        "/requests",
+        "/model",
+        "/model/data",
+        "/nav.js",
     ] {
         let response = http_get(addr, path).await;
         assert!(
-            response.starts_with("HTTP/1.1 200"),
-            "{path} should be served under the dashboard: {response}"
-        );
-    }
-
-    let requests = http_get(addr, "/dashboard/requests").await;
-    assert!(requests.contains("Recent requests"), "{requests}");
-    let model = http_get(addr, "/dashboard/model").await;
-    assert!(model.contains("/dashboard/model/view.js"), "{model}");
-    assert!(model.contains("href=\"/dashboard/requests\""), "{model}");
-    let scorecard = http_get(addr, "/dashboard/scorecard").await;
-    assert!(scorecard.contains("/dashboard/scorecard.js"), "{scorecard}");
-    let scorecard_js = http_get(addr, "/dashboard/scorecard.js").await;
-    assert!(scorecard_js.contains("function triggerGroup("), "{scorecard_js}");
-    assert!(scorecard_js.contains("test.trigger_id || test.run_id"), "{scorecard_js}");
-    assert!(scorecard_js.contains("expandedGroups"), "{scorecard_js}");
-    assert!(!scorecard_js.contains("test.suite_id || test.group"), "{scorecard_js}");
-    assert!(scorecard.contains("href=\"/dashboard/scorecard\""), "{scorecard}");
-    assert!(scorecard.contains("id=\"run-suite\""), "{scorecard}");
-    assert!(scorecard.contains(">Run</button>"), "{scorecard}");
-    assert!(scorecard.contains("id=\"suite-select\""), "{scorecard}");
-    assert!(!scorecard.contains("id=\"test-select\""), "{scorecard}");
-    assert!(!scorecard.contains("id=\"show-suite-runs\""), "{scorecard}");
-
-    for (from, to) in [
-        ("/requests", "/dashboard/requests"),
-        ("/model", "/dashboard/model"),
-        ("/nav.js", "/dashboard/nav.js"),
-    ] {
-        let response = http_get(addr, from).await;
-        assert!(
             response.starts_with("HTTP/1.1 308"),
-            "{from} should redirect to {to}: {response}"
+            "{path} should redirect to the standalone dashboard: {response}"
         );
         assert!(
             response
                 .to_ascii_lowercase()
-                .contains(&format!("location: {to}")),
-            "{from} should redirect to {to}: {response}"
+                .contains(&format!("location: http://localhost:8081{path}")),
+            "{path} should redirect to the standalone dashboard: {response}"
         );
     }
 
@@ -367,7 +377,7 @@ async fn dashboard_pages_and_assets_live_under_dashboard() {
 }
 
 #[tokio::test]
-async fn scorecard_ingest_updates_the_live_snapshot() {
+async fn telemetry_publishes_the_dashboard_contract() {
     let dir = tempfile::tempdir().unwrap();
     let queue = Queue::open(1, 256, &dir.path().join("dashboard.sqlite")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -375,122 +385,85 @@ async fn scorecard_ingest_updates_the_live_snapshot() {
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            routes(
-                App {
-                    queue,
-                    model: "mock",
-                    adapter: &model::PlainText,
-                },
-                dashboard::Runtime::default(),
-            ),
+            routes(App {
+                queue,
+                model: "mock",
+                adapter: &model::PlainText,
+                engine: None, expert_cache: Default::default(),
+            }),
         )
         .await
         .unwrap();
     });
 
-    let body = r#"{"suite_id":"fast","run_id":"run-1","kind":"test_finished","test_id":"quick-mixed","name":"quick-mixed","status":"failed","reason":"whitespace_indent_mismatch"}"#;
-    let posted = http_post(addr, "/dashboard/scorecard/events", body).await;
-    assert!(posted.starts_with("HTTP/1.1 200"), "{posted}");
-    let snapshot = http_get(addr, "/dashboard/scorecard/data").await;
-    assert!(snapshot.contains("quick-mixed"), "{snapshot}");
-    assert!(snapshot.contains("whitespace_indent_mismatch"), "{snapshot}");
-    assert!(snapshot.contains("\"failed\":1") || snapshot.contains("\"failed\": 1"), "{snapshot}");
-
-    let runs = http_get(addr, "/dashboard/scorecard/runs").await;
-    assert!(runs.contains("run-1"), "{runs}");
-    let detail = http_get(addr, "/dashboard/scorecard/runs/run-1").await;
-    assert!(detail.starts_with("HTTP/1.1 200"), "{detail}");
-    assert!(detail.contains("quick-mixed"), "{detail}");
-    let missing = http_get(addr, "/dashboard/scorecard/runs/does-not-exist").await;
-    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    let response = http_get(addr, "/telemetry").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+    let snapshot: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(snapshot["model"], "mock");
+    assert!(snapshot["ready"].is_boolean());
+    assert!(snapshot.get("engine").is_some());
+    assert!(snapshot["stats"].is_object());
+    assert!(snapshot["queue"].is_object());
+    assert!(snapshot["history"].is_array());
+    assert!(snapshot.get("anchors").is_some());
+    assert!(snapshot.get("moe").is_some());
+    assert!(snapshot.get("view").is_none());
+    assert!(snapshot.get("gpus").is_none());
 
     server.abort();
 }
 
 #[tokio::test]
-async fn scorecard_lists_launchable_suites_and_starts_a_dry_run() {
-    unsafe {
-        std::env::set_var("ASM_SCORECARD_LAUNCH_DRY_RUN", "1");
-    }
+async fn expert_cache_endpoint_publishes_persisted_and_live_stats() {
     let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("flash-next.asmbin.expertCache");
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"ASMEXPC1");
+    for value in [1_u32, 1, 2, 1] {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&123_456_u64.to_le_bytes());
+    for value in [2_u32, 1, 2, 0, 0, 0] {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&10_u32.to_le_bytes());
+    payload.extend_from_slice(&30_u32.to_le_bytes());
+    payload.extend_from_slice(&7_u32.to_le_bytes());
+    payload.extend_from_slice(&[5_u8, 25]);
+    std::fs::write(&cache_path, payload).unwrap();
+
     let queue = Queue::open(1, 256, &dir.path().join("dashboard.sqlite")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            routes(
-                App {
-                    queue,
-                    model: "mock",
-                    adapter: &model::PlainText,
-                },
-                dashboard::Runtime::default(),
-            ),
+            routes(App {
+                queue,
+                model: "mock",
+                adapter: &model::PlainText,
+                engine: None,
+                expert_cache: expert_cache::ExpertCacheSource::new(Some(cache_path)),
+            }),
         )
         .await
         .unwrap();
     });
 
-    let suites = http_get(addr, "/dashboard/scorecard/suites").await;
-    assert!(suites.starts_with("HTTP/1.1 200"), "{suites}");
-    assert!(suites.contains("all-tests"), "{suites}");
-    assert!(suites.contains("All tests"), "{suites}");
-    assert!(suites.contains("tool-calling"), "{suites}");
-    assert!(suites.contains("crash-safeguards"), "{suites}");
-    assert!(suites.contains("eval-checks"), "{suites}");
-    assert!(suites.contains("fast-suite"), "{suites}");
-    assert!(suites.contains("greedy-23"), "{suites}");
-    assert!(suites.contains("quick-greedy"), "{suites}");
+    let response = http_get(addr, "/expert-cache").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+    let report: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(report["persisted"]["status"], "ok");
+    assert_eq!(report["persisted"]["nlayers"], 1);
+    assert_eq!(report["persisted"]["nexp"], 2);
+    assert_eq!(report["persisted"]["heat"]["total"], 40);
+    assert_eq!(report["persisted"]["heat"]["top_experts"][0]["value"], 30);
+    assert_eq!(report["persisted"]["gpus"][0]["max"], 25);
+    assert!(report["live"].is_null());
 
-    let tests = http_get(addr, "/dashboard/scorecard/tests").await;
-    assert!(tests.starts_with("HTTP/1.1 200"), "{tests}");
-    assert!(tests.contains("quick-mixed"), "{tests}");
-    assert!(tests.contains("exhausted_turn_budget_does_not_force_token_before_prefill"), "{tests}");
-    assert!(tests.contains("test_followups_reuse_the_exact_saved_boundary"), "{tests}");
-    assert!(tests.contains("handoff-inc-01-indent-6to7"), "{tests}");
-    assert!(tests.contains("\"status\":\"not_run\"") || tests.contains("\"status\": \"not_run\""), "{tests}");
-
-    let started = http_post(
-        addr,
-        "/dashboard/scorecard/launch",
-        r#"{"suite_id":"tool-calling"}"#,
-    )
-    .await;
-    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
-    assert!(started.contains("\"status\":\"started\"") || started.contains("\"status\": \"started\""), "{started}");
-
-    let started_all = http_post(
-        addr,
-        "/dashboard/scorecard/launch",
-        r#"{"suite_id":"all-tests"}"#,
-    )
-    .await;
-    assert!(started_all.starts_with("HTTP/1.1 200"), "{started_all}");
-    assert!(started_all.contains("All tests"), "{started_all}");
-
-    unsafe {
-        std::env::remove_var("ASM_SCORECARD_LAUNCH_DRY_RUN");
-    }
     server.abort();
-}
-
-async fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            format!(
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
-    String::from_utf8(response).unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -511,8 +484,9 @@ async fn dashboard_preserves_the_request_queue_time_across_restarts() {
         queue: Queue::open(1, 256, &db).unwrap(),
         model: "mock",
         adapter: &model::PlainText,
+        engine: None, expert_cache: Default::default(),
     };
-    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
+    let Json(snapshot) = telemetry(State(app)).await;
     assert_eq!(snapshot["history"][0]["queued_at_s"], queued_at_s);
 }
 
@@ -534,31 +508,18 @@ async fn dashboard_bounds_history_and_excludes_content() {
         queue: queue.clone(),
         model: "mock",
         adapter: &model::PlainText,
+        engine: None, expert_cache: Default::default(),
     };
-    let Json(snapshot) =
-        dashboard::data(State(app.clone()), Default::default(), Default::default()).await;
+    let Json(snapshot) = telemetry(State(app)).await;
     assert!(snapshot["engine"].is_null());
-    assert!(snapshot["gpu"].is_null());
-    assert_eq!(snapshot["gpus"], json!([]));
-    assert_eq!(snapshot["view"]["gpu"]["badge"], "Offline");
     assert_eq!(queue.submit(vec![], 2).unwrap().id, 1_002);
     let rows = snapshot["history"].as_array().unwrap();
-    assert_eq!(rows.len(), 12);
-    assert_eq!(rows[0]["id"], 990);
-    assert_eq!(rows[11]["id"], 1_001);
-    assert_eq!(rows[11]["generated"], 2);
-    assert_eq!(rows[11]["status"], "ok");
-    assert_eq!(snapshot["view"]["filter_counts"]["all"], 1_000);
-    assert_eq!(snapshot["view"]["pages"], 84);
-    let query = axum::extract::Query::try_from_uri(&"/?page=999".parse().unwrap()).unwrap();
-    let Json(last) = dashboard::data(State(app), query, Default::default()).await;
-    assert_eq!(last["view"]["page"], 84);
-    assert_eq!(last["view"]["requests"].as_array().unwrap().len(), 4);
-    assert_eq!(last["history"][0]["id"], 2);
+    assert_eq!(rows.len(), 1_000);
+    assert_eq!(rows[0]["id"], 2);
+    assert_eq!(rows[999]["id"], 1_001);
+    assert_eq!(rows[999]["generated"], 2);
+    assert_eq!(rows[999]["status"], "ok");
     assert_eq!(snapshot["stats"]["finished"], 1_001);
-    assert_eq!(snapshot["view"]["requests"].as_array().unwrap().len(), 12);
-    assert_eq!(snapshot["view"]["service"]["primary_display"], "100%");
-    assert_eq!(snapshot["view"]["banner"]["code"], "ready");
     assert!(!snapshot.to_string().contains("private input"));
     assert!(!snapshot.to_string().contains("Mock response"));
 }
@@ -604,48 +565,13 @@ async fn dashboard_view_computes_percentages_deltas_and_classifications() {
         queue,
         model: "mock",
         adapter: &qwen::Qwen,
+        engine: None, expert_cache: Default::default(),
     };
-    let query = axum::extract::Query::try_from_uri(&"/?filter=cold".parse().unwrap()).unwrap();
-    let Json(cold) = dashboard::data(State(app.clone()), query, Default::default()).await;
-    assert_eq!(cold["view"]["requests"].as_array().unwrap().len(), 1);
-    assert_eq!(cold["history"][0]["id"], 1);
-    assert_eq!(cold["view"]["filter_counts"]["hits"], 2);
-    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
-    let view = &snapshot["view"];
-    assert_eq!(view["context_label"], "512k ctx");
-    assert_eq!(view["banner"]["icon"], "ok");
-    assert_eq!(view["trends"][0]["icon"], "layers");
-    assert_eq!(view["trends"][0]["primary"], "99.6%");
-    assert_eq!(view["trends"][1]["icon"], "timer");
-    assert_eq!(view["trends"][1]["title"], "First token");
-    assert_eq!(view["trends"][1]["primary"], "120 ms");
-    assert_eq!(view["filter_counts"]["all"], 3);
-    assert_eq!(view["filter_counts"]["hits"], 2);
-    assert_eq!(view["filter_counts"]["cold"], 1);
-
-    let latest = &view["requests"][0];
-    assert_eq!(latest["id"], 3);
-    assert_eq!(latest["outcome"]["code"], "ok");
-    assert_eq!(latest["outcome"]["icon"], "ok");
-    assert_eq!(latest["outcome"]["tone"], "healthy");
-    assert_eq!(latest["reuse_display"], "99.6%");
-    assert_eq!(latest["context_display"], "7.9%");
-    assert_eq!(latest["first_token_display"], "120 ms");
-    assert_eq!(latest["first_token_ms"], 120.0);
-    assert_eq!(latest["generated"], 20);
-    assert!(latest["prefill_tps"].as_f64().unwrap() > 0.0);
-    assert!(latest["decode_tps"].as_f64().unwrap() > 0.0);
-    assert!(latest["first_token_delta"].is_null());
-
-    let cold_row = &view["requests"][2];
-    assert_eq!(cold_row["first_token_display"], "8.90 s");
-    assert_eq!(cold_row["first_token_delta"]["direction"], "up");
-    assert_eq!(cold_row["first_token_delta"]["sentiment"], "negative");
-
-    let split_sum = latest["queue_pct"].as_f64().unwrap()
-        + latest["prefill_pct"].as_f64().unwrap()
-        + latest["decode_pct"].as_f64().unwrap();
-    assert!((split_sum - 100.0).abs() < 0.01);
+    let Json(snapshot) = telemetry(State(app)).await;
+    assert_eq!(snapshot["history"].as_array().unwrap().len(), 3);
+    assert_eq!(snapshot["history"][0]["id"], 1);
+    assert_eq!(snapshot["context_limit"], 524288);
+    assert_eq!(snapshot["history"][2]["generated"], 20);
 }
 
 async fn finish_grouped(queue: &Arc<Queue>, conversation: Option<&str>) {
@@ -677,21 +603,15 @@ async fn dashboard_collapses_requests_that_share_a_conversation_id() {
         queue,
         model: "mock",
         adapter: &model::PlainText,
+        engine: None, expert_cache: Default::default(),
     };
-    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
-    let view = &snapshot["view"];
-    let ids: Vec<u64> = view["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["id"].as_u64().unwrap())
-        .collect();
-    assert_eq!(ids, vec![4, 3, 2, 1]);
-    assert_eq!(view["group_count"], 3);
-    assert_eq!(view["pages"], 1);
-    assert_eq!(view["filter_counts"]["all"], 4);
-    assert_eq!(view["requests"][2]["conversation_id"], "alpha");
-    assert_eq!(view["requests"][3]["conversation_id"], "alpha");
+    let Json(snapshot) = telemetry(State(app)).await;
+    let history = snapshot["history"].as_array().unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0]["conversation_id"], "alpha");
+    assert_eq!(history[1]["conversation_id"], "alpha");
+    assert_eq!(history[2]["conversation_id"], "beta");
+    assert!(history[3]["conversation_id"].is_null());
     worker.abort();
 }
 
@@ -707,19 +627,10 @@ async fn dashboard_pages_by_request_group() {
         queue,
         model: "mock",
         adapter: &model::PlainText,
+        engine: None, expert_cache: Default::default(),
     };
-    let Json(first) = dashboard::data(State(app.clone()), Default::default(), Default::default()).await;
-    assert_eq!(first["view"]["group_count"], 13);
-    assert_eq!(first["view"]["pages"], 2);
-    assert_eq!(first["view"]["requests"].as_array().unwrap().len(), 13);
-    assert_eq!(first["view"]["requests"][0]["conversation_id"], "chat-12");
-    assert_eq!(first["view"]["requests"][1]["conversation_id"], "chat-12");
-    assert_eq!(first["view"]["requests"][2]["conversation_id"], "chat-11");
-    let query = axum::extract::Query::try_from_uri(&"/?page=2".parse().unwrap()).unwrap();
-    let Json(second) = dashboard::data(State(app), query, Default::default()).await;
-    assert_eq!(second["view"]["page"], 2);
-    assert_eq!(second["view"]["requests"].as_array().unwrap().len(), 1);
-    assert_eq!(second["view"]["requests"][0]["conversation_id"], "chat-0");
+    let Json(snapshot) = telemetry(State(app)).await;
+    assert_eq!(snapshot["history"].as_array().unwrap().len(), 14);
     worker.abort();
 }
 
@@ -733,6 +644,7 @@ async fn queue_heartbeats_and_disconnect() {
         queue: q.clone(),
         model: "mock",
         adapter: &model::PlainText,
+        engine: None, expert_cache: Default::default(),
     };
     let mut body = generate::<false>(State(app), Ok(Json(request)))
         .await
@@ -968,6 +880,7 @@ async fn empty_post_tool_stop_is_not_success() {
                 queue: queue.clone(),
                 model: "test",
                 adapter: &qwen::Qwen,
+                engine: None, expert_cache: Default::default(),
             };
             let response = generate::<true>(State(app), Ok(Json(post_tool_request(stream)))).await;
             assert_eq!(response.status().as_u16(), if stream { 200 } else { 502 });
@@ -1140,6 +1053,7 @@ async fn enforced_reasoning_budget_forces_close_and_completes_tool_call() {
                 queue: queue.clone(),
                 model: qwen::MODEL,
                 adapter: &qwen::Qwen,
+                engine: None, expert_cache: Default::default(),
             };
             // max_tokens=128 => reserve=32, low budget=96, enough room for wrap-up
             let request = serde_json::from_value(json!({
@@ -1225,6 +1139,7 @@ async fn thinking_budget_rearms_when_think_opens_again() {
         queue: queue.clone(),
         model: qwen::MODEL,
         adapter: &qwen::Qwen,
+        engine: None, expert_cache: Default::default(),
     };
     let request = serde_json::from_value(json!({
         "model": "qwen4-35b-a3b-low",
@@ -1302,6 +1217,7 @@ async fn tool_rounds_get_a_fresh_thinking_budget() {
         queue: queue.clone(),
         model: qwen::MODEL,
         adapter: &qwen::Qwen,
+        engine: None, expert_cache: Default::default(),
     };
     let first = serde_json::from_value(json!({
         "model": "qwen4-35b-a3b-low",
@@ -1472,6 +1388,7 @@ async fn exhausted_turn_budget_does_not_force_token_before_prefill() {
         queue: queue.clone(),
         model: qwen::MODEL,
         adapter: &qwen::Profile::FlashNextQ4,
+        engine: None, expert_cache: Default::default(),
     };
     let first = serde_json::from_value(json!({
         "model": "qwen3.8-flash-next-low",
@@ -1637,6 +1554,7 @@ async fn capped_call_gives_the_next_round_a_fresh_thinking_budget() {
         queue: queue.clone(),
         model: qwen::MODEL,
         adapter: &qwen::Profile::FlashNextQ4,
+        engine: None, expert_cache: Default::default(),
     };
     let first = serde_json::from_value(json!({
         "model": "qwen3.8-flash-next-low",
@@ -1748,6 +1666,7 @@ async fn wrap_up_tokens_wait_until_the_session_is_ready_to_write() {
         queue: queue.clone(),
         model: qwen::MODEL,
         adapter: &qwen::Qwen,
+        engine: None, expert_cache: Default::default(),
     };
     let request = serde_json::from_value(json!({
         "model": "qwen4-35b-a3b-low",
@@ -1860,6 +1779,7 @@ async fn dashboard_marks_exhausted_thinking_as_cap_hit() {
         queue: queue.clone(),
         model: qwen::MODEL,
         adapter: &qwen::Qwen,
+        engine: None, expert_cache: Default::default(),
     };
     let request = serde_json::from_value(json!({
         "model": "qwen4-35b-a3b-low",
@@ -1870,12 +1790,9 @@ async fn dashboard_marks_exhausted_thinking_as_cap_hit() {
     .unwrap();
     let response = generate::<true>(State(app.clone()), Ok(Json(request))).await;
     assert_eq!(response.status().as_u16(), 200);
-    let Json(snapshot) = dashboard::data(State(app), Default::default(), Default::default()).await;
-    let latest = &snapshot["view"]["requests"][0];
-    assert_eq!(latest["outcome"]["code"], "cap_hit");
-    assert_eq!(latest["outcome"]["label"], "Cap hit");
-    assert_eq!(latest["is_issue"], true);
-    assert_eq!(snapshot["view"]["filter_counts"]["issues"], 1);
+    let Json(snapshot) = telemetry(State(app)).await;
+    let latest = &snapshot["history"][0];
+    assert_eq!(latest["reasoning"]["exhausted"], true);
 }
 
 impl scheduler::Backend for ThinkingBackend {
@@ -1927,6 +1844,7 @@ async fn reasoning_is_separate_before_tool_parsing() {
                 queue: queue.clone(),
                 model: "test",
                 adapter: &qwen::Qwen,
+                engine: None, expert_cache: Default::default(),
             };
             let request = serde_json::from_value(json!({
                 "model":"test","messages":[{"role":"user","content":"hi"}],
@@ -1968,6 +1886,7 @@ async fn chat_usage_reports_reasoning_tokens() {
             queue: queue.clone(),
             model: "test",
             adapter: &qwen::Qwen,
+            engine: None, expert_cache: Default::default(),
         };
         let mut body = json!({
             "model":"test",
@@ -2050,6 +1969,7 @@ async fn tool_call_token_implicitly_closes_thinking_when_tools_enabled() {
                     queue: queue.clone(),
                     model: qwen::MODEL,
                     adapter: &qwen::Qwen,
+                    engine: None, expert_cache: Default::default(),
                 };
                 let request = serde_json::from_value(json!({
                     "model": "qwen4-35b-a3b-low",
@@ -2161,16 +2081,13 @@ async fn correction_keeps_one_ticket_and_hides_invalid_output() {
             queue: queue.clone(),
             model: "test",
             adapter: &qwen::Qwen,
+            engine: None, expert_cache: Default::default(),
         };
         let request=serde_json::from_value(json!({"model":"test","conversation_id":"chat-42","messages":[{"role":"user","content":"lookup abc"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"stream":stream,"max_tokens":20})).unwrap();
         let response = generate::<true>(State(app.clone()), Ok(Json(request))).await;
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let Json(snapshot) =
-            dashboard::data(State(app), Default::default(), Default::default()).await;
-        assert_eq!(
-            snapshot["view"]["requests"][0]["conversation_id"],
-            "chat-42"
-        );
+        let Json(snapshot) = telemetry(State(app)).await;
+        assert_eq!(snapshot["history"][0]["conversation_id"], "chat-42");
         let body = std::str::from_utf8(&bytes).unwrap();
         assert!(
             body.contains("Checking.")
@@ -2239,6 +2156,7 @@ async fn plain_chat_does_not_require_qwen_framing() {
         queue,
         model: "plain",
         adapter: &model::PlainText,
+        engine: None, expert_cache: Default::default(),
     };
     let request = serde_json::from_value(
         json!({"model":"plain","messages":[{"role":"user","content":"hi"}]}),

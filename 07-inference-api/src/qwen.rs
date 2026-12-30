@@ -608,36 +608,22 @@ impl Adapter for Profile {
     }
 
     fn correction(&self, input: &mut Vec<u8>, tools: &[ToolSpec], reason: &str) -> Option<String> {
-        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
-        let mut suffix = Prompt::default();
-        suffix.end();
-        suffix.start("user");
-        suffix.text(&format!(
-            "Tool format error: {reason}. Return only a corrected function call. Choose from: {}.",
-            names.join(", ")
-        ));
-        suffix.end();
-        suffix.start("assistant");
-        if self.flash_next() {
-            suffix.thinking(Some(""));
-        } else {
-            suffix.token(248068);
-            suffix.token(248069);
-        }
-        suffix.token(248058);
-        let prefix = if let [name] = names.as_slice() {
-            format!("\n<function={name}>\n")
-        } else {
-            "\n<function=".to_owned()
-        };
-        suffix.text(&prefix);
-        if input.len() + suffix.0.len() > MAX_WIRE_INPUT {
-            return None;
-        }
-        input.truncate(input.len() - 4);
-        input.extend(suffix.0);
-        input.extend(0u32.to_le_bytes());
-        Some(format!("<tool_call>{prefix}"))
+        self.build_correction(input, tools, reason)
+    }
+
+    fn correction_for_output(
+        &self,
+        input: &mut Vec<u8>,
+        tools: &[ToolSpec],
+        reason: &str,
+        output: &str,
+    ) -> Option<String> {
+        let message = self
+            .parse_calls_detail(output, tools, 0, false)
+            .err()
+            .and_then(|err| err.detail)
+            .unwrap_or_else(|| reason.to_owned());
+        self.build_correction(input, tools, &message)
     }
 
     fn pending_call(&self, text: &str) -> Option<(usize, bool)> {
@@ -671,24 +657,75 @@ impl Adapter for Profile {
         id: u64,
         length: bool,
     ) -> Result<Option<Vec<Value>>, &'static str> {
+        self.parse_calls_detail(text, tools, id, length)
+            .map_err(|err| err.reason)
+    }
+}
+
+impl Profile {
+    fn build_correction(
+        &self,
+        input: &mut Vec<u8>,
+        tools: &[ToolSpec],
+        message: &str,
+    ) -> Option<String> {
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        let mut suffix = Prompt::default();
+        suffix.end();
+        suffix.start("user");
+        suffix.text(&format!(
+            "Tool format error: {message}. Return only a corrected function call. Choose from: {}.",
+            names.join(", ")
+        ));
+        suffix.end();
+        suffix.start("assistant");
+        if self.flash_next() {
+            suffix.thinking(Some(""));
+        } else {
+            suffix.token(248068);
+            suffix.token(248069);
+        }
+        suffix.token(248058);
+        let prefix = if let [name] = names.as_slice() {
+            format!("\n<function={name}>\n")
+        } else {
+            "\n<function=".to_owned()
+        };
+        suffix.text(&prefix);
+        if input.len() + suffix.0.len() > MAX_WIRE_INPUT {
+            return None;
+        }
+        input.truncate(input.len() - 4);
+        input.extend(suffix.0);
+        input.extend(0u32.to_le_bytes());
+        Some(format!("<tool_call>{prefix}"))
+    }
+
+    fn parse_calls_detail(
+        &self,
+        text: &str,
+        tools: &[ToolSpec],
+        id: u64,
+        length: bool,
+    ) -> Result<Option<Vec<Value>>, ValidationError> {
         if !tools.is_empty() && text.starts_with('{') {
             if let Ok(value) = serde_json::from_str::<Value>(text)
                 && value.get("name").is_some()
                 && value.get("arguments").is_some()
             {
-                return Err("missing tool_call tags");
+                return Err(ValidationError::plain("missing tool_call tags"));
             }
             return Ok(None);
         }
         if self.invalid_prefix(text, tools) {
-            return Err("undeclared function name");
+            return Err(ValidationError::plain("undeclared function name"));
         }
         let Some(start) = text.find("<tool_call>").filter(|_| !tools.is_empty()) else {
             return Ok(None);
         };
         let mut rest = text[start..].trim_end();
         if length {
-            return Err("truncated tool call");
+            return Err(ValidationError::plain("truncated tool call"));
         }
         let mut calls = vec![];
         while !rest.is_empty() {
@@ -696,18 +733,23 @@ impl Adapter for Profile {
             // of a closing token. Never accept partial JSON or trailing prose.
             let body = rest
                 .strip_prefix("<tool_call>")
-                .ok_or("malformed tool call")?
+                .ok_or_else(|| ValidationError::plain("malformed tool call"))?
                 .trim_start();
             let body = body.strip_prefix("<tool_call>").unwrap_or(body);
             let (mut call, tail) =
                 if let Some(native) = body.trim_start().strip_prefix("<function=") {
-                    native_call(native, tools)?
+                    native_call_detail(native, tools)?
                 } else {
                     let mut parser = serde_json::Deserializer::from_str(body).into_iter::<Value>();
                     let call = parser
                         .next()
-                        .ok_or("missing tool call")?
-                        .map_err(|_| "invalid tool call JSON")?;
+                        .ok_or_else(|| ValidationError::plain("missing tool call"))?
+                        .map_err(|err| {
+                            ValidationError::with_detail(
+                                "invalid tool call JSON",
+                                format!("invalid tool call JSON ({err})"),
+                            )
+                        })?;
                     (call, &body[parser.byte_offset()..])
                 };
             let tail = tail.trim_start();
@@ -715,31 +757,47 @@ impl Adapter for Profile {
                 tail
             } else {
                 tail.strip_prefix("</tool_call>")
-                    .ok_or("malformed tool call")?
+                    .ok_or_else(|| ValidationError::plain("malformed tool call"))?
             };
-            let name = call["name"].as_str().ok_or("missing tool name")?;
+            let name = call["name"]
+                .as_str()
+                .ok_or_else(|| ValidationError::plain("missing tool name"))?;
             let spec = tools
                 .iter()
                 .find(|t| t.name == name)
-                .ok_or("undeclared function name")?;
+                .ok_or_else(|| {
+                    ValidationError::with_detail(
+                        "undeclared function name",
+                        format!("undeclared function name '{name}'"),
+                    )
+                })?;
             let args = call["arguments"]
                 .as_object_mut()
-                .ok_or("invalid tool arguments")?;
+                .ok_or_else(|| ValidationError::plain("invalid tool arguments"))?;
             for (key, value) in args {
                 let schema = &spec.parameters["properties"][key.as_str()];
-                if matches!(schema["type"].as_str(), Some("array" | "object"))
+                let expected = schema["type"].as_str();
+                if matches!(expected, Some("array" | "object"))
                     && let Some(encoded) = value.as_str()
                 {
-                    *value = serde_json::from_str(encoded)
-                        .map_err(|_| "invalid structured tool argument")?;
+                    *value = serde_json::from_str(encoded).map_err(|err| {
+                        ValidationError::with_detail(
+                            "invalid structured tool argument",
+                            format!(
+                                "invalid structured tool argument '{key}' on '{}' (expected {}): {err}",
+                                spec.name,
+                                expected.unwrap_or("value")
+                            ),
+                        )
+                    })?;
                 }
             }
-            validate_argument(&call["arguments"], &spec.parameters)?;
+            validate_argument_detail(&call["arguments"], &spec.parameters, &spec.name, "")?;
             if spec.name == "write"
                 && (spec.parameters["properties"].get("path").is_some()
                     || spec.parameters["properties"].get("file_path").is_some())
             {
-                validate_write(&call["arguments"])?;
+                validate_write(&call["arguments"]).map_err(ValidationError::plain)?;
             }
             calls.push(
                 json!({"id":format!("call_{id}_{}",calls.len()),"type":"function",
@@ -818,8 +876,77 @@ fn parameter_body(text: &str) -> Result<(&str, &str), &'static str> {
     Err("missing parameter end")
 }
 
-fn validate_argument(value: &Value, schema: &Value) -> Result<(), &'static str> {
-    let valid = match schema["type"].as_str() {
+struct ValidationError {
+    reason: &'static str,
+    detail: Option<String>,
+}
+
+impl ValidationError {
+    const fn plain(reason: &'static str) -> Self {
+        Self {
+            reason,
+            detail: None,
+        }
+    }
+
+    fn with_detail(reason: &'static str, detail: String) -> Self {
+        Self {
+            reason,
+            detail: Some(detail),
+        }
+    }
+}
+
+fn schema_key_summary(schema: &Value) -> String {
+    const MAX_KEYS: usize = 16;
+    let mut parts = Vec::new();
+    if let Some(props) = schema["properties"].as_object()
+        && !props.is_empty()
+    {
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let shown = &keys[..keys.len().min(MAX_KEYS)];
+        let suffix = if keys.len() > MAX_KEYS { ", ..." } else { "" };
+        parts.push(format!("allowed: {}{suffix}", shown.join(", ")));
+    }
+    if let Some(required) = schema["required"].as_array()
+        && !required.is_empty()
+    {
+        let keys: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
+        if !keys.is_empty() {
+            parts.push(format!("required: {}", keys.join(", ")));
+        }
+    }
+    parts.join("; ")
+}
+
+fn join_field_path(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn validate_argument_detail(
+    value: &Value,
+    schema: &Value,
+    tool_name: &str,
+    path: &str,
+) -> Result<(), ValidationError> {
+    let expected = schema["type"].as_str();
+    let valid = match expected {
         Some("integer") => value.is_i64() || value.is_u64(),
         Some("number") => value.is_number(),
         Some("boolean") => value.is_boolean(),
@@ -830,50 +957,96 @@ fn validate_argument(value: &Value, schema: &Value) -> Result<(), &'static str> 
         _ => true,
     };
     if !valid {
-        return Err("incorrect tool argument type");
+        let field = if path.is_empty() { "arguments" } else { path };
+        return Err(ValidationError::with_detail(
+            "incorrect tool argument type",
+            format!(
+                "incorrect tool argument type for '{field}' on '{tool_name}' (expected {}, got {})",
+                expected.unwrap_or("value"),
+                json_kind(value)
+            ),
+        ));
     }
     if let Some(fields) = value.as_object() {
         for key in schema["required"].as_array().into_iter().flatten() {
-            if !fields.contains_key(key.as_str().ok_or("invalid required property")?) {
-                return Err("missing required tool argument");
+            let key = key
+                .as_str()
+                .ok_or_else(|| ValidationError::plain("invalid required property"))?;
+            if !fields.contains_key(key) {
+                let field = join_field_path(path, key);
+                let summary = schema_key_summary(schema);
+                let detail = if summary.is_empty() {
+                    format!("missing required tool argument '{field}' on '{tool_name}'")
+                } else {
+                    format!("missing required tool argument '{field}' on '{tool_name}' ({summary})")
+                };
+                return Err(ValidationError::with_detail(
+                    "missing required tool argument",
+                    detail,
+                ));
             }
         }
         for (key, field) in fields {
+            let field_path = join_field_path(path, key);
             if let Some(property) = schema["properties"].get(key) {
-                validate_argument(field, property)?;
+                validate_argument_detail(field, property, tool_name, &field_path)?;
             } else if schema["additionalProperties"] == false {
-                return Err("unexpected tool argument");
+                let summary = schema_key_summary(schema);
+                let detail = if summary.is_empty() {
+                    format!("unexpected tool argument '{field_path}' on '{tool_name}'")
+                } else {
+                    format!("unexpected tool argument '{field_path}' on '{tool_name}' ({summary})")
+                };
+                return Err(ValidationError::with_detail(
+                    "unexpected tool argument",
+                    detail,
+                ));
             }
         }
     } else if let Some(items) = value.as_array() {
-        if (items.len() as u64) < schema["minItems"].as_u64().unwrap_or(0) {
-            return Err("too few tool argument items");
+        let min = schema["minItems"].as_u64().unwrap_or(0);
+        if (items.len() as u64) < min {
+            return Err(ValidationError::with_detail(
+                "too few tool argument items",
+                format!("too few tool argument items for '{path}' on '{tool_name}' (minimum {min})"),
+            ));
         }
         if let Some(item_schema) = schema.get("items") {
-            for item in items {
-                validate_argument(item, item_schema)?;
+            for (idx, item) in items.iter().enumerate() {
+                let item_path = format!("{path}[{idx}]");
+                validate_argument_detail(item, item_schema, tool_name, &item_path)?;
             }
         }
     } else if let Some(text) = value.as_str()
         && let Some(min) = schema["minLength"].as_u64()
         && (text.chars().count() as u64) < min
     {
-        return Err("tool argument too short");
+        return Err(ValidationError::with_detail(
+            "tool argument too short",
+            format!("tool argument '{path}' on '{tool_name}' is too short (minimum length {min})"),
+        ));
     }
     Ok(())
 }
 
-fn native_call<'a>(body: &'a str, tools: &[ToolSpec]) -> Result<(Value, &'a str), &'static str> {
-    let (name, mut rest) = body.split_once('>').ok_or("invalid function tag")?;
+fn native_call_detail<'a>(
+    body: &'a str,
+    tools: &[ToolSpec],
+) -> Result<(Value, &'a str), ValidationError> {
+    let (name, mut rest) = body
+        .split_once('>')
+        .ok_or_else(|| ValidationError::plain("invalid function tag"))?;
     let name = name.trim();
-    let spec = tools
-        .iter()
-        .find(|t| t.name == name)
-        .ok_or("undeclared function name")?;
+    let spec = tools.iter().find(|t| t.name == name).ok_or_else(|| {
+        ValidationError::with_detail(
+            "undeclared function name",
+            format!("undeclared function name '{name}'"),
+        )
+    })?;
     let mut args = serde_json::Map::new();
     while let Some((key, value)) = parameter_start(rest.trim_start()) {
         let key = key.trim();
-        let (value, next) = parameter_body(value)?;
+        let (value, next) = parameter_body(value).map_err(ValidationError::plain)?;
         let value = value
             .strip_prefix("\r\n")
             .or_else(|| value.strip_prefix('\n'))
@@ -882,9 +1055,19 @@ fn native_call<'a>(body: &'a str, tools: &[ToolSpec]) -> Result<(Value, &'a str)
             .strip_suffix("\r\n")
             .or_else(|| value.strip_suffix('\n'))
             .unwrap_or(value);
-        let argument = match spec.parameters["properties"][key]["type"].as_str() {
+        let expected = spec.parameters["properties"][key]["type"].as_str();
+        let argument = match expected {
             Some("integer" | "number" | "boolean" | "array" | "object" | "null") => {
-                serde_json::from_str(value).map_err(|_| "invalid typed tool argument")?
+                serde_json::from_str(value).map_err(|err| {
+                    ValidationError::with_detail(
+                        "invalid typed tool argument",
+                        format!(
+                            "invalid typed tool argument '{key}' on '{}' (expected {}): {err}",
+                            spec.name,
+                            expected.unwrap_or("value")
+                        ),
+                    )
+                })?
             }
             _ => Value::String(value.to_owned()),
         };
@@ -892,13 +1075,16 @@ fn native_call<'a>(body: &'a str, tools: &[ToolSpec]) -> Result<(Value, &'a str)
             || key.contains(['<', '>', '\n', '\r'])
             || args.insert(key.to_owned(), argument).is_some()
         {
-            return Err("invalid or duplicate parameter");
+            return Err(ValidationError::with_detail(
+                "invalid or duplicate parameter",
+                format!("invalid or duplicate parameter '{key}' on '{}'", spec.name),
+            ));
         }
         rest = next;
     }
     let tail = rest
         .trim_start()
         .strip_prefix("</function>")
-        .ok_or("missing function end")?;
+        .ok_or_else(|| ValidationError::plain("missing function end"))?;
     Ok((json!({"name":name,"arguments":args}), tail))
 }

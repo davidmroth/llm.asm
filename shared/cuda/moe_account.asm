@@ -10,6 +10,7 @@ default rel
 extern sys_clock_ns, pf_installed, g_dual_gpu
 extern cuEventCreate, cuEventRecord, cuEventElapsedTime
 global moe_enabled, moe_invalid, moe_reply, moe_reset
+global moe_evictions, moe_evict_total, moe_record_eviction
 global moe_begin, moe_end, moe_switch, moe_parallel, moe_window_wait
 global moe_gpu_start, moe_gpu_end, moe_collect
 
@@ -26,17 +27,21 @@ ns_per_ms: dq 1000000.0
 section .bss
 alignb 64
 moe_reply: resb MOE_BYTES
+moe_evictions: resb MOE_EVICT_BYTES
+moe_evict_total: resq 1
 samples: resb 2 * POOL_SIZE * Sample_size
 pending: resd 2
+sample_open: resd 2
 serial_start: resq 1
 phase: resd 1
 moe_enabled: resb 1
 moe_invalid: resb 1
 moe_parallel: resb 1
 alignb 8
-stage_wall: resq 1
-stage_cpu: resq 1
-stage_faults: resq 1
+; Per-device spans allow staging copies to drop the pipeline bind lock.
+stage_wall: resq 2
+stage_cpu: resq 2
+stage_faults: resq 2
 
 section .text
 moe_reset:
@@ -45,9 +50,28 @@ moe_reset:
     xor eax, eax
     mov [moe_invalid], al
     mov [pending], rax
+    mov [sample_open], rax
     lea rdi, [moe_reply]
     mov ecx, MOE_BYTES / 8
     rep stosq
+    lea rdi, [moe_evictions]
+    mov ecx, MOE_EVICT_BYTES / 8
+    rep stosq
+    mov qword [moe_evict_total], 0
+.done:
+    ret
+
+; edi = evicted key (layer * 512 + eid). Safe no-op when disabled or out of range.
+moe_record_eviction:
+    cmp byte [moe_enabled], 0
+    je .done
+    cmp edi, MOE_KEYS
+    jae .done
+    inc qword [moe_evict_total]
+    lea rcx, [moe_evictions]
+    cmp dword [rcx + rdi * 4], 0xFFFFFFFF
+    je .done
+    inc dword [rcx + rdi * 4]
 .done:
     ret
 
@@ -71,6 +95,8 @@ section .text
 moe_prefill_routes:
     cmp byte [moe_enabled], 0
     je .skip
+    cmp edi, 48
+    jae timing_unavailable
     mov ecx, [rsi]
     cmp ecx, PF_TASKS_MAX_BYTES / 16
     jae timing_unavailable
@@ -180,19 +206,21 @@ moe_window_wait:
 
 ; A mapped-file stall has no separate read call. Attribute off-CPU time
 ; only when this thread incurred major faults inside the staging copy.
-; The copy never drops the pipeline bind lock.
+; Spans are keyed by pf_installed so copies may yield the pipeline bind lock.
 global moe_stage_begin, moe_stage_end
 moe_stage_begin:
     cmp byte [moe_enabled], 0
     je .done
-    sub rsp, 8
+    push rbx
+    mov ebx, [pf_installed]
+    and ebx, 1
     call thread_faults
-    mov [stage_faults], rax
+    mov [stage_faults + rbx*8], rax
     call thread_cpu_ns
-    mov [stage_cpu], rax
+    mov [stage_cpu + rbx*8], rax
     call sys_clock_ns
-    mov [stage_wall], rax
-    add rsp, 8
+    mov [stage_wall + rbx*8], rax
+    pop rbx
 .done:
     ret
 
@@ -202,20 +230,25 @@ moe_stage_end:
     je .skip
     push rbx
     push r12
+    push r13
     push rdi
+    sub rsp, 8
+    mov r13d, [pf_installed]
+    and r13d, 1
     call sys_clock_ns
-    sub rax, [stage_wall]
+    sub rax, [stage_wall + r13*8]
     mov rbx, rax
     call thread_cpu_ns
-    sub rax, [stage_cpu]
+    sub rax, [stage_cpu + r13*8]
     cmp rax, rbx
     cmova rax, rbx
     sub rbx, rax
     mov r12, rax
     call thread_faults
-    sub rax, [stage_faults]
+    sub rax, [stage_faults + r13*8]
     mov rcx, rax
     call current_card
+    add rsp, 8
     pop rdi
     inc qword [rax + MoeCard.uploads]
     add [rax + MoeCard.bytes], rdi
@@ -225,6 +258,7 @@ moe_stage_end:
     add [rax + MoeCard.faults], rcx
     add [rax + MoeCard.drive_ns], rbx
 .done:
+    pop r13
     pop r12
     pop rbx
 .skip:
@@ -283,7 +317,10 @@ moe_gpu_start:
     lea rdi, [rbx + Sample.begin]
     call record_event
     test eax, eax
-    jz .out
+    jnz .failed
+    mov edx, [pf_installed]
+    mov dword [sample_open + rdx*4], 1
+    jmp .out
 .failed:
     mov byte [moe_invalid], 1
 .out:
@@ -312,8 +349,11 @@ moe_gpu_end:
     test eax, eax
     jnz .failed
     inc dword [pending + r13*4]
+    mov dword [sample_open + r13*4], 0
     jmp .out
 .failed:
+    mov edx, [pf_installed]
+    mov dword [sample_open + rdx*4], 0
     mov byte [moe_invalid], 1
 .out:
     pop r13
@@ -359,15 +399,19 @@ moe_collect:
     je .skip
     push rbx
     push r12
+    push r13
+    push r14
     sub rsp, 8
     mov eax, [pf_installed]
+    mov r14d, eax
     xor r12d, r12d
     xchg r12d, [pending + rax*4]
+    mov r13d, r12d
     imul eax, POOL_SIZE * Sample_size
     lea rbx, [samples + rax]
 .loop:
     test r12d, r12d
-    jz .done
+    jz .keep_open
     mov rdi, rsp
     mov rsi, [rbx + Sample.begin]
     mov rdx, [rbx + Sample.end]
@@ -384,8 +428,27 @@ moe_collect:
     jmp .loop
 .failed:
     mov byte [moe_invalid], 1
+.keep_open:
+    ; decode_pair can switch cards after moe_gpu_start and before moe_gpu_end.
+    ; Keep that unfinished sample in slot 0 so the matching end still lands on it.
+    cmp dword [sample_open + r14*4], 0
+    je .done
+    mov eax, r14d
+    imul eax, POOL_SIZE * Sample_size
+    lea rdi, [samples + rax]
+    mov eax, r13d
+    imul eax, Sample_size
+    lea rsi, [rdi + rax]
+    mov rax, [rsi + Sample.begin]
+    mov [rdi + Sample.begin], rax
+    mov rax, [rsi + Sample.end]
+    mov [rdi + Sample.end], rax
+    mov rax, [rsi + Sample.destination]
+    mov [rdi + Sample.destination], rax
 .done:
     add rsp, 8
+    pop r14
+    pop r13
     pop r12
     pop rbx
 .skip:

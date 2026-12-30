@@ -45,9 +45,11 @@ pf_tokens: db ", tokens: ",0
 pf_newline: db 10,0
 pf_scale: dq 1000000.0
 
+%define PF_MAX_EVENTS 8192
+
 section .bss
-pf_events: resq 2048
-pf_tags: resd 2048
+pf_events: resq PF_MAX_EVENTS
+pf_tags: resd PF_MAX_EVENTS
 pf_totals: resq stages
 pf_start: resq 1
 pf_count: resd 1
@@ -77,7 +79,7 @@ pf_fail:
 pf_record:
     push rbx
     mov ebx, [rel pf_count]
-    cmp ebx, 2048
+    cmp ebx, PF_MAX_EVENTS
     jae pf_fail
     mov [pf_tags + rbx*4], edi
     lea rdi, [pf_events + rbx*8]

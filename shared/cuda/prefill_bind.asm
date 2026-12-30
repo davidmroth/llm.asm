@@ -15,6 +15,7 @@ extern pthread_cond_broadcast
 extern pthread_self
 extern cuda_stream_sync
 extern cuEventSynchronize
+extern memcpy
 %ifdef MODEL_DUAL_GPU
 extern swap_device
 %endif
@@ -23,16 +24,22 @@ extern g_pf_cur_layer
 extern g_pf_wave_total
 extern g_pf_wave_cursor
 
+%define NT_COPY_MIN_BYTES 65536
+
 section .bss
 alignb 8
 pf_mutex:       resb 64
 pf_cond:        resb 64
 pf_owner:       resq 1
 global pf_window_ready
-pf_window_ready: resd 2
+; Single producer publishes contiguous windows in chronological order.
+pf_window_ready: resd 1
 global pf_installed
 pf_installed:   resd 1
 pf_ready:       resb 1
+%ifdef STREAM_STAGING
+nt_copy_mode:   resb 1                  ; 0=unchecked, 1=AVX2 NT, 2=memcpy
+%endif
 global g_pf_pipeline
 g_pf_pipeline:  resb 1
 global g_pf_force_serial
@@ -55,6 +62,7 @@ global prefill_bind_drop
 global prefill_bind_take
 global prefill_yield_sync
 global prefill_yield_event
+global prefill_yield_memcpy
 global prefill_note_swap
 global prefill_window_publish
 global prefill_window_wait
@@ -201,6 +209,129 @@ prefill_yield_event:
     pop     rbx
     ret
 
+%ifdef STREAM_STAGING
+; Detects OS-enabled AVX2 once and caches 1 (supported) or 2 (fallback).
+detect_avx2:
+    push    rbx
+    xor     eax, eax
+    cpuid
+    cmp     eax, 7
+    jb      .no
+    mov     eax, 1
+    xor     ecx, ecx
+    cpuid
+    and     ecx, (1 << 27) | (1 << 28)  ; OSXSAVE + AVX
+    cmp     ecx, (1 << 27) | (1 << 28)
+    jne     .no
+    xor     ecx, ecx
+    xgetbv
+    and     eax, 6                      ; OS saves XMM + YMM state
+    cmp     eax, 6
+    jne     .no
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    bt      ebx, 5                      ; AVX2
+    jnc     .no
+    mov     byte [rel nt_copy_mode], 1
+    mov     eax, 1
+    pop     rbx
+    ret
+.no:
+    mov     byte [rel nt_copy_mode], 2
+    mov     eax, 2
+    pop     rbx
+    ret
+
+; The GPU, not the CPU, consumes these writes. Avoid loading destination
+; cache lines just to overwrite them with the next expert.
+; rdi = dst, rsi = src, rdx = bytes. Caller keeps 16B stack alignment.
+stage_copy_bytes:
+    cmp     rdx, NT_COPY_MIN_BYTES
+    jb      .fallback
+    test    rdi, 31
+    jnz     .fallback
+    movzx   eax, byte [rel nt_copy_mode]
+    test    eax, eax
+    jnz     .checked
+    push    rdi
+    push    rsi
+    push    rdx
+    call    detect_avx2
+    pop     rdx
+    pop     rsi
+    pop     rdi
+.checked:
+    cmp     eax, 1
+    jne     .fallback
+.loop:
+    vmovdqu ymm0, [rsi]
+    vmovdqu ymm1, [rsi + 32]
+    vmovdqu ymm2, [rsi + 64]
+    vmovdqu ymm3, [rsi + 96]
+    vmovntdq [rdi], ymm0
+    vmovntdq [rdi + 32], ymm1
+    vmovntdq [rdi + 64], ymm2
+    vmovntdq [rdi + 96], ymm3
+    add     rsi, 128
+    add     rdi, 128
+    sub     rdx, 128
+    cmp     rdx, 128
+    jae     .loop
+    vzeroupper
+    test    rdx, rdx
+    jz      .fence
+    sub     rsp, 8
+    call    memcpy wrt ..plt
+    add     rsp, 8
+.fence:
+    sfence                              ; order NT writes before DMA HtoD
+    ret
+.fallback:
+    jmp     memcpy wrt ..plt
+%else
+%define stage_copy_bytes memcpy wrt ..plt
+%endif
+
+; void prefill_yield_memcpy(void *dst, const void *src, uint64_t bytes)
+; Drops pf_mutex during dual-GPU pipelined prefill so the peer GPU thread can
+; launch kernels and stage its own missed experts concurrently.
+prefill_yield_memcpy:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    cmp     byte [rel g_pf_pipeline], 0
+    je      .plain
+    call    pthread_self wrt ..plt
+    cmp     rax, [rel pf_owner]
+    jne     .plain
+    mov     ebx, [rel pf_installed]
+    call    prefill_bind_drop
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    stage_copy_bytes
+    mov     edi, ebx
+    call    prefill_bind_take
+    jmp     .out
+.plain:
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    stage_copy_bytes
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 snap_save:
     mov     eax, [rel pf_installed]
     mov     ecx, [rel g_pf_B]
@@ -258,16 +389,15 @@ snap_restore:
     mov     [rel g_d_pf_ple_emb], rcx
     ret
 
-; edi = window. Caller holds the lock. The copy into that window is complete.
+; edi = window. Caller holds the lock and has completed or recorded its fence.
 prefill_window_publish:
-    mov     eax, edi
-    lea     rdx, [rel pf_window_ready]
-    mov     dword [rdx + rax*4], 1
+    inc     edi
+    mov     [rel pf_window_ready], edi
     lea     rdi, [rel pf_cond]
     jmp     pthread_cond_broadcast wrt ..plt
 
 ; edi = window. Caller holds the lock. Returns holding it on the same device.
-; The other GPU publishes after the residual copy is visible.
+; For asynchronous handoffs the consumer must also wait for the recorded event.
 prefill_window_wait:
     push    rbx
     push    r12
@@ -275,9 +405,8 @@ prefill_window_wait:
     mov     ebx, edi
     mov     r12d, [rel pf_installed]
 .wait:
-    lea     rdx, [rel pf_window_ready]
-    cmp     dword [rdx + rbx*4], 0
-    jne     .ready
+    cmp     [rel pf_window_ready], ebx
+    ja      .ready
     call    snap_save
     mov     qword [rel pf_owner], 0
     lea     rdi, [rel pf_cond]

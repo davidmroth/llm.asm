@@ -5,8 +5,10 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) const CAPABILITY: u32 = 1 << 31;
+pub(crate) const EVICT_CAPABILITY: u32 = 1 << 30;
 const CARD_BYTES: usize = 10 * 8;
 const PAYLOAD_BYTES: usize = 4 * CARD_BYTES + KEYS * 4;
+const EVICT_PAYLOAD_BYTES: usize = KEYS * 4;
 
 pub(crate) async fn read_pass(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Pass>> {
     let mut magic = [0; 4];
@@ -41,6 +43,49 @@ pub(crate) async fn read_pass(stream: &mut (impl AsyncRead + Unpin)) -> io::Resu
         return Ok(None);
     }
     Ok(Some(Pass { cards, histogram }))
+}
+
+/// Reads an optional EVC1 per-expert eviction churn trailer following MOE1.
+pub(crate) async fn read_evictions(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<Vec<u64>>> {
+    let mut magic = [0; 4];
+    stream.read_exact(&mut magic).await?;
+    if &magic != b"EVC1" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected EVC1 trailer",
+        ));
+    }
+    match stream.read_u32_le().await? as usize {
+        0 => return Ok(None),
+        EVICT_PAYLOAD_BYTES => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid EVC1 size",
+            ));
+        }
+    }
+    let mut payload = vec![0; EVICT_PAYLOAD_BYTES];
+    stream.read_exact(&mut payload).await?;
+    let counts = payload
+        .chunks_exact(4)
+        .map(|word| u64::from(u32::from_le_bytes(word.try_into().unwrap())))
+        .collect();
+    Ok(Some(counts))
+}
+
+#[cfg(test)]
+pub(crate) fn measured_evictions_trailer(entries: &[(usize, u32)]) -> Vec<u8> {
+    let mut counts = vec![0_u32; KEYS];
+    for &(key, count) in entries {
+        counts[key] = count;
+    }
+    let mut bytes = b"EVC1".to_vec();
+    bytes.extend((EVICT_PAYLOAD_BYTES as u32).to_le_bytes());
+    bytes.extend(counts.into_iter().flat_map(u32::to_le_bytes));
+    bytes
 }
 
 fn decode_card(record: &[u8]) -> Card {

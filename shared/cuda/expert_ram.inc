@@ -1,0 +1,29 @@
+; Public RAM-residency interface for host-cached experts.
+; Guesses prefetch into the page cache. GPU uploads still use exact IDs.
+
+%ifndef EXPERT_RAM_INTERFACE
+%define EXPERT_RAM_INTERFACE 1
+
+extern expert_ram_init
+extern expert_ram_begin_prefill
+extern expert_ram_begin_decode
+extern expert_ram_prefetch_layer
+extern expert_ram_prefetch_ahead
+extern expert_ram_note_prefill
+extern expert_ram_note_decode
+extern expert_ram_touch_prefill
+extern expert_ram_touch_decode
+extern expert_ram_prefer_ram
+extern expert_ram_bundle_in_ram
+extern expert_ram_heat_of
+extern g_ram_decay_interval
+extern g_ram_prefetch_cap
+extern g_ram_lookahead
+extern g_ram_heat_min
+extern g_expert_ram_prefetches
+extern g_ram_prefill_prefetches
+extern g_ram_decode_prefetches
+extern g_ram_prefetch_hits
+extern g_ram_prefetch_wasted
+
+%endif

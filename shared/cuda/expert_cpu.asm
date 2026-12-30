@@ -15,7 +15,11 @@ default rel
 %define QUEUE_CAP       (2 * RARE_CAP)
 %define MAX_TOPK        16
 %define MAX_INTER       8192
+%ifdef FAST_CPU_OFFLOAD
+%define MAX_WORKERS     16
+%else
 %define MAX_WORKERS     8
+%endif
 %define TASK_STRIDE     256
 %define TQ_GUW          0
 %define TQ_GUS          8
@@ -38,6 +42,10 @@ default rel
 
 extern q4_gemv
 extern q4_gemm_n
+%ifdef FAST_CPU_OFFLOAD
+extern q4_gemm_n_avx2
+extern expert_cpu_calibrate_cutoff
+%endif
 extern expert_silu
 extern expert_partition
 extern expert_rank_admit
@@ -131,6 +139,9 @@ expert_cpu_init:
     push    rbx
     push    r12
     push    r13
+%ifdef FAST_CPU_OFFLOAD
+    call    choose_workers
+%endif
     call    calibrate_cutoff
     cmp     dword [rel g_rare_cutoff], 0
     je      .fail
@@ -146,7 +157,9 @@ expert_cpu_init:
     lea     rdi, [rel q_done]
     xor     esi, esi
     call    pthread_cond_init wrt ..plt
+%ifndef FAST_CPU_OFFLOAD
     call    choose_workers
+%endif
     xor     ebx, ebx
 .spawn:
     cmp     ebx, [rel nworkers]
@@ -336,10 +349,12 @@ expert_cpu_submit:
     mov     eax, [rel g_cfg_nexp]
     mov     [rsp + PART_NEXP], eax
     mov     eax, [rel g_rare_cutoff]
+%ifndef FAST_CPU_OFFLOAD
     cmp     dword [rel g_pf_B], CPU_SHARE_PROMPT
     jb      .use_cutoff
     mov     eax, CPU_SHARE_TOKENS + 1
 .use_cutoff:
+%endif
     mov     [rsp + PART_CUTOFF], eax
     mov     dword [rsp + PART_CAP], RARE_CAP
     mov     qword [rsp + PART_ADMIT], 0
@@ -584,8 +599,15 @@ expert_apply:
     lea     rcx, [rsp + 64]
     mov     r8d, [r12 + TQ_INT]
     mov     r9d, [r12 + TQ_HID]
+%ifdef FAST_CPU_OFFLOAD
+    sub     rsp, 16
+    mov     [rsp], r15d
+    call    q4_gemm_n_avx2
+    add     rsp, 16
+%else
     mov     r10d, r15d
     call    q4_gemm_n
+%endif
     xor     ebx, ebx
 .up_ptrs:
     cmp     ebx, r15d
@@ -603,8 +625,15 @@ expert_apply:
     lea     rcx, [rsp + 64]
     mov     r8d, [r12 + TQ_INT]
     mov     r9d, [r12 + TQ_HID]
+%ifdef FAST_CPU_OFFLOAD
+    sub     rsp, 16
+    mov     [rsp], r15d
+    call    q4_gemm_n_avx2
+    add     rsp, 16
+%else
     mov     r10d, r15d
     call    q4_gemm_n
+%endif
     xor     ebx, ebx
 .silu_tok:
     cmp     ebx, r15d
@@ -655,8 +684,15 @@ expert_apply:
     lea     rcx, [rsp + 64]
     mov     r8d, [r12 + TQ_HID]
     mov     r9d, [r12 + TQ_INT]
+%ifdef FAST_CPU_OFFLOAD
+    sub     rsp, 16
+    mov     [rsp], r15d
+    call    q4_gemm_n_avx2
+    add     rsp, 16
+%else
     mov     r10d, r15d
     call    q4_gemm_n
+%endif
     xor     ebx, ebx
 .scale_tok:
     cmp     ebx, r15d
@@ -724,8 +760,10 @@ download_views:
     ret
 
 device_to_host:
+    sub     rsp, 8              ; 16B align stack before libcuda / yield calls
     mov     rcx, [rel g_stream]
     call    cuda_dtoh_async
+    add     rsp, 8
     mov     rdi, [rel g_stream]
     jmp     prefill_yield_sync
 
@@ -1190,6 +1228,17 @@ map_host_buffers:
     ret
 
 calibrate_cutoff:
+%ifdef FAST_CPU_OFFLOAD
+    sub     rsp, 8              ; 16B align before C call
+    mov     rdi, [rel g_exp_bundle_bytes]
+    mov     esi, [rel g_cfg_hidden]
+    mov     edx, [rel g_cfg_moe_inter]
+    mov     ecx, [rel nworkers]
+    call    expert_cpu_calibrate_cutoff
+    mov     [rel g_rare_cutoff], eax
+    add     rsp, 8
+    ret
+%else
     push    rbx
     push    r12
     mov     eax, [rel g_cfg_hidden]
@@ -1269,3 +1318,4 @@ calibrate_cutoff:
     pop     r12
     pop     rbx
     ret
+%endif

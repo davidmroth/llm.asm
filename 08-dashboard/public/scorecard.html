@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script>document.documentElement.dataset.theme=localStorage.getItem("llm-asm-theme")||"dark";</script>
+  <title>Scorecard · llm.asm</title>
+  <link rel="stylesheet" href="/dashboard/nav.css?v=18">
+  <link rel="stylesheet" href="/dashboard/scorecard.css?v=18">
+  <script defer src="/dashboard/nav.js?v=18"></script>
+  <script defer src="/dashboard/scorecard.js?v=18"></script>
+</head>
+<body>
+  <main>
+    <header class="site-header">
+      <strong>llm.asm</strong>
+      <div class="pill" role="status" id="engine-status" data-tone="neutral"></div>
+      <div class="site-panel" id="page-links">
+        <nav aria-label="Pages">
+          <a href="/dashboard">Inference health</a>
+          <a href="/dashboard/requests">Recent requests <span class="count" id="requests-count"></span></a>
+          <a href="/dashboard/model">Inside the model</a>
+          <a href="/dashboard/scorecard">Scorecard</a>
+          <a href="/dashboard/metrics">Raw metrics</a>
+        </nav>
+        <div class="engine-info">
+          <span id="model-chip"></span>
+          <span id="ctx-chip" hidden></span>
+          <span id="engine-chip" hidden></span>
+        </div>
+      </div>
+    </header>
+
+    <div class="toolbar scorecard-toolbar">
+      <div>
+        <h1>Scorecard</h1>
+        <p class="lede" id="suites-subtitle">Latest result for every official test.</p>
+      </div>
+      <div class="controls">
+        <form class="run-suite" id="run-suite-form">
+          <label for="suite-select">Suite</label>
+          <select id="suite-select" aria-label="Suite to run"></select>
+          <button type="submit" id="run-suite" class="btn-run">Run</button>
+          <span id="run-suite-status" class="run-suite-status" role="status" aria-live="polite"></span>
+        </form>
+        <span id="live-status" class="live-pill" data-state="connecting" role="status" aria-live="polite">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="live-label"></span>
+        </span>
+      </div>
+    </div>
+
+    <div id="detail-view">
+      <div class="toolbar">
+        <div>
+          <button type="button" id="back-to-suites" class="btn-back" hidden></button>
+          <h1 class="suite-title" id="detail-suite-name"></h1>
+          <p class="lede" id="detail-context"></p>
+        </div>
+      </div>
+
+      <section class="card hero" aria-label="Suite summary">
+        <div class="hero-top">
+          <div class="hero-primary">
+            <strong class="hero-rate" id="pass-rate" data-tone="neutral"></strong>
+            <div class="hero-meta">
+              <div class="hero-badges">
+                <span class="pill" id="gate-verdict" data-tone="neutral"></span>
+                <span class="delta" id="rate-delta" data-sentiment="neutral" hidden></span>
+              </div>
+              <span class="hero-caption" id="pass-caption"></span>
+            </div>
+          </div>
+          <p class="hero-stats">
+            <span><span class="stat-label">Exact</span><strong id="passed-count"></strong></span>
+            <span><span class="stat-label">Regressions</span><strong id="failed-count"></strong></span>
+            <span><span class="stat-label">Known misses</span><strong id="known-count"></strong></span>
+            <span><span class="stat-label">Duration</span><strong id="run-duration"></strong></span>
+          </p>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-track" id="progress-track" role="progressbar" aria-label="Test completion" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="seg seg-passed" id="seg-passed"></div>
+            <div class="seg seg-known" id="seg-known"></div>
+            <div class="seg seg-failed" id="seg-failed"></div>
+            <div class="seg seg-running" id="seg-running"></div>
+            <div class="seg seg-skipped" id="seg-skipped"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="completion-text"></span>
+            <span id="engine-meta"></span>
+          </div>
+        </div>
+      </section>
+      <div class="active-banner" id="active-banner" hidden>
+        <span class="pulse" aria-hidden="true"></span>
+        <span>Running <strong id="active-suite-name"></strong> · <strong id="active-test-name"></strong></span>
+        <span class="active-elapsed" id="active-elapsed"></span>
+      </div>
+
+      <div class="filter-bar">
+        <label class="filter-select-label" for="filter-select">Filter tests
+          <select id="filter-select" aria-label="Filter tests">
+            <option value="all" id="cnt-all"></option>
+            <option value="failed" id="cnt-failed"></option>
+            <option value="known_miss" id="cnt-known"></option>
+            <option value="running" id="cnt-running"></option>
+            <option value="passed" id="cnt-passed"></option>
+            <option value="skipped" id="cnt-skipped"></option>
+            <option value="not_run" id="cnt-not-run"></option>
+          </select>
+        </label>
+        <div class="filter-actions">
+          <label class="search-wrap" for="search-input">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+            <input type="search" id="search-input" placeholder="Search tests…" aria-label="Search tests or failure reason">
+          </label>
+          <button type="button" id="toggle-failures" class="btn-ghost">Expand failures</button>
+        </div>
+      </div>
+      <section class="card results-card" aria-label="Individual test results">
+        <div id="results-body" class="results-body">
+          <div class="empty-state">No tests reported for this suite.</div>
+        </div>
+      </section>
+    </div>
+
+    <details id="suites-disclosure">
+      <summary><span>Saved suite runs</span><span class="muted" id="saved-run-count"></span></summary>
+    <div id="suites-view">
+      <section class="card overview-card" aria-label="Latest suite summary">
+        <div class="overview-top">
+          <div class="hero-primary">
+            <strong class="hero-rate" id="overview-rate" data-tone="neutral"></strong>
+            <div class="hero-meta">
+              <div class="hero-badges">
+                <span class="pill" id="overview-verdict" data-tone="neutral"></span>
+                <span class="delta" id="overview-delta" data-sentiment="neutral" hidden></span>
+              </div>
+              <span class="hero-caption" id="overview-caption"></span>
+            </div>
+          </div>
+          <div class="overview-right">
+            <p class="overview-stat"><strong id="overview-last-run"></strong> <strong id="overview-count"></strong></p>
+            <div class="sparkline-wrap" id="sparkline-wrap" aria-label="Pass rate trend"></div>
+          </div>
+        </div>
+      </section>
+      <div class="active-banner" id="suites-active-banner" hidden>
+        <span class="pulse" aria-hidden="true"></span>
+        <span>Running <strong id="suites-active-name"></strong></span>
+        <span class="active-elapsed" id="suites-active-elapsed"></span>
+      </div>
+
+      <div class="filter-bar">
+        <label class="filter-select-label" for="suite-filter-select">Filter suites
+          <select id="suite-filter-select" aria-label="Filter test suites">
+            <option value="all" id="scnt-all"></option>
+            <option value="running" id="scnt-running"></option>
+            <option value="failed" id="scnt-failed"></option>
+            <option value="known_miss" id="scnt-known"></option>
+            <option value="passed" id="scnt-passed"></option>
+          </select>
+        </label>
+        <div class="filter-actions">
+          <label class="search-wrap" for="suite-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+            <input type="search" id="suite-search" placeholder="Search runs…" aria-label="Search test suites">
+          </label>
+        </div>
+      </div>
+      <section class="card suites-card" aria-label="Test suites">
+        <div id="suites-body"></div>
+      </section>
+    </div>
+    </details>
+  </main>
+</body>
+</html>

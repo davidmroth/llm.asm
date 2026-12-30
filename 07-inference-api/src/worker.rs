@@ -141,7 +141,8 @@ fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
 
 pub struct Worker {
     moe: bool,
-    disk: Option<crate::disk::Store>,
+    evict: bool,
+    checkpoints: Option<crate::prefix_checkpoint::PrefixCheckpoints>,
     encoder: Option<Command>,
     cache: bool,
     discovery: Option<Discovery>,
@@ -175,29 +176,28 @@ impl Worker {
                         return Err(io::Error::other("empty PREFIX_ANCHOR_DIR"));
                     }
                     Some(dir) => crate::anchors::History::open(dir, &command, profile)?,
-                    None => Default::default(),
+                    None => crate::anchors::History::in_memory()?,
                 });
             }
             _ => return Err(io::Error::other("PREFIX_ANCHORS must be 0 or 1")),
         }
-        let disk = match std::env::var_os("PREFIX_KV_DIR") {
-            Some(dir) if discovery.as_ref().is_some_and(|d| d.anchors.is_some()) => {
-                Some(crate::disk::Store::open(dir, &command, profile)?)
-            }
-            Some(_) => return Err(io::Error::other("PREFIX_KV_DIR requires PREFIX_ANCHORS=1")),
-            None => None,
-        };
-        let mode = if disk.is_some() {
-            Some("Q4S3")
-        } else {
-            discovery.as_ref().map(|_| "Q4D3")
-        };
+        let anchors_enabled = discovery.as_ref().is_some_and(|d| d.anchors.is_some());
+        let checkpoints = crate::prefix_checkpoint::PrefixCheckpoints::from_env(
+            anchors_enabled,
+            &command,
+            profile,
+        )?;
+        let mode = checkpoints
+            .as_ref()
+            .map(|c| c.protocol_mode())
+            .or_else(|| discovery.as_ref().map(|_| "Q4D3"));
         let (server, worker) = Socket::pair()?;
         server.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(server)?;
         let process = Command::new(&command[0])
             .env_remove("API_KEY")
             .env("ASM_MOE_V1", "1")
+            .env("ASM_MOE_EVICT_V1", "1")
             .args(&command[1..3])
             .args(mode)
             .args(profile.expert_flag())
@@ -212,12 +212,15 @@ impl Worker {
         let expected = mode.unwrap_or("Q4W4").as_bytes();
         let context = socket.read_u32_le().await?;
         let moe = context & crate::moe::CAPABILITY != 0;
-        if version != expected || context & !crate::moe::CAPABILITY != profile.context() {
+        let evict = moe && (context & crate::moe::EVICT_CAPABILITY != 0);
+        let mask = crate::moe::CAPABILITY | crate::moe::EVICT_CAPABILITY;
+        if version != expected || context & !mask != profile.context() {
             return Err(io::Error::other("incompatible Qwen worker"));
         }
         Ok(Self {
             moe,
-            disk,
+            evict,
+            checkpoints,
             encoder: crate::vision::command(profile)?,
             cache,
             discovery,
@@ -298,7 +301,7 @@ impl Backend for Worker {
             return Err(io::Error::other("invalid cached token count"));
         }
         let mut pending = None;
-        let mut disk_tokens = Vec::new();
+        let mut checkpoint_tokens = Vec::new();
         if let Some(history) = &mut self.discovery {
             let mut tokens = vec![0; prompt as usize * 4];
             socket.read_exact(&mut tokens).await?;
@@ -308,8 +311,8 @@ impl Backend for Worker {
                         anchors.observe(&tokens, cached as usize, std::time::SystemTime::now());
                     pending = Some(report);
                 }
-                if self.disk.is_some() {
-                    disk_tokens.clone_from(&tokens);
+                if self.checkpoints.is_some() {
+                    checkpoint_tokens.clone_from(&tokens);
                 }
                 let (common, boundary, branches) =
                     history.observe(tokens, cached == 0 && self.cache);
@@ -319,21 +322,20 @@ impl Backend for Worker {
                 );
             }
         }
-        if let Some(store) = &self.disk {
-            let armed = pending.as_ref().map_or(0, |r| r.armed);
-            socket.write_u32_le(armed as u32).await?;
-            let restore = if cached == 0 && !vision && !ephemeral {
-                store.find(&disk_tokens)?
-            } else {
-                None
-            };
-            if let Some((depth, file)) = restore {
-                socket.write_u32_le(depth as u32).await?;
-                crate::disk::restore(socket, file).await?;
+        if let Some(checkpoints) = &self.checkpoints {
+            // The worker cannot cross a boundary behind its current GPU state.
+            // Avoid re-reading a large checkpoint just to suppress that capture.
+            let armed = pending
+                .as_ref()
+                .map(|r| r.armed)
+                .filter(|&depth| depth > cached as usize)
+                .unwrap_or(0);
+            let eligible = cached == 0 && !vision && !ephemeral;
+            if let Some(depth) = checkpoints
+                .negotiate(socket, &checkpoint_tokens, armed, eligible)
+                .await?
+            {
                 cached = depth as u32;
-                eprintln!("prefix_disk restored={depth}");
-            } else {
-                socket.write_u32_le(0).await?;
             }
         }
         let mut generated = 0;
@@ -389,6 +391,14 @@ impl Backend for Worker {
                 job.record_trace_token_id(token_id);
                 frame = socket.read_u32_le().await?;
             }
+            frame = consume_snapshots(
+                socket,
+                self.checkpoints.as_ref(),
+                vision,
+                &checkpoint_tokens,
+                frame,
+            )
+            .await?;
             let size = match frame {
                 crate::q4w4::PREFILL_PROGRESS => {
                     session.observe_progress();
@@ -401,15 +411,6 @@ impl Backend for Worker {
                 crate::q4w4::PROTOCOL_ERROR => {
                     protocol_failed = true;
                     break false;
-                }
-                crate::q4w4::SNAPSHOT if !vision && self.disk.is_some() => {
-                    let depth = socket.read_u32_le().await? as usize;
-                    self.disk
-                        .as_ref()
-                        .unwrap()
-                        .capture(socket, &disk_tokens, depth)
-                        .await?;
-                    continue;
                 }
                 0 => break false,
                 n if n <= 65537 => (n - 1) as usize,
@@ -455,6 +456,10 @@ impl Backend for Worker {
         // Even a cancelled grant has a trailer. Drain it before the next prompt.
         if self.moe {
             job.moe.include(crate::moe::read_pass(socket).await?);
+            if self.evict {
+                job.moe
+                    .include_evictions(crate::moe::read_evictions(socket).await?);
+            }
         }
         if protocol_failed {
             job.emit(Event::Error(502, "worker rejected grant")).await;
@@ -620,6 +625,26 @@ impl crate::scheduler::BatchBackend for MockBatch {
     }
 }
 
+async fn consume_snapshots(
+    socket: &mut UnixStream,
+    checkpoints: Option<&crate::prefix_checkpoint::PrefixCheckpoints>,
+    vision: bool,
+    tokens: &[u8],
+    mut frame: u32,
+) -> io::Result<u32> {
+    // In Q4S3, a snapshot (-2, depth, chunks, 0) precedes the prefill
+    // progress (-1) or ready (-5) frame for the same grant word; read
+    // that trailing frame without sending another grant word.
+    while !vision
+        && frame == crate::q4w4::SNAPSHOT
+        && let Some(checkpoints) = checkpoints
+    {
+        checkpoints.handle_snapshot(socket, tokens).await?;
+        frame = socket.read_u32_le().await?;
+    }
+    Ok(frame)
+}
+
 #[test]
 fn limit_word_flags_encode_cache_vision_preserve_prefix_and_trace() {
     assert_eq!(encode_limit_word(128, true, false, false, false), 128);
@@ -643,4 +668,65 @@ fn limit_word_flags_encode_cache_vision_preserve_prefix_and_trace() {
         encode_limit_word(128, true, false, true, true),
         128 | (1 << 29) | (1 << 28)
     );
+}
+
+#[tokio::test]
+async fn snapshot_frames_read_trailing_progress_without_extra_grant_word() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker_bin = dir.path().join("worker");
+    let model = dir.path().join("model");
+    let ple = dir.path().join("ple");
+    std::fs::write(&worker_bin, b"worker").unwrap();
+    std::fs::write(&model, b"model").unwrap();
+    std::fs::write(&ple, b"ple").unwrap();
+    let command = vec![
+        worker_bin.into_os_string(),
+        model.into_os_string(),
+        ple.into_os_string(),
+    ];
+    let profile = crate::qwen::Profile::FlashNext;
+    let store =
+        crate::prefix_checkpoint::PrefixCheckpoints::open(dir.path().as_os_str().into(), &command, profile)
+            .unwrap();
+    let tokens = vec![0u8; 520 * 4];
+    let (mut api, mut worker) = UnixStream::pair().unwrap();
+
+    // Simulate Q4S3 .export falling through to .progress (-1) with no extra grant read.
+    let writer = tokio::spawn(async move {
+        worker.write_u32_le(256).await.unwrap();
+        worker.write_u32_le(4).await.unwrap();
+        worker.write_all(b"kv-a").await.unwrap();
+        worker.write_u32_le(0).await.unwrap();
+        worker.write_u32_le(crate::q4w4::SNAPSHOT).await.unwrap();
+        worker.write_u32_le(512).await.unwrap();
+        worker.write_u32_le(4).await.unwrap();
+        worker.write_all(b"kv-b").await.unwrap();
+        worker.write_u32_le(0).await.unwrap();
+        worker
+            .write_u32_le(crate::q4w4::PREFILL_PROGRESS)
+            .await
+            .unwrap();
+        // Assert no stray grant word was sent by the API before returning.
+        let mut stray = [0u8; 4];
+        let res = tokio::time::timeout(Duration::from_millis(50), worker.read(&mut stray)).await;
+        assert!(res.is_err(), "API sent an unexpected extra grant word: {res:?}");
+    });
+
+    let trailing = consume_snapshots(&mut api, Some(&store), false, &tokens, crate::q4w4::SNAPSHOT)
+        .await
+        .unwrap();
+    assert_eq!(trailing, crate::q4w4::PREFILL_PROGRESS);
+    writer.await.unwrap();
+    assert_eq!(store.find(&tokens).unwrap().unwrap().0, 512);
+}
+
+#[tokio::test]
+async fn snapshot_frame_with_vision_or_disabled_store_is_not_consumed() {
+    let (mut api, _worker) = UnixStream::pair().unwrap();
+    let out = consume_snapshots(&mut api, None, false, &[], crate::q4w4::SNAPSHOT)
+        .await
+        .unwrap();
+    assert_eq!(out, crate::q4w4::SNAPSHOT);
 }

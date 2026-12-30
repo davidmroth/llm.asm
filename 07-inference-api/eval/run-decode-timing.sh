@@ -30,7 +30,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EVAL_DIR="$REPO_ROOT/07-inference-api/eval"
 SCORE="$EVAL_DIR/decode_timing.py"
 HOST_CTL="$EVAL_DIR/host_ctl.py"
-GPU_BIN="$REPO_ROOT/06a-qwen3.8-flash-next-cuda/build/layered-overlap/flash-next-gpu"
+GPU_BIN="${ASM_DECODE_GPU_BIN:-$REPO_ROOT/06a-qwen3.8-flash-next-cuda/build/layered-overlap/flash-next-gpu}"
 LOG_DIR="${ASM_DECODE_TIMING_LOG_DIR:-/home/bot/asm-decode-timing-logs}"
 DECODE_LOG="$LOG_DIR/decode.log"
 SPEC="$LOG_DIR/production.json"
@@ -119,6 +119,7 @@ run_on_host() {
   require_file "$PLE"
   require_file "$HOST_CTL"
   require_file "$SCORE"
+  python3 "$EVAL_DIR/gpu_pause_guard.py"
   capture_live_spec
   trap restore_live EXIT
   exec 9>"$LOCK"

@@ -1,4 +1,4 @@
-; prefill_pipeline.asm — Two token windows across the dual-GPU layer split.
+; prefill_pipeline.asm — Chronological windows across the dual-GPU layer split.
 ; Each layer runs every window before the next layer starts, so the second
 ; window reuses the experts the first window just pinned. GPU 0 copies that
 ; window's residual after its last early layer. GPU 1 waits until the copy
@@ -15,6 +15,7 @@ extern prefill_bind_init
 extern prefill_bind_enter
 extern prefill_bind_leave
 extern prefill_yield_sync
+extern prefill_yield_event
 extern prefill_window_publish
 extern prefill_window_wait
 %ifdef MOE_ACCOUNT
@@ -62,6 +63,12 @@ extern g_layer_descs
 %define ST_NWIN    20
 %define ST_WINS    24
 %define ST_SIZE    32
+%define PEER_WINS  (32 + PF_WINDOWS * WIN_SIZE)
+%define STAGE0     (PEER_WINS + PF_WINDOWS * WIN_SIZE)
+%define STAGE1     (STAGE0 + ST_SIZE)
+%define TOKENS     (STAGE1 + ST_SIZE)
+%define START_POS  (TOKENS + 8)
+%define RUN_FRAME  (TOKENS + 24)
 
 section .bss
 alignb 8
@@ -71,7 +78,7 @@ handoff_ready:      resb 1
 saved_active:       resb 1
 alignb 8
 handoff:            resq 2
-events:             resq 2
+events:             resq PF_WINDOWS
 win_bytes:          resq 1
 saved_b:            resd 1
 saved_start:        resd 1
@@ -107,13 +114,13 @@ run_windows:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 328
-    mov     [rsp + 224], rdi
-    mov     [rsp + 232], esi
+    sub     rsp, RUN_FRAME
+    mov     [rsp + TOKENS], rdi
+    mov     [rsp + START_POS], esi
     cmp     byte [rel g_pf_force_serial], 0
     jne     .fallback
     call    prefill_bind_init
-    cmp     qword [rsp + 224], 0
+    cmp     qword [rsp + TOKENS], 0
     jne     .save
     call    ensure_handoff
     test    eax, eax
@@ -123,7 +130,7 @@ run_windows:
     mov     esi, [rel g_pf_start_pos]
     mov     [rel saved_b], edi
     mov     [rel saved_start], esi
-    cmp     qword [rsp + 224], 0
+    cmp     qword [rsp + TOKENS], 0
     jne     .buffers
     mov     rcx, [rel g_pf_capacity]
     shr     rcx, 1
@@ -141,7 +148,7 @@ run_windows:
     mov     rax, [rel peer_pf + 128]
     mov     [rel saved_ple1], rax
 %ifdef PREFILL_PAIR
-    mov     rsi, [rsp + 224]
+    mov     rsi, [rsp + TOKENS]
     test    rsi, rsi
     jz      .subwindows
     cmp     byte [rel pair_snapshot], 0
@@ -150,49 +157,49 @@ run_windows:
     test    eax, eax
     jz      .fallback
 .fill_pair:
-    mov     rsi, [rsp + 224]
+    mov     rsi, [rsp + TOKENS]
     lea     rdi, [rsp + 32]
-    mov     edx, [rsp + 232]
+    mov     edx, [rsp + START_POS]
     call    fill_chunk_pair
+    mov     ebp, [rel pair_count]
     jmp     .stages
 .subwindows:
 %endif
     lea     rdi, [rsp + 32]
     xor     esi, esi
     call    fill_device_windows
-    lea     rdi, [rsp + 96]
+    lea     rdi, [rsp + PEER_WINS]
     mov     esi, 1
     call    fill_device_windows
+    mov     ebp, 2
 .stages:
     call    count_prefix
     mov     r12d, eax
     mov     r13d, edx
-    lea     rax, [rsp + 160]
+    lea     rax, [rsp + STAGE0]
     mov     dword [rax + ST_DEV], 0
     mov     dword [rax + ST_LO], 0
     mov     ecx, [rel split_layer]
     mov     [rax + ST_HI], ecx
     mov     dword [rax + ST_LIN], 0
     mov     dword [rax + ST_FULL], 0
-    mov     dword [rax + ST_NWIN], 2
+    mov     [rax + ST_NWIN], ebp
     lea     rdx, [rsp + 32]
     mov     [rax + ST_WINS], rdx
-    lea     rbx, [rsp + 192]
+    lea     rbx, [rsp + STAGE1]
     mov     dword [rbx + ST_DEV], 1
     mov     [rbx + ST_LO], ecx
     mov     eax, [rel g_cfg_nlayers]
     mov     [rbx + ST_HI], eax
     mov     [rbx + ST_LIN], r12d
     mov     [rbx + ST_FULL], r13d
-    mov     dword [rbx + ST_NWIN], 2
-    lea     rdx, [rsp + 96]
+    mov     [rbx + ST_NWIN], ebp
+    lea     rdx, [rsp + PEER_WINS]
     mov     [rbx + ST_WINS], rdx
     mov     al, [rel pf_active]
     mov     [rel saved_active], al
     mov     byte [rel pf_active], 0
-    lea     rax, [rel pf_window_ready]
-    mov     dword [rax], 0
-    mov     dword [rax + 4], 0
+    mov     dword [rel pf_window_ready], 0
     mov     byte [rel g_pf_pipeline], 1
     lea     rdi, [rel stage_thread]
     xor     esi, esi
@@ -204,7 +211,7 @@ run_windows:
 %ifdef MOE_ACCOUNT
     mov     byte [rel moe_parallel], 1
 %endif
-    lea     rdi, [rsp + 160]
+    lea     rdi, [rsp + STAGE0]
     call    run_stage
     mov     rdi, [rel stage_thread]
     xor     esi, esi
@@ -226,7 +233,7 @@ run_windows:
 .fallback:
     xor     eax, eax
 .out:
-    add     rsp, 328
+    add     rsp, RUN_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -287,14 +294,14 @@ run_stage:
     call    sys_clock_ns
     mov     r15, rax
     mov     edi, r14d
-    call    prefill_window_wait
+    call    await_window
     mov     rdi, r15
     call    moe_window_wait
     jmp     .armed
 .plain_wait:
 %endif
     mov     edi, r14d
-    call    prefill_window_wait
+    call    await_window
 .armed:
     mov     rax, r14
     shl     rax, 5
@@ -341,8 +348,12 @@ run_stage:
     mov     edx, [rsp]
     mov     ecx, [rsp + 4]
     call    prefill_layer_range
-    test    r14d, r14d
-    jz      .range_done
+%ifdef PREFILL_WIDE
+    call    prefetch_next_window_layer
+%endif
+    lea     eax, [r14 + 1]
+    cmp     eax, [r12 + ST_NWIN]
+    jne     .range_done
     lea     eax, [r13 + 1]
     cmp     [rsp + 8], eax
     jne     .range_done
@@ -374,8 +385,16 @@ run_stage:
     lea     rsi, [rel copy_op]
     call    cuda_check_or_die
 .publish:
+%ifdef PREFILL_WIDE
+    cmp     dword [r12 + ST_NWIN], 2
+    jbe     .sync_window
+    call    record_window
+    jmp     .signal
+.sync_window:
+%endif
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
+.signal:
     mov     edi, r14d
     call    prefill_window_publish
     lea     r15d, [r14d + r14d + 2]
@@ -386,7 +405,7 @@ run_stage:
     cmp     byte [rel g_pf_dump], 0
     je      .unlock
     mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
+    call    prefill_yield_sync
     cmp     dword [r12 + ST_DEV], 0
     jne     .late_ptr
     cmp     qword [rbx + WIN_SOURCE], 0
@@ -437,6 +456,25 @@ run_stage:
     pop     r12
     pop     rbx
     ret
+
+; Wait for the producer to publish before synchronizing its event: an
+; unrecorded CUDA event would otherwise succeed immediately.
+await_window:
+%ifdef PREFILL_WIDE
+    cmp     dword [r12 + ST_NWIN], 2
+    jbe     prefill_window_wait
+    sub     rsp, 8
+    call    prefill_window_wait
+    lea     rax, [rel events]
+    mov     rdi, [rax + r14*8]
+    call    prefill_yield_event
+    mov     edi, eax
+    lea     rsi, [rel wait_op]
+    add     rsp, 8
+    jmp     cuda_check_or_die
+%else
+    jmp     prefill_window_wait
+%endif
 
 ; edi = destination wins, esi = device (0 uses the uploaded residual, 1 the handoff).
 fill_device_windows:
@@ -521,42 +559,36 @@ global release_handoff
 release_handoff:
     cmp     byte [rel handoff_ready], 0
     je      .done
-    sub     rsp, 8
+    push    rbx
     mov     rdi, [rel handoff]
     test    rdi, rdi
     jz      .events
     call    cuda_free
 .events:
-    mov     rdi, [rel events]
-    test    rdi, rdi
-    jz      .event1
+    xor     ebx, ebx
+.destroy:
+    lea     rax, [rel events]
+    mov     rdi, [rax + rbx*8]
+    mov     qword [rax + rbx*8], 0
     call    cuEventDestroy_v2 wrt ..plt
     mov     edi, eax
     lea     rsi, [rel ev_destroy_op]
     call    cuda_check_or_die
-.event1:
-    mov     rdi, [rel events + 8]
-    test    rdi, rdi
-    jz      .clear
-    call    cuEventDestroy_v2 wrt ..plt
-    mov     edi, eax
-    lea     rsi, [rel ev_destroy_op]
-    call    cuda_check_or_die
-.clear:
+    inc     ebx
+    cmp     ebx, PF_WINDOWS
+    jb      .destroy
     xor     eax, eax
     mov     [rel handoff], rax
     mov     [rel handoff + 8], rax
-    mov     [rel events], rax
-    mov     [rel events + 8], rax
     mov     [rel win_bytes], rax
     mov     byte [rel handoff_ready], 0
-    add     rsp, 8
+    pop     rbx
 .done:
     ret
 
 global ensure_handoff
 ensure_handoff:
-    sub     rsp, 8
+    push    rbx
     cmp     byte [rel handoff_ready], 0
     jne     .ok
     mov     eax, [rel g_cfg_hc_d]
@@ -577,26 +609,26 @@ ensure_handoff:
     mov     [rel handoff], rax
     add     rax, [rel win_bytes]
     mov     [rel handoff + 8], rax
+    xor     ebx, ebx
+.create:
     lea     rdi, [rel events]
+    lea     rdi, [rdi + rbx*8]
     mov     esi, 2
     call    cuEventCreate wrt ..plt
     mov     edi, eax
     lea     rsi, [rel ev_op]
     call    cuda_check_or_die
-    lea     rdi, [rel events + 8]
-    mov     esi, 2
-    call    cuEventCreate wrt ..plt
-    mov     edi, eax
-    lea     rsi, [rel ev_op]
-    call    cuda_check_or_die
+    inc     ebx
+    cmp     ebx, PF_WINDOWS
+    jb      .create
     mov     byte [rel handoff_ready], 1
 .ok:
     mov     eax, 1
-    add     rsp, 8
+    pop     rbx
     ret
 .no:
     xor     eax, eax
-    add     rsp, 8
+    pop     rbx
     ret
 
 restore_residuals:

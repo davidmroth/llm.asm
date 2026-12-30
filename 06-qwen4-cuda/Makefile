@@ -34,6 +34,8 @@ QWEN4_OBJS   := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(BUILD)/expert_ram.o \
+	$(BUILD)/expertCache.o \
 	$(BUILD)/expert_gem.o \
 	$(BUILD)/expert_partition.o \
 	$(BUILD)/expert_cpu.o \
@@ -50,6 +52,8 @@ WORKER_OBJS  := \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/worker_memory_manager.o \
 	$(BUILD)/expert_cache.o \
+	$(BUILD)/expert_ram.o \
+	$(BUILD)/expertCache.o \
 	$(BUILD)/expert_gem.o \
 	$(BUILD)/expert_partition.o \
 	$(BUILD)/expert_cpu.o \
@@ -114,6 +118,12 @@ $(BUILD)/worker_memory_manager.o: $(SHARED_CUDA)/memory_manager.asm $(SHARED_CUD
 
 $(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_dma.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expert_ram.o: $(SHARED_CUDA)/expert_ram.asm $(SHARED_CUDA)/expert_dma.inc $(ENGINE_HDRS) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/expertCache.o: $(SHARED_CUDA)/expertCache.c $(SHARED_CUDA)/expertCache.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/expert_gem.o: $(SHARED_CUDA)/expert_gem.asm | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@

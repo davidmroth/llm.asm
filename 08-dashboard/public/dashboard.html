@@ -1,0 +1,1205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<script>document.documentElement.dataset.theme=localStorage.getItem("llm-asm-theme")||"dark";</script>
+<title>Inference · llm.asm</title>
+<script>
+  const requestsPage = location.pathname === '/dashboard/requests';
+  document.documentElement.dataset.page = requestsPage ? 'requests' : 'health';
+  if (requestsPage) document.title = 'Recent requests · llm.asm';
+  document.addEventListener('DOMContentLoaded', () => {
+    if (!requestsPage) return;
+    document.querySelectorAll('.requests-only').forEach(node => { node.hidden = false; });
+    const title = document.getElementById('page-title');
+    if (title) title.textContent = 'Recent requests';
+    const footer = document.getElementById('footer-note');
+    if (footer) footer.textContent = 'Last 1,000 finished requests. No prompts or responses stored. Auto-refreshes every 2s.';
+    const legend = document.querySelector('.legend');
+    if (legend) {
+      legend.replaceChildren();
+      for (const [cls, label] of [['seg-queue','Queue'],['seg-prefill','Prefill'],['seg-decode','Generate']]) {
+        const item = document.createElement('span');
+        const swatch = document.createElement('i');
+        swatch.className = cls;
+        item.append(swatch, document.createTextNode(label));
+        legend.append(item);
+      }
+    }
+  });
+</script>
+<link rel="stylesheet" href="/dashboard/dashboard.css?v=15">
+<link rel="stylesheet" href="/dashboard/nav.css?v=15">
+<script src="/dashboard/nav.js?v=15" defer></script>
+</head>
+<body>
+<main>
+  <header class="site-header">
+    <strong>llm.asm</strong>
+    <div class="pill" role="status" id="status" data-tone="neutral"></div>
+    <div class="site-panel" id="page-links">
+      <nav aria-label="Pages">
+        <a href="/dashboard">Inference health</a>
+        <a href="/dashboard/requests">Recent requests <span class="count" id="requests-count"></span></a>
+        <a href="/dashboard/model">Inside the model</a>
+        <a href="/dashboard/scorecard">Scorecard</a>
+        <a href="/dashboard/metrics">Raw metrics</a>
+      </nav>
+      <div class="engine-info">
+        <span id="model-chip"></span>
+        <span id="ctx-chip" hidden></span>
+        <span id="engine-chip" hidden></span>
+      </div>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div>
+      <h1 id="page-title">Inference health</h1>
+      <p class="subtitle health-only" id="health-subtitle" hidden></p>
+    </div>
+    <div class="controls">
+      <span id="poll-state"></span>
+      <button type="button" id="toggle-raw" aria-pressed="false"></button>
+      <button type="button" id="pause" aria-pressed="false"></button>
+    </div>
+  </div>
+
+  <nav class="health-only" aria-label="Dashboard views">
+    <button id="overview-tab" aria-controls="overview-panel" aria-pressed="true">Overview</button>
+    <button id="cache-tab" aria-controls="cache-panel" aria-pressed="false">Cache Intelligence</button>
+  </nav>
+
+  <section id="cache-panel" class="health-only" hidden aria-labelledby="cache-tab">
+  <article id="cache-empty">No simulation reports yet. Enable PREFIX_DISCOVERY=1 and PREFIX_ANCHORS=1, then run a prompt.</article>
+  <div id="cache-content" hidden>
+  <article id="anchors" hidden aria-labelledby="anchor-title">
+    <div class="row-between">
+      <h2 id="anchor-title">Checkpoint simulation</h2>
+      <span class="chip" id="anchor-samples"></span>
+    </div>
+    <p class="subtitle" id="anchor-help" title="Recovery and write volume are relative to uncached input. No KV is written.">Cache simulation · 524,288 tokens per strategy · six-hour lifetime</p>
+    <div id="policies"></div>
+  </article>
+  <div id="learning">
+    <article>
+      <h2>Adaptive recovery</h2>
+      <div id="recovery"></div>
+    </article>
+    <article>
+      <h2>Recurring fork depths</h2>
+      <p class="subtitle" id="fork-help" title="Most frequent deepest forks in the last 60 prefills. Depth alone does not identify a prefix.">Most frequent deepest forks in the last 60 prefills.</p>
+      <div id="forks" class="metric-list"></div>
+    </article>
+  </div>
+  <article id="activity">
+    <h2>Anchor activity</h2>
+    <p class="subtitle" id="lifecycle"></p>
+    <details id="inventory">
+      <summary id="inventory-label"></summary>
+      <div class="scroll"><table>
+        <thead><tr><th>Depth (tokens)</th><th>Tokens recovered</th><th>TTL remaining</th></tr></thead>
+        <tbody id="inventory-rows"></tbody>
+      </table></div>
+    </details>
+  </article>
+  </div>
+  </section>
+
+  <section id="overview-panel" class="health-only" aria-labelledby="overview-tab">
+  <section class="grid-4" id="trends" aria-label="Key performance trends"></section>
+  <section class="grid-4" id="summaries" aria-label="System and cache percentages"></section>
+
+  </section>
+
+  <section id="requests-panel" class="requests-only" hidden aria-label="Recent requests">
+  <article>
+    <div class="row-between">
+      <small id="filter-status"></small>
+      <p class="legend" aria-label="Time split legend"></p>
+    </div>
+
+    <div class="filter-bar" role="toolbar" aria-label="Filter and window options">
+      <div class="filter-group" id="filters"></div>
+      <select id="mobile-filter" aria-label="Filter requests"></select>
+      <div class="window-group" id="window-options"></div>
+    </div>
+
+    <div class="scroll">
+      <table>
+        <colgroup>
+          <col class="col-request">
+          <col class="col-status">
+          <col class="col-reuse">
+          <col class="col-context">
+          <col class="col-first">
+          <col class="col-split">
+          <col class="col-gen">
+          <col class="col-output">
+        </colgroup>
+        <thead>
+          <tr id="table-head"></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="empty-note" id="empty"></div>
+  </article>
+  </section>
+
+  <footer>
+    <p id="footer-note">Summary refreshes every 2s. No prompts or responses stored.</p>
+    <a href="/dashboard/metrics" class="inline-icon" id="metrics-link">Raw metrics</a>
+  </footer>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const ARROWS = { up: '↑', down: '↓', flat: '→' };
+  const TONE_VARS = {
+    healthy: 'var(--mint)',
+    active: 'var(--blue)',
+    warning: 'var(--amber)',
+    critical: 'var(--coral)',
+    neutral: 'var(--dim)'
+  };
+
+  const ICON_PATHS = {
+    model: [
+      'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z',
+      'M3.27 6.96 12 12.01l8.73-5.05',
+      'M12 22.08V12'
+    ],
+    ok: ['M22 11.08V12a10 10 0 1 1-5.93-9.14', 'm9 11 3 3L22 4'],
+    bolt: ['M13 2 3 14h9l-1 8 10-12h-9l1-8z'],
+    warning: [
+      'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z',
+      'M12 9v4',
+      'M12 17h.01'
+    ],
+    error: ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'm15 9-6 6', 'm9 9 6 6'],
+    cancelled: ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z', 'm4.93 4.93 14.14 14.14'],
+    pause: ['M6 4h4v16H6z', 'M14 4h4v16h-4z'],
+    play: ['m5 3 14 9-14 9V3z'],
+    eye: ['M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z', 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z'],
+    timer: ['M10 2h4', 'M12 14l3-3', 'M12 6a8 8 0 1 0 0 16 8 8 0 0 0 0-16z'],
+    layers: ['m12 2 10 5-10 5L2 7l10-5z', 'm2 12 10 5 10-5', 'm2 17 10 5 10-5'],
+    gauge: ['m12 14 4-4', 'M3.34 19a10 10 0 1 1 17.32 0'],
+    prefill: ['M22 12h-4l-3 9L9 3l-3 9H2'],
+    cpu: [
+      'M4 4h16v16H4z', 'M9 9h6v6H9z',
+      'M9 1v3', 'M15 1v3', 'M9 20v3', 'M15 20v3',
+      'M20 9h3', 'M20 14h3', 'M1 9h3', 'M1 14h3'
+    ],
+    memory: ['M3 5h18v14H3z', 'M7 5v14', 'M12 5v14', 'M17 5v14', 'M3 12h18'],
+    thermometer: ['M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z'],
+    inbox: [
+      'M22 12h-6l-2 3h-4l-2-3H2',
+      'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z'
+    ],
+    target: [
+      'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z',
+      'M12 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12z',
+      'M12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4z'
+    ],
+    shield: ['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z', 'm9 12 2 2 4-4'],
+    tool: [
+      'M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'
+    ],
+    text: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
+    cold: ['M12 2v20', 'M2 12h20', 'm18.5 5.5-13 13', 'm5.5 5.5 13 13'],
+    split: ['M3 7h18v10H3z', 'M9 7v10', 'M16 7v10'],
+    list: ['M8 6h13', 'M8 12h13', 'M8 18h13', 'M3 6h.01', 'M3 12h.01', 'M3 18h.01'],
+    hash: ['M4 9h16', 'M4 15h16', 'M10 3 8 21', 'M16 3l-2 18'],
+    external: ['M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6', 'M15 3h6v6', 'M10 14 21 3'],
+    copy: ['M8 8h10v12H8z', 'M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'],
+    'chevron-right': ['M9 6l6 6-6 6'],
+    'chevron-down': ['M6 9l6 6 6-6']
+  };
+
+  const FILTERS = [
+    { key: 'all', icon: 'list', label: 'All' },
+    { key: 'hits', icon: 'bolt', label: 'Cache hits' },
+    { key: 'cold', icon: 'cold', label: 'Cold' },
+    { key: 'tools', icon: 'tool', label: 'With tools' },
+    { key: 'issues', icon: 'warning', label: 'Issues' }
+  ];
+
+  const COLUMNS = [
+    { icon: 'hash', label: 'Request' },
+    { icon: 'ok', label: 'Status' },
+    { icon: 'layers', label: 'Cache reuse', num: true },
+    { icon: 'memory', label: 'Context', num: true },
+    { icon: 'timer', label: 'First token', num: true },
+    { icon: 'split', label: 'Time split (avg)' },
+    { icon: 'gauge', label: 'Gen pace', num: true },
+    { icon: 'tool', label: 'Output', num: true }
+  ];
+
+  const el = id => document.getElementById(id);
+  const expandedIds = new Set();
+  const expandedGroups = new Set();
+  let showRaw = false;
+  let paused = false;
+  let requestId = 0;
+  let timer = null;
+  let lastUpdated = '';
+  let latestSnapshot = null;
+
+  function make(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function createGlanceLine(className, parts) {
+    const line = make('div', className);
+    parts.forEach((part, index) => {
+      if (index) line.append(document.createTextNode(' · '));
+      line.append(make('span', 'glance-part', part));
+    });
+    return line;
+  }
+
+  function icon(name, small = false) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', small ? 'ico ico-sm' : 'ico');
+    for (const d of ICON_PATHS[name] || ICON_PATHS.list) {
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', d);
+      svg.append(path);
+    }
+    return svg;
+  }
+
+  function iconBox(name, tone) {
+    const box = make('span', 'icon-box');
+    box.dataset.tone = tone || 'neutral';
+    box.append(icon(name));
+    return box;
+  }
+
+  function initStaticChrome() {
+    el('metrics-link').replaceChildren(
+      document.createTextNode('Raw metrics'),
+      icon('external', true)
+    );
+    el('table-head').replaceChildren(
+      ...COLUMNS.map(col => {
+        const th = make('th', col.num ? 'num' : '');
+        const wrap = make('span', 'th-label');
+        wrap.append(icon(col.icon, true), document.createTextNode(col.label));
+        th.append(wrap);
+        return th;
+      })
+    );
+    syncControlButtons();
+  }
+
+  function syncControlButtons() {
+    const rawBtn = el('toggle-raw');
+    rawBtn.setAttribute('aria-pressed', String(showRaw));
+    rawBtn.replaceChildren(
+      icon('eye', true),
+      document.createTextNode('Raw details')
+    );
+    const pauseBtn = el('pause');
+    pauseBtn.setAttribute('aria-pressed', String(paused));
+    pauseBtn.replaceChildren(
+      icon(paused ? 'play' : 'pause', true),
+      document.createTextNode(paused ? 'Resume' : 'Pause')
+    );
+    const pollChip = el('poll-state');
+    const suffix = lastUpdated ? ` · ${lastUpdated}` : '';
+    const dot = make('span', 'live-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    pollChip.replaceChildren(
+      paused ? icon('pause', true) : dot,
+      document.createTextNode(paused ? 'Paused' : 'Every 2s'),
+      make('span', 'poll-time', suffix)
+    );
+  }
+
+  function createDeltaBadge(delta) {
+    if (!delta) return null;
+    const text = String(delta.text || '').replace(/^[+-]/, m => delta.direction === 'down' ? '' : m).replace(/^-/, '');
+    const badge = make('span', 'delta', `${ARROWS[delta.direction] || ''} ${text}`.trim());
+    badge.dataset.sentiment = delta.sentiment;
+    return badge;
+  }
+
+  function createMeter(pct, tone, className = 'meter') {
+    const wrap = make('div', className);
+    const fill = make('span');
+    fill.dataset.tone = tone || 'neutral';
+    fill.style.width = `${Math.max(0, Math.min(100, pct ?? 0))}%`;
+    wrap.append(fill);
+    return wrap;
+  }
+
+  function createSegmentedBar(parts, classes) {
+    const bar = make('div', 'segments');
+    parts.forEach((pct, index) => {
+      if (pct <= 0) return;
+      const seg = make('span', classes[index]);
+      seg.style.width = `${pct}%`;
+      bar.append(seg);
+    });
+    return bar;
+  }
+
+  function createSparkline(points, summary) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'spark');
+    svg.setAttribute('viewBox', '0 0 300 64');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', summary || 'Trend');
+    const peak = Math.max(1, ...points.map(pt => pt.height_pct || 0));
+    const scale = peak > 140 ? 140 : 100;
+    points.forEach((pt, idx) => {
+      const rect = document.createElementNS(ns, 'rect');
+      const capped = Math.min(scale, pt.height_pct || 0);
+      const h = Math.max(2, (56 * capped) / scale);
+      rect.setAttribute('x', String(300 - 5 * (points.length - idx)));
+      rect.setAttribute('y', String(64 - h));
+      rect.setAttribute('width', '4');
+      rect.setAttribute('height', String(h));
+      rect.setAttribute('rx', '1');
+      rect.setAttribute('fill', TONE_VARS[pt.tone] || 'var(--mint)');
+      if ((pt.height_pct || 0) > scale) rect.setAttribute('fill', 'var(--coral)');
+      if (idx + 1 < points.length) rect.setAttribute('fill-opacity', '0.58');
+      const title = document.createElementNS(ns, 'title');
+      title.textContent = pt.tooltip;
+      rect.append(title);
+      svg.append(rect);
+    });
+    return svg;
+  }
+
+  function buildTrendCard(card) {
+    const box = make('article');
+    box.title = card.raw;
+    const head = make('div', 'row-between');
+    const left = make('div', 'card-head-left');
+    left.append(iconBox(card.icon, card.tone), make('span', 'card-title', card.title));
+    head.append(left);
+    const badge = createDeltaBadge(card.delta);
+    if (badge) head.append(badge);
+    const hero = make('div', 'hero');
+    const primary = String(card.primary || '');
+    const unit = String(card.unit_hint || '');
+    hero.append(make('b', '', unit && !primary.includes(unit) ? `${primary} ${unit}` : primary));
+    if (unit && primary.includes(unit)) hero.append(make('span', '', unit));
+    const scale = make('div', 'spark-scale');
+    scale.append(make('span', '', 'older'), make('span', '', 'newer'));
+    box.append(
+      head,
+      hero,
+      createSparkline(card.points, `${card.title}: ${card.summary || card.primary}`),
+      scale,
+      make('small', '', card.summary),
+      make('div', 'raw-line', card.raw)
+    );
+    return box;
+  }
+
+  function buildMetricRow(metric) {
+    const wrap = make('div');
+    wrap.title = metric.raw;
+    const row = make('div', 'metric-row');
+    const label = make('span', 'metric-label');
+    label.append(icon(metric.icon, true), document.createTextNode(metric.label));
+    const right = make('div', 'metric-right');
+    right.append(make('span', 'metric-val', metric.display));
+    row.append(label, right);
+    if (metric.pct !== null && metric.pct !== undefined) {
+      row.append(createMeter(metric.pct, metric.tone, 'mini-meter'));
+    }
+    if (metric.raw) row.append(make('div', 'metric-sub', metric.raw));
+    wrap.append(row, make('div', 'raw-line', metric.raw));
+    return wrap;
+  }
+
+  function buildSummaryCard(card) {
+    const box = make('article');
+    const head = make('div', 'row-between');
+    const left = make('div', 'card-head-left');
+    const heading = card.badge && String(card.badge).startsWith('GPU ')
+      ? `${card.badge}`
+      : card.title;
+    left.append(iconBox(card.icon, card.tone), make('h2', '', heading));
+    if (card.badge && String(card.badge).startsWith('GPU ')) {
+      left.append(make('span', 'card-title', String(card.title).replace(/^NVIDIA GeForce /,'')));
+    }
+    head.append(left);
+    if (card.badge && !String(card.badge).startsWith('GPU ')) head.append(make('span', 'chip', card.badge));
+    const hero = make('div', 'hero');
+    hero.title = card.primary_raw;
+    hero.append(make('b', '', card.primary_display), make('span', '', card.primary_label));
+    const bar = card.segments
+      ? createSegmentedBar(card.segments, ['seg-ok', 'seg-cancel', 'seg-err'])
+      : createMeter(card.primary_pct, card.tone);
+    bar.title = card.primary_raw;
+    box.append(head, hero, bar, make('div', 'raw-line', card.primary_raw));
+    if (card.empty_note) {
+      box.append(make('p', 'empty-note', card.empty_note));
+      return box;
+    }
+    const list = make('div', 'metric-list');
+    card.metrics.forEach(m => list.append(buildMetricRow(m)));
+    box.append(list);
+    return box;
+  }
+
+  const mobileFilter = el('mobile-filter');
+  for (const filter of FILTERS) mobileFilter.add(new Option(filter.label, filter.key));
+  mobileFilter.onchange = () => poll(1, mobileFilter.value);
+
+  function renderFilterBar({filter: activeFilter, filter_counts: counts, page, pages}) {
+    FILTERS.forEach(({label, key}, index) => {
+      const count = (counts[key] ?? 0).toLocaleString('en-US');
+      mobileFilter.options[index].text = `${label} (${count})`;
+    });
+    mobileFilter.value = activeFilter;
+    el('filters').replaceChildren(
+      ...FILTERS.map(f => {
+        const btn = make('button');
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed', String(activeFilter === f.key));
+        btn.append(
+          icon(f.icon, true),
+          document.createTextNode(f.label),
+          make('span', 'count-tag', String(counts[f.key] ?? 0))
+        );
+        btn.onclick = () => poll(1, f.key);
+        return btn;
+      })
+    );
+    const nav = (label, symbol, target) => {
+      const button = make('button');
+      button.setAttribute('aria-label', label);
+      button.append(make('span', 'page-label', label), make('span', 'page-symbol', symbol));
+      button.type = 'button';
+      button.disabled = target === page || target < 1 || target > pages;
+      button.onclick = () => poll(target, activeFilter);
+      return button;
+    };
+    el('window-options').replaceChildren(
+      nav('Newer', '«', 1), nav('Previous', '‹', page - 1),
+      make('span', '', `${page} / ${pages}`),
+      nav('Next', '›', page + 1), nav('Older', '»', pages)
+    );
+  }
+
+  function createReuseCell(req) {
+    const td = make('td');
+    td.title = req.raw.tokens;
+    const wrap = make('div', 'cell-bar');
+    const ico = make('span', 'tone-ico');
+    ico.dataset.tone = req.reuse_tone;
+    ico.append(icon(req.is_cache_hit ? 'bolt' : 'cold', true));
+    wrap.append(
+      ico,
+      createMeter(req.reuse_pct, req.reuse_tone, 'mini-meter'),
+      make('strong', '', req.reuse_display)
+    );
+    td.append(wrap, make('div', 'raw-line', req.raw.tokens));
+    return td;
+  }
+
+  function createContextCell(req) {
+    const td = make('td');
+    td.title = req.raw.tokens;
+    const wrap = make('div', 'cell-bar');
+    wrap.append(
+      createMeter(req.context_pct, 'active', 'mini-meter'),
+      make('span', '', req.context_display),
+      make('span', 'sub-hint', req.context_kind)
+    );
+    td.append(wrap);
+    return td;
+  }
+
+  function createFirstTokenCell(req) {
+    const td = make('td');
+    td.title = req.raw.timings;
+    td.append(make('span', 'ttft-val', req.first_token_display));
+    const badge = createDeltaBadge(req.first_token_delta);
+    if (badge) {
+      badge.style.marginLeft = '7px';
+      td.append(badge);
+    }
+    return td;
+  }
+
+  function createSplitCell(req) {
+    const td = make('td');
+    td.title = req.raw.timings;
+    const wrap = make('div', 'split-wrap');
+    const bar = req.has_timing
+      ? createSegmentedBar(
+          [req.queue_pct, req.prefill_pct, req.decode_pct],
+          ['seg-queue', 'seg-prefill', 'seg-decode']
+        )
+      : createMeter(0, 'neutral', 'segments');
+    wrap.append(bar, make('span', 'split-text', req.split_label));
+    td.append(wrap, make('div', 'raw-line', req.raw.timings));
+    return td;
+  }
+
+  function createGenCell(req) {
+    const td = make('td');
+    td.title = req.raw.throughput;
+    td.append(make('strong', '', req.gen_display));
+    const badge = createDeltaBadge(req.gen_delta);
+    if (badge) {
+      badge.style.marginLeft = '6px';
+      td.append(badge);
+    } else if (req.gen_sub) {
+      td.append(make('span', 'sub-hint', req.gen_sub));
+    }
+    return td;
+  }
+
+  function createOutputCell(req) {
+    const td = make('td', 'num');
+    td.title = req.raw.throughput;
+    const wrap = make('div', 'out-wrap');
+    wrap.append(make('span', 'subtitle', compactTokens(req.output_tokens_display, req.generated)));
+    const pill = make('span', 'pill');
+    if (req.has_tools) {
+      pill.dataset.tone = 'active';
+      pill.append(
+        icon('tool', true),
+        document.createTextNode(`${req.calls} tool${req.calls > 1 ? 's' : ''}`)
+      );
+    } else {
+      pill.dataset.tone = 'neutral';
+      pill.append(icon('text', true), document.createTextNode('Text'));
+    }
+    wrap.append(pill);
+    td.append(wrap);
+    const r = req.reasoning;
+    if (r) {
+      const pct = Math.round(100 * r.tokens / r.budget);
+      const line = make('div', 'subtitle', r.exhausted ? `${r.effort} · thinking limit reached`
+        : r.effort === 'off' && !r.tokens ? 'Thinking off' : `${r.effort} · ${pct}% budget thinking`);
+      if (r.exhausted) line.style.color = 'var(--coral)';
+      if (r.tokens) {
+        const bar = make('progress');
+        bar.max = r.budget;
+        bar.value = r.tokens;
+        bar.setAttribute('aria-label', 'Generation budget used for thinking');
+        line.append(bar);
+      }
+      td.append(line);
+    }
+    return td;
+  }
+
+  const requestDateTime = new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'long'
+  });
+
+  function createQueuedTime(seconds) {
+    if (!Number.isSafeInteger(seconds) || seconds <= 0) return 'Not recorded';
+    const date = new Date(seconds * 1000);
+    if (!Number.isFinite(date.getTime())) return 'Not recorded';
+    const time = make('time', '', requestDateTime.format(date));
+    time.dateTime = date.toISOString();
+    return time;
+  }
+
+  function createConversationLink(id) {
+    const link = make('a', 'inline-icon conversation-link', 'Open conversation');
+    const url = new URL('https://mobilecode.efficientitpros.com/');
+    url.searchParams.set('c', id);
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.append(icon('external', true));
+    return link;
+  }
+
+  function createDetailRow(req) {
+    const tr = make('tr', 'detail-row');
+    const td = make('td');
+    td.colSpan = 8;
+    const grid = make('div', 'detail-grid');
+    for (const [icoName, label, value] of [
+      ['timer', 'Queued', createQueuedTime(req.queued_at_s)],
+      ['layers', 'Tokens', req.raw.tokens],
+      ['timer', 'Timings', req.raw.timings],
+      ['gauge', 'Throughput', req.raw.throughput]
+    ]) {
+      const item = make('span', 'inline-icon');
+      item.append(icon(icoName, true), make('strong', '', `${label}:`), value);
+      grid.append(item);
+    }
+    const r = req.reasoning;
+    if (r) {
+      const answer = r.first_answer_ms == null ? '—' : `${r.first_answer_ms.toLocaleString('en-US')} ms`;
+      grid.append(make('span', 'reasoning', `Thinking (${r.effort}): ${r.tokens.toLocaleString('en-US')} of ${r.budget.toLocaleString('en-US')} budget tokens · ${r.thinking_ms.toLocaleString('en-US')} ms · ${r.output_tokens.toLocaleString('en-US')} non-thinking tokens · First answer or tool call: ${answer}`));
+    }
+    td.append(grid);
+    if (req.conversation_id) td.append(createConversationLink(req.conversation_id));
+    tr.append(td);
+    return tr;
+  }
+
+  function requestGroupKey(req) {
+    return req.conversation_id || `#${req.id}`;
+  }
+
+  function groupRequests(requests) {
+    const groups = [];
+    const index = new Map();
+    for (const req of requests) {
+      const key = requestGroupKey(req);
+      let group = index.get(key);
+      if (!group) {
+        group = {key, conversation_id: req.conversation_id || null, requests: []};
+        index.set(key, group);
+        groups.push(group);
+      }
+      group.requests.push(req);
+    }
+    return groups;
+  }
+
+  function createRequestIdCell(req, open, numericOnly = false) {
+    const cell = make('td');
+    const chev = make('span', 'chev');
+    chev.append(icon(open ? 'chevron-down' : 'chevron-right', true));
+    cell.append(chev);
+    const id = numericOnly ? null : req.conversation_id;
+    if (!id) {
+      cell.append(make('strong', '', `#${req.id}`));
+      return cell;
+    }
+    const chars = Array.from(id);
+    const label = chars.length > 13 ? `${chars.slice(0, 8).join('')}…${chars.slice(-4).join('')}` : id;
+    const identifier = make('span', 'id-label', label);
+    identifier.title = `${id} (request #${req.id})`;
+    const copy = make('button', 'copy-id');
+    copy.type = 'button';
+    copy.title = 'Copy conversation ID';
+    copy.setAttribute('aria-label', 'Copy conversation ID');
+    copy.append(icon('copy', true));
+    copy.onclick = async e => {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(id);
+        copy.replaceChildren(icon('ok', true));
+        copy.setAttribute('aria-label', 'Copied');
+      } catch {
+        window.prompt('Clipboard unavailable. Copy conversation ID:', id);
+      }
+    };
+    const wrap = make('span', 'req-id');
+    wrap.append(identifier, copy);
+    cell.append(wrap);
+    return cell;
+  }
+
+  function createRequestRows(req, member = false) {
+    const open = expandedIds.has(req.id);
+    const tr = make('tr', member ? 'req-row group-member' : 'req-row');
+    tr.tabIndex = 0;
+    tr.setAttribute('aria-expanded', String(open));
+    const toggle = () => {
+      if (expandedIds.has(req.id)) expandedIds.delete(req.id);
+      else expandedIds.add(req.id);
+      if (latestSnapshot) render(latestSnapshot);
+    };
+    tr.onclick = toggle;
+    tr.onkeydown = e => {
+      if (e.target !== tr) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggle();
+      }
+    };
+    const statusTd = make('td');
+    const pill = make('span', 'pill');
+    pill.dataset.tone = req.outcome.tone;
+    pill.append(icon(req.outcome.icon, true), document.createTextNode(req.outcome.label));
+    statusTd.append(pill);
+    const idCell = createRequestIdCell(req, open, member);
+    if (member) {
+      idCell.append(createGlanceLine('member-glance', [
+        `${req.reuse_display} reuse`,
+        `${formatAvgTps(req.prefill_tps)} prefill`,
+        `${formatAvgTps(req.decode_tps)} decode`,
+        `${req.first_token_display} first`,
+        req.output_tokens_display
+      ]));
+    }
+    tr.append(
+      idCell,
+      statusTd,
+      createReuseCell(req),
+      createContextCell(req),
+      createFirstTokenCell(req),
+      createSplitCell(req),
+      createGenCell(req),
+      createOutputCell(req)
+    );
+    Array.from(tr.cells).forEach((cell, index) => {
+      if (index >= 2) cell.dataset.label = COLUMNS[index].label;
+    });
+    return open ? [tr, createDetailRow(req)] : [tr];
+  }
+
+  function average(values) {
+    const nums = values.filter(value => Number.isFinite(value));
+    if (!nums.length) return null;
+    return nums.reduce((sum, value) => sum + value, 0) / nums.length;
+  }
+
+  function formatAvgMs(ms) {
+    if (!Number.isFinite(ms)) return '—';
+    if (ms <= 0) return '0 ms';
+    if (ms < 1) return '<1 ms';
+    if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+    return `${Math.round(ms)} ms`;
+  }
+
+  function formatAvgTps(tps) {
+    if (!Number.isFinite(tps)) return '—';
+    return `${Math.round(tps).toLocaleString('en-US')} tok/s`;
+  }
+
+  function formatAvgPct(pct) {
+    if (!Number.isFinite(pct)) return '—';
+    return `${pct.toFixed(1)}%`;
+  }
+
+  function compactCount(value) {
+    if (!Number.isFinite(value)) return '—';
+    if (Math.abs(value) >= 100000) return `${(value / 1000).toFixed(1)}k tok`;
+    return `${value.toLocaleString('en-US')} tok`;
+  }
+
+  function compactTokens(display, generated) {
+    if (Number.isFinite(generated)) return compactCount(generated);
+    return display;
+  }
+
+  function summarizeGroup(group) {
+    const requests = group.requests;
+    const reuse = average(requests.map(req => req.reuse_pct));
+    const context = average(requests.map(req => req.context_pct));
+    const first = average(requests.map(req => req.first_token_ms));
+    const prefill = average(requests.map(req => req.prefill_tps));
+    const decode = average(requests.map(req => req.decode_tps));
+    const queue = average(requests.map(req => req.queue_pct)) ?? 0;
+    const prefillShare = average(requests.map(req => req.prefill_pct)) ?? 0;
+    const decodeShare = average(requests.map(req => req.decode_pct)) ?? 0;
+    const generated = requests.reduce((sum, req) => sum + (req.generated || 0), 0);
+    return {
+      reuse,
+      context,
+      first,
+      prefill,
+      decode,
+      queue,
+      prefillShare,
+      decodeShare,
+      generated,
+      hasTiming: requests.some(req => req.has_timing),
+      contextKind: requests[0].context_kind,
+      parts: [
+        `Avg prefill ${formatAvgTps(prefill)}`,
+        `Avg decode ${formatAvgTps(decode)}`,
+        `Avg first token ${formatAvgMs(first)}`
+      ]
+    };
+  }
+
+  function createAvgCell(value, detail) {
+    const td = make('td');
+    const wrap = make('div', 'cell-bar');
+    wrap.append(make('span', 'avg-label', 'Avg'), make('strong', '', value));
+    if (detail) wrap.append(make('span', 'sub-hint', detail));
+    td.append(wrap);
+    return td;
+  }
+
+  function createGroupSummaryCells(summary) {
+    const reuse = createAvgCell(formatAvgPct(summary.reuse));
+    const context = createAvgCell(formatAvgPct(summary.context), summary.contextKind);
+    const first = createAvgCell(formatAvgMs(summary.first));
+    const split = make('td');
+    const splitWrap = make('div', 'split-wrap');
+    const bar = summary.hasTiming
+      ? createSegmentedBar(
+          [summary.queue, summary.prefillShare, summary.decodeShare],
+          ['seg-queue', 'seg-prefill', 'seg-decode']
+        )
+      : createMeter(0, 'neutral', 'segments');
+    splitWrap.append(bar, make('span', 'split-text', formatAvgTps(summary.prefill)));
+    split.append(splitWrap);
+    const gen = make('td');
+    gen.append(make('span', 'avg-label', 'Avg'), make('strong', '', formatAvgTps(summary.decode)));
+    const output = make('td', 'num');
+    output.append(make('strong', '', compactCount(summary.generated)));
+    output.title = `${summary.generated.toLocaleString('en-US')} tok total`;
+    output.append(make('span', 'sub-hint', 'total'));
+    return [reuse, context, first, split, gen, output];
+  }
+
+  function createGroupStatusCell(group) {
+    const statusTd = make('td');
+    const issues = group.requests.filter(req => req.is_issue).length;
+    const pill = make('span', 'pill');
+    if (issues) {
+      pill.dataset.tone = 'warning';
+      pill.append(icon('warning', true), document.createTextNode(`${issues} issue${issues > 1 ? 's' : ''}`));
+    } else {
+      const outcome = group.requests[0].outcome;
+      pill.dataset.tone = outcome.tone;
+      pill.append(icon(outcome.icon, true), document.createTextNode(outcome.label));
+    }
+    statusTd.append(pill);
+    return statusTd;
+  }
+
+  function createGroupRow(group, open) {
+    const latest = group.requests[0];
+    const tr = make('tr', 'group-row');
+    tr.tabIndex = 0;
+    tr.setAttribute('aria-expanded', String(open));
+    tr.dataset.group = group.key;
+    tr.setAttribute('aria-label', `${group.key}, ${group.requests.length} requests, averages`);
+    const toggle = () => {
+      if (expandedGroups.has(group.key)) expandedGroups.delete(group.key);
+      else expandedGroups.add(group.key);
+      if (latestSnapshot) render(latestSnapshot);
+    };
+    tr.onclick = toggle;
+    tr.onkeydown = e => {
+      if (e.target !== tr) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggle();
+      }
+    };
+    const summary = summarizeGroup(group);
+    const idCell = createRequestIdCell(latest, open);
+    const count = group.requests.length;
+    idCell.append(make('span', 'group-count', `${count} request${count > 1 ? 's' : ''}`));
+    if (open) idCell.append(createGlanceLine('group-summary', summary.parts));
+    tr.append(idCell, createGroupStatusCell(group), ...createGroupSummaryCells(summary));
+    const labels = ['Avg cache reuse', 'Avg context', 'Avg first token', 'Avg prefill', 'Avg decode', 'Total output'];
+    Array.from(tr.cells).forEach((cell, index) => {
+      if (index >= 2) cell.dataset.label = labels[index - 2];
+    });
+    return tr;
+  }
+
+  function createGroupRows(group, historyById) {
+    if (group.requests.length === 1) {
+      const req = group.requests[0];
+      const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
+      return createRequestRows({...req, reasoning, queued_at_s});
+    }
+    const open = expandedGroups.has(group.key);
+    const rows = [createGroupRow(group, open)];
+    if (!open) return rows;
+    for (const req of group.requests) {
+      const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
+      rows.push(...createRequestRows({...req, reasoning, queued_at_s}, true));
+    }
+    return rows;
+  }
+
+  function createPendingRow(id) {
+    const tr = make('tr', 'pending-row');
+    const idTd = make('td');
+    idTd.append(make('strong', '', `#${id}`));
+    const statusTd = make('td');
+    const pill = make('span', 'pill', 'Generating');
+    pill.dataset.tone = 'active';
+    statusTd.append(pill);
+    tr.append(idTd, statusTd);
+    for (let i = 2; i < COLUMNS.length; i++) {
+      const td = make('td');
+      td.dataset.label = COLUMNS[i].label;
+      const placeholder = make('span', 'pending-placeholder');
+      placeholder.setAttribute('aria-hidden', 'true');
+      td.append(placeholder);
+      tr.append(td);
+    }
+    return tr;
+  }
+
+  function renderBanner(banner) {
+    const pill = el('status');
+    if (paused) {
+      pill.dataset.tone = 'neutral';
+      pill.replaceChildren(icon('pause', true), document.createTextNode('Paused'));
+      return;
+    }
+    pill.dataset.tone = banner.tone;
+    pill.replaceChildren(icon(banner.icon, true), document.createTextNode(banner.label));
+  }
+
+  function renderRequestsEntry(view) {
+    const counts = view.filter_counts;
+    el('requests-count').toggleAttribute('data-issues', counts.issues > 0);
+    el('requests-count').textContent = counts.all === 0
+      ? ''
+      : counts.issues > 0
+        ? `${counts.issues.toLocaleString('en-US')} issues`
+        : counts.all.toLocaleString('en-US');
+  }
+
+  function renderRequests(view) {
+    renderFilterBar(view);
+    const {filter: activeFilter, requests: visible, filter_counts: counts} = view;
+    const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
+    const start = (view.page - 1) * view.page_size;
+    const historyById = new Map(latestSnapshot.history.map(row => [row.id, row]));
+    const groups = groupRequests(visible);
+    const groupCount = Number.isInteger(view.group_count) ? view.group_count : groups.length;
+    const activeId = latestSnapshot.queue.active;
+    const pending = activeFilter === 'all' && view.page === 1 && activeId != null
+      && !visible.some(req => req.id === activeId);
+    el('rows').replaceChildren(
+      ...(pending ? [createPendingRow(activeId)] : []),
+      ...groups.flatMap(group => createGroupRows(group, historyById))
+    );
+    el('filter-status').textContent = counts.all === 0
+      ? 'Waiting for first completed request'
+      : `${groups.length ? `${start + 1}–${start + groups.length}` : 0} of ${groupCount.toLocaleString('en-US')} groups · ${counts[activeFilter].toLocaleString('en-US')} requests`;
+    const empty = el('empty');
+    empty.hidden = pending || visible.length > 0;
+    if (!empty.hidden) {
+      empty.replaceChildren(
+        icon('inbox'),
+        document.createTextNode(
+          counts.all === 0
+            ? 'Waiting for completed requests'
+            : `No requests match "${active.label}"`
+        )
+      );
+      if (counts.all > 0 && activeFilter !== 'all') {
+        const reset = make('button', '', 'Show all');
+        reset.type = 'button';
+        reset.onclick = () => poll(1, 'all');
+        empty.append(reset);
+      }
+    }
+  }
+
+  function selectView(cache) {
+    el('overview-panel').hidden = cache;
+    el('cache-panel').hidden = !cache;
+    el('overview-tab').setAttribute('aria-pressed', String(!cache));
+    el('cache-tab').setAttribute('aria-pressed', String(cache));
+    el('health-subtitle').hidden = !cache;
+    el('health-subtitle').hidden = true;
+    if (cache && latestSnapshot) renderAnchors(latestSnapshot.anchors);
+  }
+  el('overview-tab').onclick = () => selectView(false);
+  el('cache-tab').onclick = () => selectView(true);
+
+  function renderLearning(data) {
+    const recent = data.recent;
+    const rate = rows => 100 * rows.reduce((n, r) => n + r[1], 0) / rows.reduce((n, r) => n + r[0], 0);
+    const latest = rate(recent.slice(-10));
+    const hero = make('div', 'hero');
+    hero.append(make('b', '', `${latest.toFixed(1)}%`), make('span', '', `last ${Math.min(10, recent.length)} prefills`));
+    if (recent.length >= 20) {
+      const delta = latest - rate(recent.slice(-20, -10));
+      hero.append(make('span', 'chip', `${delta > 0 ? '+' : ''}${delta.toFixed(1)} pp vs prior 10`));
+    }
+    const counts = new Map();
+    const points = recent.map(([input, recovered, fork]) => {
+      if (fork) counts.set(fork, (counts.get(fork) || 0) + 1);
+      return {height_pct: 100 * recovered / input, tone: recovered ? 'healthy' : 'neutral',
+        tooltip: `${recovered.toLocaleString('en-US')} of ${input.toLocaleString('en-US')} uncached tokens`};
+    });
+    const empty = points.filter(pt => !pt.height_pct).length;
+    el('recovery').replaceChildren(hero, createSparkline(points, 'Adaptive recovery trend'),
+      make('small', '', `Recovery per prefill · oldest to newest · ${recent.length} samples${empty ? ` · ${empty} with no recovery` : ''}`));
+    const forks = [...counts].sort((a,b) => b[1] - a[1]).slice(0, 5).map(([depth, count]) => {
+      const row = make('div');
+      const pct = 100 * count / recent.length;
+      const label = make('div', 'row-between');
+      label.append(make('strong', '', `${depth.toLocaleString('en-US')} tokens`), make('small', '', `${count} of ${recent.length} · ${pct.toFixed(0)}%`));
+      row.append(label, createMeter(pct, 'active'));
+      return row;
+    });
+    el('forks').replaceChildren(...(forks.length ? forks : [make('small', '', 'No full-block divergence observed yet.')]));
+    const tiles = make('div', 'stat-tiles');
+    for (const [label, value] of [['Prefills matched', data.armed], ['Captures', data.captures], ['Recoveries', data.adaptive.hits], ['Expirations', data.expired]]) {
+      const tile = make('div', 'stat-tile');
+      tile.append(make('small', '', label), make('strong', '', Number(value).toLocaleString('en-US')));
+      tiles.append(tile);
+    }
+    el('lifecycle').replaceChildren(tiles);
+    const now = Date.now() / 1000;
+    const active = data.inventory.filter(c => c.expires > now);
+    el('inventory-label').textContent = `${active.length} active checkpoints · most recently used first`;
+    el('inventory-rows').replaceChildren(...active.map(c => {
+      const row = make('tr');
+      const minutes = Math.ceil((c.expires - now) / 60);
+      row.append(make('td', '', c.depth.toLocaleString('en-US')), make('td', '', c.recovered.toLocaleString('en-US')),
+        make('td', '', `${Math.floor(minutes / 60)}h ${minutes % 60}m`));
+      return row;
+    }));
+  }
+
+  function renderAnchors(data) {
+    el('cache-empty').hidden = Boolean(data);
+    el('cache-content').hidden = !data;
+    el('anchors').hidden = !data;
+    if (!data) return;
+    el('activity').hidden = !data.samples;
+    el('learning').style.display = data.samples ? '' : 'none';
+    el('anchor-samples').textContent = `${data.samples.toLocaleString('en-US')} completed prefills total`;
+    if (!data.uncached) {
+      el('policies').replaceChildren(make('small', '', 'Waiting for a completed prefill.'));
+      return;
+    }
+    renderLearning(data);
+    const policies = [
+      ['Adaptive anchors', data.adaptive],
+      ['Fixed · every 2,048 tokens', data.fixed],
+      ['Terminal LRU', data.terminal]
+    ];
+    const best = Math.max(...policies.map(([, p]) => p.recovered));
+    el('policies').replaceChildren(...policies.map(([name, p]) => {
+      const pct = 100 * p.recovered / data.uncached;
+      const column = make('div', 'policy-col');
+      const heading = make('div', 'policy-head');
+      heading.append(make('strong', '', name));
+      const top = best > 0 && p.recovered === best && policies.some(([, other]) => other.recovered < best);
+      column.dataset.best = String(top);
+      if (top) heading.append(make('span', 'chip', 'Best'));
+      const hero = make('div', 'hero');
+      hero.append(make('b', '', `${pct.toFixed(1)}%`), make('span', '', 'recoverable'));
+      const raw = `${p.recovered.toLocaleString('en-US')} of ${data.uncached.toLocaleString('en-US')} uncached tokens · ${p.hits.toLocaleString('en-US')} hits · ${p.written.toLocaleString('en-US')} token-equivalents written`;
+      column.title = raw;
+      const helped = `${(100 * p.hits / data.samples).toFixed(1)}%`;
+      const writes = p.written ? `${(p.written / data.uncached).toFixed(2)}×` : '—';
+      const ratio = p.written ? (p.recovered / p.written) : null;
+      const efficiency = ratio == null ? '—' : (ratio < 0.01 ? '<0.01×' : `${ratio.toFixed(ratio < 1 ? 3 : 2)}×`);
+      const stats = make('div', 'policy-stats');
+      for (const [label, value] of [['Prefills helped', helped], ['Write volume', writes], ['Recovery / write', efficiency]]) {
+        const cell = make('div');
+        cell.append(make('small', '', label), make('strong', '', value));
+        stats.append(cell);
+      }
+      column.append(heading, hero, createMeter(pct, top ? 'healthy' : 'active'), stats, make('div', 'raw-line', raw));
+      return column;
+    }));
+  }
+
+  function renderEngine(engine) {
+    const chip = el('engine-chip');
+    chip.hidden = !engine;
+    if (!engine) return;
+    const commit = engine.release?.commit;
+    const id = commit || engine.sha256;
+    chip.replaceChildren(commit ? 'Engine' : 'SHA-256', make('code', '', id.slice(0, 12)));
+    chip.title = `${commit ? `Commit ${commit}\n` : ''}Worker SHA-256 ${engine.sha256}`;
+    if (engine.release) {
+      const utc = new Date(engine.release.deployed_at_s * 1000).toISOString();
+      const date = make('time', '', `· ${utc.slice(0, 10)} UTC`);
+      date.dateTime = utc;
+      chip.title += `\nDeployed ${utc}`;
+      chip.append(date);
+    }
+  }
+
+  function render(snapshot) {
+    latestSnapshot = snapshot;
+    const { model, view } = snapshot;
+    el('model-chip').replaceChildren(icon('model', true), document.createTextNode(model));
+    renderEngine(snapshot.engine);
+    const ctxChip = el('ctx-chip');
+    ctxChip.hidden = !view.context_label;
+    if (view.context_label) {
+      ctxChip.replaceChildren(icon('memory', true), document.createTextNode(view.context_label));
+    }
+    renderBanner(view.banner);
+    syncControlButtons();
+    renderRequestsEntry(view);
+    if (requestsPage) return renderRequests(view);
+    el('trends').replaceChildren(...view.trends.map(buildTrendCard));
+    const cards = view.gpus?.length ? view.gpus : [view.gpu];
+    const summaries = el('summaries');
+    summaries.classList.toggle('dual', cards.length === 2);
+    summaries.replaceChildren(...[...cards, view.queue, view.cache, view.service].map(buildSummaryCard));
+    if (!el('cache-panel').hidden) renderAnchors(snapshot.anchors);
+  }
+
+  async function poll(page = latestSnapshot?.view.page ?? 1, filter = latestSnapshot?.view.filter ?? 'all') {
+    clearTimeout(timer);
+    const id = ++requestId;
+    if (page !== latestSnapshot?.view.page || filter !== latestSnapshot?.view.filter) {
+      el('filter-status').textContent = 'Loading requests...';
+    }
+    try {
+      const res = await fetch(`/dashboard/data?${new URLSearchParams({page, filter})}`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(6000)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const snapshot = await res.json();
+      if (id !== requestId) return;
+      lastUpdated = new Date().toLocaleTimeString();
+      render(snapshot);
+    } catch (err) {
+      if (id !== requestId) return;
+      mobileFilter.value = latestSnapshot?.view.filter ?? 'all';
+      el('filter-status').textContent = 'Could not refresh requests';
+      const pill = el('status');
+      pill.dataset.tone = 'warning';
+      pill.replaceChildren(
+        icon('warning', true),
+        document.createTextNode(`Disconnected · ${err.message}`)
+      );
+    } finally {
+      if (id === requestId && !paused) timer = setTimeout(poll, 2000);
+    }
+  }
+
+  el('toggle-raw').onclick = () => {
+    showRaw = !showRaw;
+    document.body.dataset.showRaw = String(showRaw);
+    syncControlButtons();
+  };
+
+  el('pause').onclick = () => {
+    paused = !paused;
+    requestId++;
+    clearTimeout(timer);
+    syncControlButtons();
+    if (paused && latestSnapshot) renderBanner(latestSnapshot.view.banner);
+    else if (paused) {
+      el('status').dataset.tone = 'neutral';
+      el('status').replaceChildren(icon('pause', true), document.createTextNode('Paused'));
+    } else poll();
+  };
+
+  initStaticChrome();
+  poll();
+})();
+</script>
+</body>
+</html>

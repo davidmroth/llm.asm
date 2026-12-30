@@ -919,7 +919,8 @@ RNGB_OUT:
     mul.rn.f32 %bias, %bias, 0fC1000000;
     mad.wide.u32 %addr, %index, 8, %xm;
     @%leader st.global.v2.f32 [%addr], {%sx, %bias};
-    bra RNGB_NEXT;
+    // Keep the gated FP32 row as well. Serial-dense verify re-quantizes it
+    // with the decode Q8 layout, which is not the packed block-major layout.
 RNGB_FP32:
     add.u64 %addr, %pout, %off;
     st.global.f32 [%addr], %val;

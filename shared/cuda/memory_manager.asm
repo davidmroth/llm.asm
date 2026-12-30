@@ -39,6 +39,10 @@ extern cuda_stream_sync
 extern cuda_free_bytes
 extern cuda_sync
 extern expert_cache_release
+extern expertCache_bind
+extern expertCache_arm
+extern expertCache_save
+extern expertCache_drop_live
 extern prefill_chunk_limit_for
 extern engine_capture_graphs
 extern g_expert_cache_slots
@@ -402,6 +406,9 @@ qwen4_init:
     call    sys_fstat
     mov     rax, [rel g_statbuf + STAT_ST_SIZE]
     mov     [rel g_model_size], rax
+    mov     rdi, r12
+    call    expertCache_bind
+    mov     rax, [rel g_model_size]
 
     mov     rdi, rax
     mov     rsi, rbx
@@ -702,11 +709,9 @@ qwen4_init:
 %endmacro
 
 %macro ZERO_STATE 0
-%ifdef ENGINE_WORKER
     mov     [rel reset_table + reset_count * 16], rdi
     mov     [rel reset_table + reset_count * 16 + 8], rsi
     %assign reset_count reset_count + 1
-%endif
     call    cuda_memset_zero
 %endmacro
 
@@ -990,6 +995,7 @@ qwen4_init:
     extern engine_init_peer
     call    engine_init_peer
 %endif
+    call    expertCache_arm
     call    engine_capture_graphs
 
     add     rsp, 24
@@ -1444,6 +1450,8 @@ engine_fit_prefill_chunk:
 prefill_runtime_release:
     push    rbx
     call    cuda_sync
+    call    expertCache_save
+    call    expertCache_drop_live
     call    expert_cache_release
 %ifdef MODEL_DUAL_GPU
     cmp     byte [rel g_dual_gpu], 0
@@ -1562,7 +1570,7 @@ init_peer_prefill:
     ; Q4 keeps KV and recurrent state on GPU 0. Only the Q2 resident path
     ; splits those buffers. Splitting them on Q4 changes the token.
     cmp     qword [rel g_q2_path], 0
-    je      .scratch
+    je      .q4_decode
     ; Bias peer pointers so kernels retain their global layer ordinals.
 %macro PEER_KV 2
     imul    rbx, [rel %2], 6
@@ -1589,6 +1597,13 @@ init_peer_prefill:
     mov     [rel peer_ssm], rax
     call    cuda_memset_zero
     lea     rbx, [rel peer_decode]
+    jmp     .decode_buffer
+.q4_decode:
+    ; Prefill can resize between requests. Decode buffers live for the
+    ; entire context; after allocation the size table holds device pointers.
+    cmp     byte [rel q4_decode_ready], 0
+    jne     .scratch
+    lea     rbx, [rel peer_decode + g_d_hnorm - g_d_h]
 .decode_buffer:
     mov     rdi, [rbx]
     test    rdi, rdi
@@ -1603,6 +1618,7 @@ init_peer_prefill:
     lea     rax, [rel peer_decode + g_d_ple_emb - g_d_h]
     cmp     rbx, rax
     jb      .decode_buffer
+    mov     byte [rel q4_decode_ready], 1
 .scratch:
 %endif
     mov     rdi, [rel pf_alloc_bytes]
@@ -1651,7 +1667,12 @@ swap_peer_prefill:
     mov     [rel g_d_slab], rax
     mov     [rel peer_slab], rdx
     cmp     qword [rel g_q2_path], 0
-    je      .scratch
+    jne     .resident
+    sub     rsp, 8
+    call    swap_q4_decode_scratch
+    add     rsp, 8
+    jmp     .scratch
+.resident:
     SWAP_DEVICE_BLOCK g_d_kq_caches, g_lin_cstate_stride, peer_kv
     SWAP_DEVICE_BLOCK g_d_h, g_d_ple_emb, peer_decode
     SWAP_DEVICE_BLOCK g_d_lin_ssm, g_d_lin_ssm + 8, peer_ssm
@@ -1664,6 +1685,16 @@ swap_peer_prefill:
     SWAP_DEVICE_BLOCK pf_scratch_begin, pf_alias_end, peer_pf
     ret
 %ifdef MODEL_Q2_GGUF
+section .bss
+q4_decode_ready: resb 1
+section .text.q4_decode_scratch progbits alloc exec nowrite
+global swap_q4_decode_scratch
+swap_q4_decode_scratch:
+    ; Only intermediate vectors belong to the executing GPU. The residual
+    ; crosses the layer boundary in-place, with no second copy of model state.
+    SWAP_DEVICE_BLOCK g_d_hnorm, g_d_ple_emb, peer_decode + g_d_hnorm - g_d_h
+    ret
+section .text
 global peer_prefill_input
 peer_prefill_input:
     sub     rsp, 8
@@ -1830,10 +1861,10 @@ prefill_zero_recurrent:
 
 section .text
 ; ----------------------------------------------------------------------------
-%ifdef ENGINE_WORKER
 section .bss
 alignb 8
 reset_table:    resq reset_count * 2
+%ifdef ENGINE_WORKER
 prefix_table:   resq prefix_count * 3
 prefix_history: resq 2
 
@@ -1872,7 +1903,9 @@ sync_peer_ssm:
 .done:
     ret
 %endif
+%endif
 
+%ifdef ENGINE_WORKER
 global engine_prefix
 global qwen4_prefix
 ; edi=0 saves, edi=1 restores. KV and completed index groups are
@@ -2014,6 +2047,8 @@ qwen4_snapshot:
     pop     rbx
     ret
 
+%endif ; ENGINE_WORKER
+section .text
 global engine_reset
 global qwen4_reset
 engine_reset:
@@ -2035,12 +2070,13 @@ qwen4_reset:
     lea     rax, [rel reset_table + reset_count * 16]
     cmp     rbx, rax
     jb      .clear
+%ifdef ENGINE_WORKER
 %ifdef MODEL_Q2_GGUF
     mov     edi, 1
     call    sync_peer_ssm
+%endif
 %endif
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
     pop     rbx
     ret
-%endif

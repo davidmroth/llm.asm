@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+ROOT="${DASHBOARD_ROOT:-$HOME/.local/llm-dashboard}"
+cd "$ROOT"
+export BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
+export PORT="${PORT:-8081}"
+export UPSTREAM="${UPSTREAM:-http://127.0.0.1:8080}"
+export ASSET_DIR="${ASSET_DIR:-$ROOT/public}"
+export GPU_COUNT="${GPU_COUNT:-2}"
+export DASHBOARD_DB="${DASHBOARD_DB:-$ROOT/dashboard.sqlite}"
+if [ -z "${API_KEY:-}" ] && [ -f "$HOME/.local/llm-api/api.key" ]; then
+  export API_KEY_FILE="$HOME/.local/llm-api/api.key"
+fi
+BIN="${DASHBOARD_BIN:-$ROOT/llm-dashboard}"
+echo $$ > "${DASHBOARD_PID_FILE:-$HOME/.local/llm-dashboard/dashboard.pid}"
+exec "$BIN"

@@ -3,6 +3,112 @@
 ; Included inside shared/cuda/engine.asm (.text section).
 ; ============================================================================
 
+; r12 = layer descriptor, ebp = layer index, r13 = device slots, edi = count.
+; Serial and paired launches use the same kernels and installed-card scratch.
+run_routed_experts:
+    push    r14
+    mov     r14d, edi
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_stream]
+    mov     esi, MoeCard.math_ns
+    call    moe_gpu_start
+%endif
+    call    decode_gate_up
+    mov     rdi, [rel g_d_moe_act]
+    mov     rsi, [rel g_d_moe_xq]
+    mov     rdx, [rel g_d_moe_xmeta]
+    mov     ecx, r14d
+    imul    ecx, [rel g_cfg_moe_inter]
+    shr     ecx, 5
+    call    run_quant_q8
+    call    decode_weighted_down
+%ifdef MOE_ACCOUNT
+    mov     rdi, [rel g_stream]
+    call    moe_gpu_end
+%endif
+    pop     r14
+    ret
+
+decode_gate_up:
+    sub     rsp, 8
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .standard
+    mov     edi, ebp
+    call    q2_layer_base
+    xor     ecx, ecx            ; null scale plane selects inline Q2 blocks
+    jmp     .pointers
+.standard:
+%endif
+    mov     rdi, r12
+    call    expert_cache_gate_up_ptrs
+.pointers:
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rcx
+    mov     rax, [rel g_d_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     [rel g_kargs + 32], r13
+    mov     rax, [rel g_d_moe_act]
+    mov     [rel g_kargs + 40], rax
+    mov     eax, [rel g_cfg_moe_inter]
+    mov     [rel g_kargs + 48], eax
+    mov     ecx, [rel g_cfg_hidden]
+    shr     ecx, 5
+    mov     [rel g_kargs + 56], ecx
+    mov     rdi, [rel fn_moe_gu]
+    lea     esi, [eax + 3]
+    shr     esi, 2
+    mov     edx, r14d
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 8
+    add     rsp, 8
+    jmp     dispatch_kernel
+
+decode_weighted_down:
+    sub     rsp, 8
+%ifdef MODEL_Q2_GGUF
+    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
+    jne     .standard
+    mov     edi, ebp
+    call    q2_layer_base
+    add     rax, 2 * Q2_PLANE_BYTES
+    xor     ecx, ecx
+    jmp     .pointers
+.standard:
+%endif
+    mov     rdi, r12
+    call    expert_cache_down_ptrs
+.pointers:
+    mov     [rel g_kargs + 0], rax
+    mov     [rel g_kargs + 8], rcx
+    mov     rax, [rel g_d_moe_xq]
+    mov     [rel g_kargs + 16], rax
+    mov     rax, [rel g_d_moe_xmeta]
+    mov     [rel g_kargs + 24], rax
+    mov     [rel g_kargs + 32], r13
+    mov     rax, [rel g_d_exp_w]
+    mov     [rel g_kargs + 40], rax
+    mov     rax, [rel g_d_y]
+    mov     [rel g_kargs + 48], rax
+    mov     [rel g_kargs + 56], r14d
+    mov     eax, [rel g_cfg_hidden]
+    mov     [rel g_kargs + 64], eax
+    mov     ecx, [rel g_cfg_moe_inter]
+    shr     ecx, 5
+    mov     [rel g_kargs + 72], ecx
+    mov     rdi, [rel fn_moe_down]
+    lea     esi, [eax + 3]
+    shr     esi, 2
+    mov     edx, 1
+    mov     ecx, 32
+    mov     r8d, 4
+    mov     r9d, 10
+    add     rsp, 8
+    jmp     dispatch_kernel
+
 ; ----------------------------------------------------------------------------
 ; void record_forward_pass(uint32 with_lm_head)
 ; Records all hybrid MoE layers (and optional final_hc + lm_head + argmax)
@@ -25,6 +131,10 @@ peer_copy_label: db "decode residual transfer", 0
 %endif
 record_forward_pass:
 record_qwen4_pass:
+%ifdef EXPERT_LOOKAHEAD
+    xor     esi, esi
+record_exact_pass:               ; rsi = stack-owned row bindings, no head
+%endif
     push    rbx
     push    rbp
     push    r12
@@ -33,6 +143,11 @@ record_qwen4_pass:
     push    r15
     sub     rsp, 40
     mov     [rsp + 0], edi      ; with_lm_head
+%ifdef EXPERT_LOOKAHEAD
+    mov     [rsp + 24], rsi
+%endif
+    extern expert_ram_begin_decode
+    call    expert_ram_begin_decode
     mov     qword [rsp + 8], 0  ; lin_idx
     mov     qword [rsp + 16], 0 ; full_idx
 
@@ -67,7 +182,25 @@ record_qwen4_pass:
     imul    rax, LD_SIZE
     add     rax, [rel g_layer_descs]
     mov     r12, rax
+    ; Start RAM readahead for this layer's likely experts while attention runs.
+    extern expert_ram_prefetch_layer
+    mov     rdi, r12
+    mov     esi, ebp
+    call    expert_ram_prefetch_layer
 
+%ifdef EXPERT_LOOKAHEAD
+    mov     dword [rsp + 4], 0
+.row:
+    mov     rdi, [rsp + 24]
+    test    rdi, rdi
+    jz      .bound
+    mov     esi, [rsp + 4]
+    call    exact_bind_row
+    mov     eax, [rel g_pf_start_pos]
+    add     eax, [rsp + 4]
+    mov     [rel g_pos_host], eax
+.bound:
+%endif
     ; --- 3a. PLE Layer (only on ple_layer_idx) ---
     cmp     dword [r12 + LD_HAS_PLE], 0
     je      .do_attn_hc
@@ -201,6 +334,7 @@ record_qwen4_pass:
 
    TAIL_SLAB add
 .do_attn_hc:
+    TRACE_LAYER serial, 'I', g_d_h, [rel g_cfg_hc_d]
     ; --- 3b. Attention Hyper-Connection ---
     mov     rdi, [r12 + LD_AHC_NORM]
     mov     rsi, [r12 + LD_AHC_DOWN_WQ]
@@ -209,6 +343,7 @@ record_qwen4_pass:
     mov     r8,  [r12 + LD_AHC_UP_WS]
     mov     r9,  [r12 + LD_AHC_INJECT]
     call    run_hc_mix
+    TRACE_LAYER serial, 'N', g_d_x, [rel g_cfg_hidden]
 
     cmp     dword [r12 + LD_LAYER_TYPE], LAYER_FULL_ATTN
     je      .do_full_attn
@@ -253,6 +388,10 @@ record_qwen4_pass:
     mov     r8d, [rel g_cfg_hidden]
     call    run_gemv_f32
 
+    TRACE_LAYER serial, 'Q', g_d_qkv, r14d
+    TRACE_LAYER serial, 'Z', g_d_z, r15d
+    TRACE_LAYER serial, 'U', g_d_a, [rel g_cfg_linvh]
+    TRACE_LAYER serial, 'V', g_d_b, [rel g_cfg_linvh]
     ; conv1d_silu_step(dil=1)
     mov     rax, [rel g_d_qkv]
     mov     [rel g_kargs + 0], rax
@@ -278,6 +417,7 @@ record_qwen4_pass:
     mov     r9d, 7
     call    dispatch_kernel
 
+    TRACE_LAYER serial, 'C', g_d_qkv_conv, r14d
     ; deltanet_step -> g_d_attn_out
     mov     rax, [rel g_d_qkv_conv]
     mov     [rel g_kargs + 0], rax
@@ -312,6 +452,7 @@ record_qwen4_pass:
     call    dispatch_kernel
 
     ; rmsnorm_gated_sigmoid(g_d_attn_out, g_d_z, norm, g_d_attn_out)
+    TRACE_LAYER serial, 'D', g_d_attn_out, r15d
     mov     rax, [rel g_d_attn_out]
     mov     [rel g_kargs + 0], rax
     mov     rcx, [rel g_d_z]
@@ -629,7 +770,9 @@ record_qwen4_pass:
     inc     qword [rsp + 16]    ; full_idx++
 
 .attn_inject:
+    TRACE_LAYER serial, 'Y', g_d_y, [rel g_cfg_hidden]
     call    run_hc_inject
+    TRACE_LAYER serial, 'A', g_d_h, [rel g_cfg_hc_d]
 
     ; --- 3d. MLP Hyper-Connection ---
     mov     rdi, [r12 + LD_MHC_NORM]
@@ -639,6 +782,7 @@ record_qwen4_pass:
     mov     r8,  [r12 + LD_MHC_UP_WS]
     mov     r9,  [r12 + LD_MHC_INJECT]
     call    run_hc_mix
+    TRACE_LAYER serial, 'M', g_d_x, [rel g_cfg_hidden]
 
     ; --- 3e. Sparse MoE (Router + Top-K + Batched dp4a Experts) ---
     mov     rdi, [r12 + LD_MOE_ROUTER]
@@ -665,6 +809,7 @@ record_qwen4_pass:
     mov     r8d, 1
     mov     r9d, 5
     call    dispatch_kernel
+    TRACE_LAYER serial, 'R', g_d_exp_ids, [rel g_cfg_topk]
 
     ; Quantize g_d_x once -> g_d_xq/g_d_xmeta
     mov     rdi, [rel g_d_x]
@@ -678,6 +823,8 @@ record_qwen4_pass:
 %ifdef EXPERIMENTAL_DECODE_PAIR
     cmp     byte [rel g_dual_gpu], 0
     je      .serial_experts
+    cmp     qword [rel peer_bytes], 0
+    je      .serial_experts
     cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
     jne     .serial_experts
     mov     rdi, r12
@@ -690,104 +837,8 @@ record_qwen4_pass:
     mov     esi, ebp
     call    expert_cache_prepare_decode
     mov     r13, rax
-%ifdef MOE_ACCOUNT
-    mov     rdi, [rel g_stream]
-    mov     esi, MoeCard.math_ns
-    call    moe_gpu_start
-%endif
-%ifdef MODEL_Q2_GGUF
-    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
-    jne     .gu_ready
-    mov     edi, ebp
-    call    q2_layer_base
-    xor     ecx, ecx            ; null scale plane selects inline Q2 blocks
-    jmp     .gu_ptrs
-.gu_ready:
-%endif
-
-    ; Batched Top-K gate_up + SiLU -> g_d_moe_act
-    mov     rdi, r12
-    call    expert_cache_gate_up_ptrs
-.gu_ptrs:
-    mov     [rel g_kargs + 0], rax
-    mov     [rel g_kargs + 8], rcx
-    mov     rax, [rel g_d_xq]
-    mov     [rel g_kargs + 16], rax
-    mov     rax, [rel g_d_xmeta]
-    mov     [rel g_kargs + 24], rax
-    mov     [rel g_kargs + 32], r13
-    mov     rax, [rel g_d_moe_act]
-    mov     [rel g_kargs + 40], rax
-    mov     eax, [rel g_cfg_moe_inter]
-    mov     [rel g_kargs + 48], eax
-    mov     ecx, [rel g_cfg_hidden]
-    shr     ecx, 5
-    mov     [rel g_kargs + 56], ecx
-
-    mov     rdi, [rel fn_moe_gu]
-    lea     esi, [eax + 3]
-    shr     esi, 2
-    mov     edx, [rel g_cfg_topk]
-    mov     ecx, 32
-    mov     r8d, 4
-    mov     r9d, 8
-    call    dispatch_kernel
-
-    ; Quantize all top_k * moe_inter activations in 1 call
-    mov     rdi, [rel g_d_moe_act]
-    mov     rsi, [rel g_d_moe_xq]
-    mov     rdx, [rel g_d_moe_xmeta]
-    mov     ecx, [rel g_cfg_topk]
-    imul    ecx, [rel g_cfg_moe_inter]
-    shr     ecx, 5
-    call    run_quant_q8
-
-    ; Batched Top-K down_proj weighted sum -> g_d_y
-%ifdef MODEL_Q2_GGUF
-    cmp     dword [rel g_expert_cache_mode], EXPERT_Q2_RESIDENT
-    jne     .standard_down
-    mov     edi, ebp
-    call    q2_layer_base
-    add     rax, 2 * Q2_PLANE_BYTES
-    xor     ecx, ecx
-    jmp     .down_ptrs
-.standard_down:
-%endif
-    mov     rdi, r12
-    call    expert_cache_down_ptrs
-.down_ptrs:
-    mov     [rel g_kargs + 0], rax
-    mov     [rel g_kargs + 8], rcx
-    mov     rax, [rel g_d_moe_xq]
-    mov     [rel g_kargs + 16], rax
-    mov     rax, [rel g_d_moe_xmeta]
-    mov     [rel g_kargs + 24], rax
-    mov     [rel g_kargs + 32], r13
-    mov     rax, [rel g_d_exp_w]
-    mov     [rel g_kargs + 40], rax
-    mov     rax, [rel g_d_y]
-    mov     [rel g_kargs + 48], rax
-    mov     eax, [rel g_cfg_topk]
-    mov     [rel g_kargs + 56], eax
-    mov     eax, [rel g_cfg_hidden]
-    mov     [rel g_kargs + 64], eax
-    mov     ecx, [rel g_cfg_moe_inter]
-    shr     ecx, 5
-    mov     [rel g_kargs + 72], ecx
-
-    mov     rdi, [rel fn_moe_down]
-    lea     esi, [eax + 3]
-    shr     esi, 2
-    mov     edx, 1
-    mov     ecx, 32
-    mov     r8d, 4
-    mov     r9d, 10
-    call    dispatch_kernel
-
-%ifdef MOE_ACCOUNT
-    mov     rdi, [rel g_stream]
-    call    moe_gpu_end
-%endif
+    mov     edi, [rel g_cfg_topk]
+    call    run_routed_experts
 %ifdef EXPERIMENTAL_DECODE_PAIR
 .experts_done:
 %endif
@@ -815,6 +866,11 @@ record_qwen4_pass:
     mov     r9d, 3
     call    dispatch_kernel
 
+%ifdef EXPERIMENTAL_DECODE_PAIR
+    ; The shared gate and SiLU only read the input. The down projection
+    ; reuses its Q8 storage, so join the helper before that first write.
+    call    decode_pair_merge
+%endif
     mov     rdi, [r12 + LD_SH_DOWN_WQ]
     mov     rsi, [r12 + LD_SH_DOWN_WS]
     mov     rdx, [rel g_d_sh_act]
@@ -848,6 +904,33 @@ record_qwen4_pass:
     call    dispatch_kernel
 
     call    run_hc_inject
+    TRACE_LAYER serial, 'E', g_d_h, [rel g_cfg_hc_d]
+
+%ifdef EXPERT_LOOKAHEAD
+    cmp     qword [rsp + 24], 0
+    je      .layer_complete
+    inc     dword [rsp + 4]
+    mov     eax, [rsp + 4]
+    cmp     eax, [rel g_pf_B]
+    jae     .layer_complete
+    ; All rows of this layer advance the same recurrent or KV slice.
+    cmp     dword [r12 + LD_LAYER_TYPE], LAYER_FULL_ATTN
+    je      .same_full
+    dec     qword [rsp + 8]
+    jmp     .row
+.same_full:
+    dec     qword [rsp + 16]
+    jmp     .row
+.layer_complete:
+%endif
+    mov     eax, ebp
+    inc     eax
+    cmp     eax, [rel g_cfg_nlayers]
+    jae     .no_next_ram
+    extern expert_ram_prefetch_ahead
+    mov     edi, ebp
+    call    expert_ram_prefetch_ahead
+.no_next_ram:
 
     inc     ebp
     jmp     .layer_lp
@@ -871,46 +954,7 @@ record_qwen4_pass:
     cmp     dword [rsp + 0], 0
     je      .rec_done
 
-    ; 4. Final hyper_connection_mixer -> g_d_x [hidden]
-    TAIL_SLAB sub
-    mov     rax, [rel g_model_base]
-    add     rax, [rax + Q4H_OFF_GPU_SLAB]
-    add     rax, [rel g_off_final_hc]
-    mov     r13, rax
-
-    mov     rdi, [r13 + FHC_NORM]
-    mov     rsi, [r13 + FHC_DOWN_WQ]
-    mov     rdx, [r13 + FHC_DOWN_WS]
-    mov     rcx, [r13 + FHC_UP_WQ]
-    mov     r8,  [r13 + FHC_UP_WS]
-    xor     r9d, r9d
-    call    run_hc_mix
-
-    ; 5. lm_head [vocab, hidden] -> g_d_logits
-    mov     rdi, [rel g_off_lm_wq]
-    mov     rsi, [rel g_off_lm_ws]
-    mov     rdx, [rel g_d_x]
-    mov     rcx, [rel g_d_logits]
-    mov     r8d, [rel g_cfg_vocab]
-    mov     r9d, [rel g_cfg_hidden]
-    call    run_gemv_q4
-
-    ; 6. argmax_f32 -> g_d_out_tok
-    mov     rax, [rel g_d_logits]
-    mov     [rel g_kargs + 0], rax
-    mov     rax, [rel g_d_out_tok]
-    mov     [rel g_kargs + 8], rax
-    mov     eax, [rel g_cfg_vocab]
-    mov     [rel g_kargs + 16], eax
-    mov     rdi, [rel fn_argmax]
-    mov     esi, 1
-    mov     edx, 1
-    mov     ecx, 256
-    mov     r8d, 1
-    mov     r9d, 3
-    call    dispatch_kernel
-
-    TAIL_SLAB add
+    call    engine_launch_head
 .rec_done:
     add     rsp, 40
     pop     r15

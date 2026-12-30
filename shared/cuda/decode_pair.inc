@@ -1,446 +1,231 @@
-; ============================================================================
-; decode_pair.inc — Both cards compute one written token's routed experts
-; Included inside shared/cuda/engine.asm after the dispatch helpers.
-; ============================================================================
-
+; Flash Next Q4: even experts on GPU 0, odd experts on GPU 1. The installed
+; card owns the residual. Only the current layer's quantized input and the
+; helper's output cross devices. No KV or recurrent state changes hands.
 %ifdef MODEL_DUAL_GPU
-extern cuda_alloc, cuda_memset_zero_async, cuda_host_alloc
-extern cuda_dtoh_async, cuda_htod_async, cuda_stream_sync
-extern expert_cache_prepare_host_ids
-extern memcpy
-extern decode_pair_split_routes
-extern pair_all_ids, pair_all_w
-extern pair_ids0, pair_w0, pair_n0
-extern pair_ids1, pair_w1, pair_n1
+extern cuda_memset_zero_async, cuMemcpyDtoDAsync_v2
+extern cuEventCreate, cuEventRecord, cuStreamWaitEvent
+extern expert_cache_prepare_host_ids, expert_cache_arm_pair_layers
+extern g_exp_local_layers, g_exp_dma_base, pf_installed, memcpy
+extern decode_pair_split_routes, decode_pair_bind_cards
+extern pair_owner_n, pair_owner_ids, pair_owner_w
+extern pair_helper_n, pair_helper_ids, pair_helper_w
+
+section .rodata
+pair_create_op: db "decode pair: create completion event", 0
+pair_record_op: db "decode pair: record helper completion", 0
+pair_wait_op:   db "decode pair: wait for helper", 0
+pair_copy_op:   db "decode pair: transfer quantized input", 0
 
 section .bss
 alignb 8
-pair_y0:            resq 1
-pair_act0:          resq 1
-pair_xq0:           resq 1
-pair_xmeta0:        resq 1
-pair_wdev0:         resq 1
-pair_y1:            resq 1
-pair_act1:          resq 1
-pair_xq1:           resq 1
-pair_xmeta1:        resq 1
-pair_wdev1:         resq 1
-pair_layer:         resd 1
-pair_owner_n:       resd 1
-pair_helper_n:      resd 1
-alignb 8
-pair_helper_y:      resq 1
-pair_route_dma:     resq 1
-pair_owner_ids:     resq 1
-pair_owner_w:       resq 1
-section .text
+pair_events:    resq 2          ; CUDA events must be recorded in their creating context
+pair_pending:   resq 1          ; one layer outstanding until decode_pair_merge
+pair_helper_y:  resq 1
 
-; Allocate one card's private expert scratch.
-decode_pair_alloc_card:
-    push    rbx
-    mov     rbx, rdi
-    mov     eax, [rel g_cfg_hidden]
-    shl     rax, 2
-    mov     rdi, rax
-    call    cuda_alloc
-    mov     [rbx], rax
-    mov     eax, [rel g_cfg_topk]
-    imul    eax, [rel g_cfg_moe_inter]
-    mov     rdi, rax
-    shl     rdi, 2
-    call    cuda_alloc
-    mov     [rbx + 8], rax
-    mov     eax, [rel g_cfg_topk]
-    imul    eax, [rel g_cfg_moe_inter]
-    mov     rdi, rax
-    call    cuda_alloc
-    mov     [rbx + 16], rax
-    mov     eax, [rel g_cfg_topk]
-    imul    eax, [rel g_cfg_moe_inter]
-    shr     eax, 5
-    shl     rax, 3
-    mov     rdi, rax
-    call    cuda_alloc
-    mov     [rbx + 24], rax
-    mov     eax, [rel g_cfg_topk]
-    shl     rax, 2
-    mov     rdi, rax
-    call    cuda_alloc
-    mov     [rbx + 32], rax
-    pop     rbx
-    ret
+section .text
+decode_pair_switch:
+    lea     rdi, [rel peer_rt]
+    cmp     dword [rel pf_installed], 0
+    je      switch_context
+    lea     rdi, [rel g_engine_rt]
+    jmp     switch_context
+
+decode_pair_create_event:
+    sub     rsp, 8
+    mov     eax, [rel pf_installed]
+    lea     rdi, [rel pair_events]
+    lea     rdi, [rdi + rax * 8]
+    mov     esi, 2              ; CU_EVENT_DISABLE_TIMING
+    call    cuEventCreate wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel pair_create_op]
+    add     rsp, 8
+    jmp     cuda_check_or_die
 
 global decode_pair_init
 decode_pair_init:
     sub     rsp, 8
-    mov     edi, 256
-    call    cuda_host_alloc
-    mov     [rel pair_route_dma], rax
-    lea     rdi, [rel pair_y0]
-    call    decode_pair_alloc_card
-    lea     rdi, [rel peer_rt]
-    call    switch_device
-    lea     rdi, [rel pair_y1]
-    call    decode_pair_alloc_card
-    lea     rdi, [rel g_engine_rt]
-    call    switch_device
+    call    decode_pair_create_event
+    call    decode_pair_switch
+    call    decode_pair_create_event
     add     rsp, 8
-    ret
+    jmp     decode_pair_switch
 
-; Copy compacted router weights into the pinned DMA header, then upload.
-decode_pair_stage_weights:
-    push    rsi
-    push    rdx
-    push    rcx
-    push    r8
-    sub     rsp, 8
-    mov     rdi, [rel pair_route_dma]
-    add     rdi, 64
-    mov     rsi, r8
-    mov     edx, ecx
-    shl     rdx, 2
-    call    memcpy
-    add     rsp, 8
-    pop     r8
-    pop     rcx
-    pop     rdx
-    pop     rsi
-    ret
-
-; rdi = ld, esi = layer, rdx = host ids, ecx = count, r8 = host weights,
-; r9 = device weights
-decode_pair_prepare_card:
+; Download into the owner's pinned header. The slot-ID area is free until
+; the CPU has split the weights. This is the only host fence per layer:
+; the preceding merge also orders both cards' old DMA before this read.
+decode_pair_read_routes:
     push    rbx
-    push    r12
-    push    r13
-    push    r14
-    push    r8
-    push    r9
-    sub     rsp, 8              ; 6 pushes leave the stack misaligned
-    mov     rbx, rdi
-    mov     r12d, esi
-    mov     r13, rdx
-    mov     r14d, ecx
-    mov     ecx, r14d
-    call    decode_pair_stage_weights
-    mov     rdi, [rsp + 8]
-    mov     rsi, [rel pair_route_dma]
-    add     rsi, 64
-    mov     edx, r14d
-    shl     rdx, 2
-    mov     rcx, [rel g_stream]
-    call    cuda_htod_async
-    mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
-    mov     rdi, rbx
-    mov     esi, r12d
-    mov     rdx, r13
-    mov     ecx, r14d
-    call    expert_cache_prepare_host_ids
-    add     rsp, 8
-    pop     r9
-    pop     r8
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; r12 = ld, r13 = slot ids, r14d = count, r15 = moe_act, rbx = moe_xq,
-; rbp = moe_xmeta, r8 = y, r9 = weights
-decode_pair_launch_card:
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    push    rbx
-    push    rbp
-    sub     rsp, 24
-    mov     [rsp], r8
-    mov     [rsp + 8], r9
-
-    mov     rdi, r12
-    call    expert_cache_gate_up_ptrs
-    mov     [rel g_kargs + 0], rax
-    mov     [rel g_kargs + 8], rcx
-    mov     rax, [rel g_d_xq]
-    mov     [rel g_kargs + 16], rax
-    mov     rax, [rel g_d_xmeta]
-    mov     [rel g_kargs + 24], rax
-    mov     [rel g_kargs + 32], r13
-    mov     [rel g_kargs + 40], r15
-    mov     eax, [rel g_cfg_moe_inter]
-    mov     [rel g_kargs + 48], eax
-    mov     ecx, [rel g_cfg_hidden]
-    shr     ecx, 5
-    mov     [rel g_kargs + 56], ecx
-    mov     rdi, [rel fn_moe_gu]
-    lea     esi, [eax + 3]
-    shr     esi, 2
-    mov     edx, r14d
-    mov     ecx, 32
-    mov     r8d, 4
-    mov     r9d, 8
-    call    dispatch_kernel
-
-    mov     rdi, r15
-    mov     rsi, rbx
-    mov     rdx, rbp
-    mov     ecx, r14d
-    imul    ecx, [rel g_cfg_moe_inter]
-    shr     ecx, 5
-    call    run_quant_q8
-
-    mov     rdi, r12
-    call    expert_cache_down_ptrs
-    mov     [rel g_kargs + 0], rax
-    mov     [rel g_kargs + 8], rcx
-    mov     [rel g_kargs + 16], rbx
-    mov     [rel g_kargs + 24], rbp
-    mov     [rel g_kargs + 32], r13
-    mov     rax, [rsp + 8]
-    mov     [rel g_kargs + 40], rax
-    mov     rax, [rsp]
-    mov     [rel g_kargs + 48], rax
-    mov     [rel g_kargs + 56], r14d
-    mov     eax, [rel g_cfg_hidden]
-    mov     [rel g_kargs + 64], eax
-    mov     ecx, [rel g_cfg_moe_inter]
-    shr     ecx, 5
-    mov     [rel g_kargs + 72], ecx
-    mov     rdi, [rel fn_moe_down]
-    lea     esi, [eax + 3]
-    shr     esi, 2
-    mov     edx, 1
-    mov     ecx, 32
-    mov     r8d, 4
-    mov     r9d, 10
-    call    dispatch_kernel
-
-    add     rsp, 24
-    pop     rbp
-    pop     rbx
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
-    ret
-
-decode_pair_zero_y:
-    mov     rdi, [rel g_d_y]
-    mov     eax, [rel g_cfg_hidden]
-    shl     rax, 2
-    mov     rsi, rax
-    mov     rdx, [rel g_stream]
-    jmp     cuda_memset_zero_async
-
-decode_pair_add_helper:
-    mov     rdi, [rel g_d_y]
-    mov     rsi, rax
-    mov     edx, [rel g_cfg_hidden]
-    jmp     run_vec_add
-
-; rdi = layer desc, esi = layer index
-global decode_pair_moe
-decode_pair_moe:
-    push    rbx
-    push    rbp
-    push    r12
-    push    r13
-    push    r14
-    push    r15
-    sub     rsp, 8
-
-    mov     r12, rdi
-    mov     [rel pair_layer], esi
-
-    mov     rdi, [rel pair_route_dma]
+    mov     rbx, [rel g_exp_dma_base]
+    lea     rdi, [rbx + DMA_OFF_EXP_IDS]
     mov     rsi, [rel g_d_exp_ids]
     mov     edx, [rel g_cfg_topk]
-    shl     rdx, 2
+    shl     edx, 2
     mov     rcx, [rel g_stream]
     call    cuda_dtoh_async
-    mov     rdi, [rel pair_route_dma]
-    add     rdi, 64
+    lea     rdi, [rbx + DMA_OFF_SLOT_IDS]
     mov     rsi, [rel g_d_exp_w]
     mov     edx, [rel g_cfg_topk]
-    shl     rdx, 2
+    shl     edx, 2
     mov     rcx, [rel g_stream]
     call    cuda_dtoh_async
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
-    lea     rdi, [rel pair_all_ids]
-    mov     rsi, [rel pair_route_dma]
-    mov     edx, [rel g_cfg_topk]
-    shl     rdx, 2
-    call    memcpy
-    lea     rdi, [rel pair_all_w]
-    mov     rsi, [rel pair_route_dma]
-    add     rsi, 64
-    mov     edx, [rel g_cfg_topk]
-    shl     rdx, 2
-    call    memcpy
-
     mov     edi, [rel g_cfg_topk]
+    lea     rsi, [rbx + DMA_OFF_EXP_IDS]
+    lea     rdx, [rbx + DMA_OFF_SLOT_IDS]
     call    decode_pair_split_routes
-    ; Temporary: keep every expert on the layer owner.
-    mov     ecx, [rel g_cfg_topk]
-    xor     eax, eax
-    lea     rsi, [rel pair_all_ids]
-    lea     r8, [rel pair_all_w]
-    mov     edx, [rel pair_layer]
-    cmp     edx, [rel split_layer]
-    jb      .copy_owner0
-    mov     [rel pair_n1], ecx
-    mov     dword [rel pair_n0], 0
-    lea     rdi, [rel pair_ids1]
-    lea     r9, [rel pair_w1]
-    jmp     .copy_all
-.copy_owner0:
-    mov     [rel pair_n0], ecx
-    mov     dword [rel pair_n1], 0
-    lea     rdi, [rel pair_ids0]
-    lea     r9, [rel pair_w0]
-.copy_all:
-    cmp     eax, ecx
-    jge     .copied_all
-    mov     edx, [rsi + rax * 4]
-    mov     [rdi + rax * 4], edx
-    mov     edx, [r8 + rax * 4]
-    mov     [r9 + rax * 4], edx
-    inc     eax
-    jmp     .copy_all
-.copied_all:
-    mov     eax, [rel pair_layer]
-    cmp     eax, [rel split_layer]
-    jb      .owner_gpu0
-    mov     eax, [rel pair_n1]
-    mov     [rel pair_owner_n], eax
-    mov     dword [rel pair_helper_n], 0
-    lea     rax, [rel pair_ids1]
-    mov     [rel pair_owner_ids], rax
-    lea     rax, [rel pair_w1]
-    mov     [rel pair_owner_w], rax
-    jmp     .have_counts
-.owner_gpu0:
-    mov     eax, [rel pair_n0]
-    mov     [rel pair_owner_n], eax
-    mov     dword [rel pair_helper_n], 0
-    lea     rax, [rel pair_ids0]
-    mov     [rel pair_owner_ids], rax
-    lea     rax, [rel pair_w0]
-    mov     [rel pair_owner_w], rax
-.have_counts:
+    mov     edi, ebp
+    mov     esi, [rel split_layer]
+    pop     rbx
+    jmp     decode_pair_bind_cards
 
-%ifdef MOE_ACCOUNT
-    mov     rdi, [rel g_stream]
-    mov     esi, MoeCard.math_ns
-    call    moe_gpu_start
-%endif
-
-    cmp     dword [rel pair_owner_n], 0
-    jne     .owner_work
-    call    decode_pair_zero_y
-    jmp     .helper
-.owner_work:
-    mov     rdx, [rel pair_owner_ids]
-    mov     r8, [rel pair_owner_w]
-.owner_prep:
+; rdi = compact IDs, rsi = compact weights, edx = nonzero route count.
+; swap_device installs private Q4 decode vectors AND a separate pinned
+; header. The helper cannot overwrite the owner's in-flight weights.
+decode_pair_run_card:
+    push    rbx
+    push    r13
+    push    r14
+    mov     rbx, rdi
+    mov     r13, rsi
+    mov     r14d, edx
+    mov     eax, [rel g_cfg_nlayers]
+    cmp     eax, [rel g_exp_local_layers]
+    je      .armed
+    call    expert_cache_arm_pair_layers
+.armed:
+    mov     rdi, [rel g_exp_dma_base]
+    add     rdi, DMA_OFF_PAIR_W
+    mov     rsi, r13
+    lea     edx, [r14 * 4]
+    call    memcpy
+    mov     rsi, rax
+    mov     rdi, [rel g_d_exp_w]
+    lea     edx, [r14 * 4]
+    mov     rcx, [rel g_stream]
+    call    cuda_htod_async
     mov     rdi, r12
-    mov     esi, [rel pair_layer]
-    mov     ecx, [rel pair_owner_n]
-    mov     r9, [rel g_d_exp_w]
-    call    decode_pair_prepare_card
+    mov     esi, ebp
+    mov     rdx, rbx
+    mov     ecx, r14d
+    call    expert_cache_prepare_host_ids
     mov     r13, rax
-    mov     r14d, [rel pair_owner_n]
-    mov     r15, [rel g_d_moe_act]
-    mov     rbx, [rel g_d_moe_xq]
-    mov     rbp, [rel g_d_moe_xmeta]
-    mov     r8, [rel g_d_y]
-    mov     r9, [rel g_d_exp_w]
-    call    decode_pair_launch_card
-
-.helper:
-    cmp     dword [rel pair_helper_n], 0
-    je      .join
-    mov     eax, [rel pair_layer]
-    cmp     eax, [rel split_layer]
-    jb      .to_gpu1
-    lea     rdi, [rel g_engine_rt]
-    call    switch_context
-    lea     rdx, [rel pair_ids0]
-    lea     r8, [rel pair_w0]
-    mov     r9, [rel pair_wdev0]
-    mov     r15, [rel pair_act0]
-    mov     rbx, [rel pair_xq0]
-    mov     rbp, [rel pair_xmeta0]
-    mov     rax, [rel pair_y0]
-    jmp     .helper_run
-.to_gpu1:
-    lea     rdi, [rel peer_rt]
-    call    switch_context
-    lea     rdx, [rel pair_ids1]
-    lea     r8, [rel pair_w1]
-    mov     r9, [rel pair_wdev1]
-    mov     r15, [rel pair_act1]
-    mov     rbx, [rel pair_xq1]
-    mov     rbp, [rel pair_xmeta1]
-    mov     rax, [rel pair_y1]
-.helper_run:
-    mov     [rel pair_helper_y], rax
-    mov     rdi, r12
-    mov     esi, [rel pair_layer]
-    mov     ecx, [rel pair_helper_n]
-    call    decode_pair_prepare_card
-    mov     r13, rax
-    mov     r14d, [rel pair_helper_n]
-    mov     r8, [rel pair_helper_y]
-    mov     eax, [rel pair_layer]
-    cmp     eax, [rel split_layer]
-    jb      .helper_w1
-    mov     r9, [rel pair_wdev0]
-    jmp     .helper_launch
-.helper_w1:
-    mov     r9, [rel pair_wdev1]
-.helper_launch:
-    call    decode_pair_launch_card
-    mov     eax, [rel pair_layer]
-    cmp     eax, [rel split_layer]
-    jb      .back_from_gpu1
-    lea     rdi, [rel peer_rt]
-    call    switch_context
-    jmp     .join
-.back_from_gpu1:
-    lea     rdi, [rel g_engine_rt]
-    call    switch_context
-
-.join:
-    mov     rdi, [rel g_stream]
-    call    cuda_stream_sync
-    cmp     dword [rel pair_helper_n], 0
-    je      .done
-    mov     rdi, [rel peer_stream]
-    call    cuda_stream_sync
-    mov     eax, [rel pair_layer]
-    cmp     eax, [rel split_layer]
-    jb      .add_y1
-    mov     rax, [rel pair_y0]
-    jmp     .add
-.add_y1:
-    mov     rax, [rel pair_y1]
-.add:
-    call    decode_pair_add_helper
-.done:
-%ifdef MOE_ACCOUNT
-    mov     rdi, [rel g_stream]
-    call    moe_gpu_end
-%endif
-    add     rsp, 8
-    pop     r15
+    mov     edi, r14d
+    call    run_routed_experts
     pop     r14
     pop     r13
+    pop     rbx
+    ret
+
+decode_pair_copy_input:
+    sub     rsp, 8
+    mov     rcx, [rel g_stream]
+    call    cuMemcpyDtoDAsync_v2 wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel pair_copy_op]
+    add     rsp, 8
+    jmp     cuda_check_or_die
+
+; Capture the source before switching. On the upper half of the model
+; it is GPU 1, not GPU 0, that just produced the quantized input.
+decode_pair_run_helper:
+    push    rbx
+    push    r14
+    push    r15
+    mov     r14, [rel g_d_xq]
+    mov     r15, [rel g_d_xmeta]
+    call    decode_pair_switch
+%ifdef MOE_ACCOUNT
+    call    moe_collect
+%endif
+    mov     rdi, [rel g_d_xq]
+    mov     rsi, r14
+    mov     edx, [rel g_cfg_hidden]
+    call    decode_pair_copy_input
+    mov     rdi, [rel g_d_xmeta]
+    mov     rsi, r15
+    mov     edx, [rel g_cfg_hidden]
+    shr     edx, 5
+    shl     edx, 3
+    call    decode_pair_copy_input
+    mov     rdi, [rel pair_helper_ids]
+    mov     rsi, [rel pair_helper_w]
+    mov     edx, [rel pair_helper_n]
+    call    decode_pair_run_card
+    mov     rax, [rel g_d_y]
+    mov     [rel pair_helper_y], rax
+    mov     eax, [rel pf_installed]
+    lea     rbx, [rel pair_events]
+    mov     rdi, [rbx + rax * 8]
+    mov     [rel pair_pending], rdi
+    mov     rsi, [rel g_stream]
+    call    cuEventRecord wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel pair_record_op]
+    call    cuda_check_or_die
+    pop     r15
+    pop     r14
+    pop     rbx
+    jmp     decode_pair_switch
+
+; rdi = layer descriptor, esi = layer index. Queue owner math before
+; touching the helper's host pages so its uploads can overlap that math.
+global decode_pair_moe
+decode_pair_moe:
+    push    rbp
+    push    r12
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     ebp, esi
+    call    decode_pair_read_routes
+%ifdef MOE_ACCOUNT
+    mov     byte [rel moe_parallel], 1
+    call    moe_collect
+%endif
+    mov     edx, [rel pair_owner_n]
+    test    edx, edx
+    jz      .empty_owner
+    mov     rdi, [rel pair_owner_ids]
+    mov     rsi, [rel pair_owner_w]
+    call    decode_pair_run_card
+    jmp     .helper
+.empty_owner:
+    mov     rdi, [rel g_d_y]
+    mov     esi, [rel g_cfg_hidden]
+    shl     esi, 2
+    mov     rdx, [rel g_stream]
+    call    cuda_memset_zero_async
+.helper:
+    cmp     dword [rel pair_helper_n], 0
+    je      .done
+    call    decode_pair_run_helper
+.done:
+    add     rsp, 8
     pop     r12
     pop     rbp
-    pop     rbx
+    ret
+
+; Wait on the owner stream, not on the CPU. A serial or owner-only layer
+; must never consume a stale helper result.
+global decode_pair_merge
+decode_pair_merge:
+    mov     rsi, [rel pair_pending]
+    test    rsi, rsi
+    jz      .done
+    sub     rsp, 8
+    mov     rdi, [rel g_stream]
+    xor     edx, edx
+    call    cuStreamWaitEvent wrt ..plt
+    mov     edi, eax
+    lea     rsi, [rel pair_wait_op]
+    call    cuda_check_or_die
+    mov     qword [rel pair_pending], 0
+    mov     rdi, [rel g_d_y]
+    mov     rsi, [rel pair_helper_y]
+    mov     edx, [rel g_cfg_hidden]
+    add     rsp, 8
+    jmp     run_vec_add
+.done:
     ret
 %endif

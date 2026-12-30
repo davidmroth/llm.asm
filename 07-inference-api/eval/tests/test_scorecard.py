@@ -168,6 +168,7 @@ class ScorecardBoardTests(unittest.TestCase):
         home_suite = {
             "crash-safeguards": "crash-safeguards",
             "tool-calling": "tool-calling",
+            "gpu-check": "gpu-check",
             "quick-greedy": "quick-greedy",
             "variants": "greedy-23",
             "incidents": "greedy-23",
@@ -186,6 +187,7 @@ class ScorecardBoardTests(unittest.TestCase):
                 "eval-checks",
                 "crash-safeguards",
                 "tool-calling",
+                "gpu-check",
                 "quick-greedy",
                 "greedy-23",
                 "fast-suite",
