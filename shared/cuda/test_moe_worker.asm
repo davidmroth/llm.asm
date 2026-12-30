@@ -4,6 +4,7 @@ bits 64
 default rel
 %include "constants.inc"
 %include "moe_account.inc"
+%include "decode_timing.inc"
 
 section .data
 global g_cfg_max_seq, g_cfg_nlayers, g_cfg_nexp, g_expert_cache_mode
@@ -23,7 +24,7 @@ pick: dd 1
 tiles: dd 1,0,0,0, 0,0,1,0
 
 section .bss
-global g_ctx, g_dual_gpu, g_q2_path, pf_installed, g_pf_capacity
+global g_ctx, g_dual_gpu, g_q2_path, g_pf_capacity
 global g_prev_tok1, g_d_logits, g_vision_count, g_vision_grids, g_vision_rows
 g_ctx: resb CTX_SIZE
 g_dual_gpu: resq 1
@@ -39,10 +40,16 @@ g_vision_rows: resq 1
 section .text
 global engine_init, engine_prepare_positions, engine_reset, engine_prefix
 global prefill_consume, engine_forward_token, engine_fit_prefill_chunk
-global tok_encode_bpe, engine_snapshot, cuda_htod, cuda_dtoh
+global tok_encode_bpe, engine_snapshot, engine_snapshot_delta, engine_snapshot_layout, cuda_htod, cuda_dtoh
 global cuEventCreate, cuEventRecord, cuEventElapsedTime
 global expertCache_save
+global ple_timing_reset, ple_timing_report_stderr
+global gpu_math_begin_reply, gpu_math_end_reply
+gpu_math_begin_reply:
+gpu_math_end_reply:
 expertCache_save:
+ple_timing_reset:
+ple_timing_report_stderr:
     ret
 engine_init:
     lea rax, [offsets]
@@ -70,6 +77,18 @@ prefill_consume:
     ret
 engine_forward_token:
     push rdx
+    ; The hook must hand every argument register back unchanged.
+    mov rcx, 0x1234
+    mov r11, 0x5678
+    mov rsi, 0x9abc
+    DT_ENTER DT_GPU_WAIT
+    cmp rcx, 0x1234
+    jne broken_hook
+    cmp r11, 0x5678
+    jne broken_hook
+    cmp rsi, 0x9abc
+    jne broken_hook
+    DT_CALL decode_timing_routed, 4096
     xor edi, edi
     lea rsi, [pick]
     mov edx, 1
@@ -77,7 +96,10 @@ engine_forward_token:
     pop rdx
     mov eax, 1
     ret
+broken_hook:
 engine_snapshot:
+engine_snapshot_delta:
+engine_snapshot_layout:
 cuda_htod:
 cuda_dtoh:
 cuEventCreate:

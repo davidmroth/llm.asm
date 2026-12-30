@@ -1,40 +1,28 @@
 """Run the engine's sparse selection kernels on an idle sm_86 CUDA host."""
 
 import ctypes as ct
-from pathlib import Path
 import unittest
 
-
-def checked(function, *args):
-    status = function(*args)
-    if status:
-        raise AssertionError(f"{function.__name__} returned CUDA status {status}")
+from cuda_harness import Device, checked
 
 
 class SparseSelection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.cuda = ct.CDLL("libcuda.so.1")
-        checked(cls.cuda.cuInit, 0)
-        context = ct.c_void_p()
-        checked(cls.cuda.cuCtxCreate_v2, ct.byref(context), 0, 0)
-        cls.addClassCleanup(checked, cls.cuda.cuCtxDestroy_v2, context)
-        directory = Path(__file__).parent
-        ptx = (directory / "rotary.ptx").read_bytes() + (directory / "attention.ptx").read_bytes()
-        cls.module = ct.c_void_p()
-        checked(cls.cuda.cuModuleLoadData, ct.byref(cls.module), ptx)
+        cls.device = Device()
+        cls.addClassCleanup(cls.device.close)
+        cls.cuda = cls.device.cuda
+        cls.module = cls.device.load("rotary.ptx", "attention.ptx")
 
     def upload(self, values):
-        ptr = ct.c_uint64()
         size = ct.c_size_t(ct.sizeof(values))
-        checked(self.cuda.cuMemAlloc_v2, ct.byref(ptr), size)
-        self.addCleanup(checked, self.cuda.cuMemFree_v2, ptr)
+        ptr = self.device.allocate(size.value)
+        self.addCleanup(self.device.free, ptr)
         checked(self.cuda.cuMemcpyHtoD_v2, ptr, ct.byref(values), size)
         return ptr
 
     def select(self, name, scores, budget, threads=256):
-        kernel = ct.c_void_p()
-        checked(self.cuda.cuModuleGetFunction, ct.byref(kernel), self.module, name.encode())
+        kernel = self.device.kernel(self.module, name)
         output = (ct.c_uint32 * (budget + 1))(*([0xffffffff] * (budget + 1)))
         groups = len(scores)
         src = self.upload((ct.c_float * groups)(*scores))
@@ -46,8 +34,7 @@ class SparseSelection(unittest.TestCase):
             if name == "qsa_topk_blocks":
                 pos.value += 1
             args = [src, dst, pos, ct.c_uint32(1), ct.c_uint32(budget), ct.c_uint32(groups)]
-        params = (ct.c_void_p * len(args))(*(ct.addressof(arg) for arg in args))
-        checked(self.cuda.cuLaunchKernel, kernel, 1, 1, 1, threads, 1, 1, 0, None, params, None)
+        self.device.launch(self.device.prepare(kernel, (1,), (threads,), args))
         checked(self.cuda.cuMemcpyDtoH_v2, ct.byref(output), dst, ct.c_size_t(ct.sizeof(output)))
         self.assertEqual(output[budget], 0xffffffff)
         return output[:budget]

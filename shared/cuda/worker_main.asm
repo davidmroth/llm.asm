@@ -9,10 +9,17 @@ default rel
 %ifdef MOE_ACCOUNT
 %include "moe_account.inc"
 %include "model_format.inc"
+%include "decode_timing.inc"
+%include "gpu_math.inc"
 extern g_expert_cache_mode, g_cfg_nlayers, g_cfg_nexp
 section .rodata
 moe_offer: db "ASM_MOE_V1=1", 0
 evict_offer: db "ASM_MOE_EVICT_V1=1", 0
+delta_offer: db "ASM_SNAP_DELTA_V1=1", 0
+timing_offer: db "ASM_DECODE_TIMING_V1=1", 0
+%else
+%include "decode_timing.inc"
+%include "gpu_math.inc"
 %endif
 
 %define PROMPT_BYTES (4 * 1024 * 1024)
@@ -24,7 +31,8 @@ evict_offer: db "ASM_MOE_EVICT_V1=1", 0
 extern g_cfg_hidden, g_vision_count, g_vision_grids, g_vision_rows
 extern engine_prepare_positions
 extern g_d_logits
-extern engine_snapshot, cuda_htod, cuda_dtoh, g_prev_tok1
+extern engine_snapshot, engine_snapshot_delta, engine_snapshot_layout, cuda_htod, cuda_dtoh, g_prev_tok1
+extern ple_timing_reset, ple_timing_report_stderr
 extern g_ctx, g_cfg_eos, g_cfg_vocab, g_cfg_max_seq
 extern engine_init, engine_reset, engine_prefix, engine_forward_token
 %include "prefill.inc"
@@ -59,7 +67,13 @@ trace_tokens: resb 1
 moe_requested: resb 1
 evict_requested: resb 1
 evict_enabled: resb 1
+timing_requested: resb 1
+timing_enabled: resb 1
+timing_skipped: resb 1
 %endif
+delta_requested: resb 1
+delta_enabled: resb 1
+layout_buf: resb 2048
 anchor: resd 1
 sample_k: resd 1
 candidates: resq 256
@@ -89,8 +103,24 @@ _start:
     lea     rsi, [rel evict_offer]
     call    str_eq
     test    eax, eax
-    jz      .environment
+    jz      .check_delta_offer
     mov     byte [evict_requested], 1
+    jmp     .environment
+.check_delta_offer:
+    mov     rdi, r12
+    lea     rsi, [rel delta_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .check_timing_offer
+    mov     byte [delta_requested], 1
+    jmp     .environment
+.check_timing_offer:
+    mov     rdi, r12
+    lea     rsi, [rel timing_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .environment
+    mov     byte [timing_requested], 1
     jmp     .environment
 .options:
 %endif
@@ -184,12 +214,30 @@ _start:
     jne     .context
     mov     byte [moe_enabled], 1
     bts     eax, 31
+%ifndef EXPERIMENTAL_DECODE_PAIR
+    ; Paired decode interleaves both cards, which one timeline cannot split.
+    cmp     byte [timing_requested], 1
+    jne     .check_evict
+    mov     byte [timing_enabled], 1
+    bts     eax, 28
+    mov     ebx, eax
+    call    decode_timing_enable
+    mov     eax, ebx
+.check_evict:
+%endif
     cmp     byte [evict_requested], 1
     jne     .context
     mov     byte [evict_enabled], 1
     bts     eax, 30
 .context:
 %endif
+    cmp     byte [disk], 1
+    jne     .send_context
+    cmp     byte [delta_requested], 1
+    jne     .send_context
+    mov     byte [delta_enabled], 1
+    bts     eax, 29
+.send_context:
     call    send_word
 .request:
     mov     dword [g_vision_count], 0
@@ -241,6 +289,14 @@ _start:
     ; Limit bit 28 enables opt-in selected-token-ID tracing frames (-4, id).
     btr     dword [limit], 28
     setc    byte [trace_tokens]
+%ifdef MOE_ACCOUNT
+    ; Limit bit 27 skips timing for one reply, so benchmarks can interleave
+    ; timed and untimed replies in one process.
+    cmp     byte [timing_enabled], 0
+    je      .check_length
+    btr     dword [limit], 27
+    setc    byte [timing_skipped]
+%endif
 .check_length:
     test    r12, r12
     jz      .reject
@@ -327,8 +383,11 @@ _start:
 .begin_prefill:
     mov     edi, r12d
     call    engine_fit_prefill_chunk
+    call    ple_timing_reset
 %ifdef MOE_ACCOUNT
     call    moe_reset
+    movzx   edi, byte [timing_skipped]
+    call    decode_timing_reset
 %endif
     dec     r12
     mov     ebx, [tokens + r12*4]
@@ -336,6 +395,7 @@ _start:
     ; The client grants one chunk or token at a time. Zero cancels.
     ; High bit (0x80000000 | id) forces token id during decode.
     call    read_word
+    DT_ENTER DT_OTHER
     test    eax, eax
     jz      .complete
     js      .force
@@ -387,6 +447,29 @@ _start:
     call    send_word
     mov     eax, r14d
     call    send_word
+    cmp     byte [delta_enabled], 0
+    je      .export_full
+    call    read_word
+    mov     r13d, eax
+    cmp     r13d, r14d
+    jae     fail
+    test    r13b, 255
+    jnz     fail
+    mov     edi, r14d
+    mov     esi, r13d
+    lea     rdx, [layout_buf]
+    call    engine_snapshot_layout
+    mov     edx, eax
+    mov     edi, 1
+    lea     rsi, [layout_buf]
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+    mov     edi, r14d
+    mov     esi, r13d
+    call    snapshot_delta
+    jmp     .check_save
+.export_full:
     call    snapshot
 .check_save:
     cmp     r14d, [boundary]
@@ -427,6 +510,8 @@ _start:
     dec     dword [limit]
     mov     edx, 1
 .forward:
+    ; The lease starts after prefill, which may still use the borrowed scratch.
+    GM_ALWAYS gpu_math_begin_reply
     mov     r15d, edx
 %ifdef MOE_ACCOUNT
     mov     edi, MOE_WRITE
@@ -435,7 +520,11 @@ _start:
     mov     edi, ebx
     mov     esi, r14d
     mov     edx, r15d
+%ifdef MOE_ACCOUNT
+    DT_HOOK timing_enabled, decode_timing_begin_token, {[rel pf_installed]}
+%endif
     call    engine_forward_token
+    DT_CALL decode_timing_end_token
 %ifdef MOE_ACCOUNT
     mov     [word_buf], eax
     call    moe_collect
@@ -448,8 +537,10 @@ _start:
     jz      .selected
     cmp     dword [sample_k], 0
     je      .selected
+    DT_ENTER DT_SELECT
     call    sample_token
 .selected:
+    DT_ENTER DT_OTHER
     cmp     eax, Q4_TOK_ENDOFTEXT
     je      .stop
     cmp     eax, Q4_TOK_IM_END
@@ -459,6 +550,7 @@ _start:
     cmp     eax, [g_cfg_vocab]
     jae     fail
     mov     ebx, eax
+    DT_ENTER DT_API
     cmp     byte [trace_tokens], 0
     je      .emit_bytes
     mov     eax, -4
@@ -490,10 +582,33 @@ _start:
     mov     eax, -6
     call    send_word
 .complete:
+    GM_ALWAYS gpu_math_end_reply
+%ifdef MOE_ACCOUNT
+    cmp     byte [timing_enabled], 0
+    je      .timed
+    call    decode_timing_finish
+    mov     r13, rax
+.timed:
+%endif
+    call    ple_timing_report_stderr
     call    expertCache_save
 %ifdef MOE_ACCOUNT
     cmp     byte [moe_enabled], 0
     je      .request
+    ; Sent first because an invalid MOE1 account omits the trailers after it.
+    cmp     byte [timing_enabled], 0
+    je      .send_moe
+    mov     eax, 'DEC1'
+    call    send_word
+    mov     eax, DT_BYTES
+    call    send_word
+    mov     edi, 1
+    mov     rsi, r13
+    mov     edx, DT_BYTES
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+.send_moe:
     mov     eax, 'MOE1'
     call    send_word
     cmp     byte [moe_invalid], 0
@@ -571,6 +686,7 @@ sample_token:
     inc     ecx
     cmp     ecx, [g_cfg_vocab]
     jb      .next
+    DT_ENTER DT_API
     mov     eax, -3
     call    send_word
     mov     edi, 1
@@ -674,9 +790,11 @@ read_images:
     ret
 
 snapshot:
-    sub     rsp, 8
     mov     edi, r14d
-    call    engine_snapshot
+    xor     esi, esi
+snapshot_delta:
+    sub     rsp, 8
+    call    engine_snapshot_delta
     lea     rdi, [g_prev_tok1]
     mov     esi, 16
     call    snapshot_bytes

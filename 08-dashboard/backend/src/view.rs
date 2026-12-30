@@ -2,8 +2,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 
+pub mod scoped;
+
 const GPU_THERMAL_CEILING_C: f64 = 90.0;
 const NOTABLE_ROW_DELTA_PCT: f64 = 20.0;
+const PAGE_SIZE: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,11 +179,19 @@ pub struct FilterCounts {
 pub struct PageQuery {
     page: usize,
     filter: Filter,
+    scope: scoped::Scope,
 }
 
-#[derive(Default, Deserialize, Serialize, Clone, Copy, Debug)]
+impl PageQuery {
+    /// Which slice of the dashboard the caller asked for.
+    pub fn scope(&self) -> scoped::Scope {
+        self.scope
+    }
+}
+
+#[derive(Default, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Filter {
+pub enum Filter {
     #[default]
     All,
     Hits,
@@ -282,6 +293,60 @@ impl Sample {
     }
 }
 
+/// The groups of matching requests that fall on one page.
+struct RequestPage {
+    page: usize,
+    pages: usize,
+    group_count: usize,
+    groups: Vec<Vec<usize>>,
+}
+
+impl RequestPage {
+    fn select(samples: &[Sample], query: &PageQuery) -> Self {
+        let matching: Vec<_> = (0..samples.len())
+            .rev()
+            .filter(|&i| query.filter.matches(&samples[i]))
+            .collect();
+        let groups = group_matching(samples, &matching);
+        let group_count = groups.len();
+        let pages = group_count.div_ceil(PAGE_SIZE).max(1);
+        let page = query.page.clamp(1, pages);
+        Self {
+            page,
+            pages,
+            group_count,
+            groups: groups
+                .into_iter()
+                .skip((page - 1) * PAGE_SIZE)
+                .take(PAGE_SIZE)
+                .collect(),
+        }
+    }
+
+    fn indices(&self) -> Vec<usize> {
+        self.groups.iter().flatten().copied().collect()
+    }
+}
+
+fn parse_samples(history: &VecDeque<Value>) -> Vec<Sample> {
+    history.iter().map(Sample::from_value).collect()
+}
+
+fn build_banner(ready: bool, stats: &Value, queue: &Value) -> ServiceBanner {
+    let busy = stats["busy"].as_bool().unwrap_or(false);
+    classify_banner(ready, busy, queue["active"].as_u64())
+}
+
+fn context_label(context_limit: Option<u32>) -> Option<String> {
+    context_limit.map(|c| format!("{}k ctx", c / 1024))
+}
+
+fn primary_gpu_card(gpus: &[SummaryCard]) -> SummaryCard {
+    gpus.first()
+        .cloned()
+        .unwrap_or_else(|| build_gpu_card(&Value::Null))
+}
+
 pub fn build<'a>(
     ready: bool,
     context_limit: Option<u32>,
@@ -291,46 +356,31 @@ pub fn build<'a>(
     devices: &[Value],
     query: PageQuery,
 ) -> (DashboardView, Vec<&'a Value>) {
-    const PAGE_SIZE: usize = 12;
-    let samples: Vec<Sample> = history.iter().map(Sample::from_value).collect();
-    let busy = stats["busy"].as_bool().unwrap_or(false);
-    let active = queue["active"].as_u64();
-    let matching: Vec<_> = (0..samples.len())
-        .rev()
-        .filter(|&i| query.filter.matches(&samples[i]))
-        .collect();
-    let groups = group_matching(&samples, &matching);
-    let pages = groups.len().div_ceil(PAGE_SIZE).max(1);
-    let page = query.page.clamp(1, pages);
-    let start = (page - 1) * PAGE_SIZE;
-    let page_groups = &groups[start..groups.len().min(start + PAGE_SIZE)];
-    let indices: Vec<usize> = page_groups.iter().flatten().copied().collect();
+    let samples = parse_samples(history);
+    let selection = RequestPage::select(&samples, &query);
+    let indices = selection.indices();
     let requests = build_requests(&samples, context_limit, &indices);
-    let mut history_indices = indices.clone();
+    let mut history_indices = indices;
     history_indices.sort_unstable();
     let rows = history_indices.iter().map(|&i| &history[i]).collect();
-    let context_label = context_limit.map(|c| format!("{}k ctx", c / 1024));
     let gpus: Vec<_> = devices.iter().map(build_gpu_card).collect();
     (
         DashboardView {
-            page,
-            pages,
+            page: selection.page,
+            pages: selection.pages,
             page_size: PAGE_SIZE,
             filter: query.filter,
-            banner: classify_banner(ready, busy, active),
+            banner: build_banner(ready, stats, queue),
             context_limit,
-            context_label,
+            context_label: context_label(context_limit),
             trends: build_trends(&samples, stats),
-            gpu: gpus
-                .first()
-                .cloned()
-                .unwrap_or_else(|| build_gpu_card(&Value::Null)),
+            gpu: primary_gpu_card(&gpus),
             gpus,
             queue: build_queue_card(queue, stats),
             cache: build_cache_card(stats, &samples),
             service: build_service_card(stats),
             filter_counts: count_filters(&samples),
-            group_count: groups.len(),
+            group_count: selection.group_count,
             requests,
         },
         rows,
@@ -969,30 +1019,53 @@ fn build_service_metrics(stats: &Value, ok: u64) -> Vec<BarMetric> {
     ]
 }
 
+/// Baselines from the whole retained window that each row is compared with.
+struct RowBaselines {
+    context_limit: Option<u32>,
+    max_tokens: u64,
+    ttft: (Option<f64>, usize),
+    generation: (Option<f64>, usize, Option<f64>),
+}
+
+impl RowBaselines {
+    fn measure(samples: &[Sample], context_limit: Option<u32>) -> Self {
+        let (gen_med, gen_count) = median(samples.iter().filter_map(Sample::decode_tps));
+        Self {
+            context_limit,
+            max_tokens: samples
+                .iter()
+                .map(|s| s.prompt + s.generated)
+                .max()
+                .unwrap_or(0),
+            ttft: median(samples.iter().filter_map(Sample::first_token_ms)),
+            generation: (
+                gen_med,
+                gen_count,
+                peak(samples.iter().filter_map(Sample::decode_tps)),
+            ),
+        }
+    }
+
+    fn build_row(&self, sample: &Sample) -> RequestRowView {
+        build_request_row(
+            sample,
+            self.context_limit,
+            self.max_tokens,
+            self.ttft,
+            self.generation,
+        )
+    }
+}
+
 fn build_requests(
     samples: &[Sample],
     context_limit: Option<u32>,
     indices: &[usize],
 ) -> Vec<RequestRowView> {
-    let (ttft_med, ttft_count) = median(samples.iter().filter_map(Sample::first_token_ms));
-    let (gen_med, gen_count) = median(samples.iter().filter_map(Sample::decode_tps));
-    let gen_peak = peak(samples.iter().filter_map(Sample::decode_tps));
-    let max_tokens = samples
-        .iter()
-        .map(|s| s.prompt + s.generated)
-        .max()
-        .unwrap_or(0);
+    let baselines = RowBaselines::measure(samples, context_limit);
     indices
         .iter()
-        .map(|&i| {
-            build_request_row(
-                &samples[i],
-                context_limit,
-                max_tokens,
-                (ttft_med, ttft_count),
-                (gen_med, gen_count, gen_peak),
-            )
-        })
+        .map(|&i| baselines.build_row(&samples[i]))
         .collect()
 }
 

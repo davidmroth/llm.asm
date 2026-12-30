@@ -47,6 +47,8 @@ extern cuda_note_layer
 %ifdef MOE_ACCOUNT
 %include "moe_account.inc"
 %endif
+%include "decode_timing.inc"
+%include "gpu_math.inc"
 
 section .rodata
 
@@ -74,6 +76,12 @@ ptx_attn_mod:
 ptx_moe_mod:
     incbin "kernels/moe.ptx"
     db 0
+%ifdef GPU_MATH
+ptx_fast_mod:
+    incbin "kernels/rotary.ptx"
+    incbin "kernels/decode_fast.ptx"
+    db 0
+%endif
 %ifdef MODEL_Q2_GGUF
 kn_expand_q2: db "expand_q2_experts", 0
 %endif
@@ -358,8 +366,13 @@ set_device_context:
 
 switch_device:
     push    rdi
+    GM_ACTIVE gpu_math_leave
+    ; Draining queued kernels is GPU time; only the handoff is switching.
+    DT_ENTER DT_GPU_WAIT
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
+    DT_CALL decode_timing_leave_device
+    GM_ACTIVE gpu_math_drained
 %ifdef EXPERT_LOOKAHEAD
     ; This card's last kernel has retired. Its LRU and pinned ring still
     ; belong to this context until swap_device installs the other card.
@@ -387,6 +400,8 @@ swap_device:
     mov     [rel g_stream], rdx
     call    swap_expert_cache
     call    prefill_note_swap
+    DT_DEVICE decode_timing_arrive_device
+    GM_ACTIVE gpu_math_arrive
     add     rsp, 8
     ret
 %ifdef EXPERIMENTAL_DECODE_PAIR
@@ -449,6 +464,7 @@ engine_load_kernels:
     lea     rsi, [rel %1]
     call    cuda_get_fn_raw
     mov     [rel %2], rax
+    GM_ARGS gpu_math_register, {lea rdi, [rel %1]}, {mov rsi, rax}
 %endmacro
 
     ; 1. gemv_q4_0.ptx
@@ -549,6 +565,7 @@ engine_load_kernels:
 %ifdef MODEL_Q2_GGUF
     LOAD_MOD_FN kn_expand_q2,     fn_expand_q2
 %endif
+    GM_ARGS gpu_math_load_card, {lea rdi, [rel ptx_fast_mod]}, {}
 
     pop     r15
     ret

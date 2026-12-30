@@ -2,7 +2,10 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
+
+/// Shorter than the browser's own limit, so a stuck API is reported as such.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Telemetry {
@@ -22,7 +25,9 @@ pub async fn fetch(
     upstream: &str,
     api_key: Option<&str>,
 ) -> Result<Telemetry, String> {
-    let mut request = client.get(format!("{upstream}/telemetry"));
+    let mut request = client
+        .get(format!("{upstream}/telemetry"))
+        .timeout(FETCH_TIMEOUT);
     if let Some(key) = api_key {
         request = request.header("authorization", format!("Bearer {key}"));
     }

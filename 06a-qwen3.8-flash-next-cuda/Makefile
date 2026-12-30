@@ -82,11 +82,18 @@ ENGINE_PTX := \
 	$(KERNELS)/hyperconnection.ptx \
 	$(KERNELS)/deltanet.ptx \
 	$(KERNELS)/attention.ptx \
-	$(KERNELS)/moe.ptx
+	$(KERNELS)/moe.ptx \
+	$(KERNELS)/decode_fast.ptx
+
+GPU_MATH_SRCS := gpu_math gpu_math_settings kernel_profile launch_router recurrent_mirror
+GPU_MATH_OBJS := $(GPU_MATH_SRCS:%=$(BUILD)/%.o)
+GPU_MATH_HDRS := $(wildcard $(SHARED_CUDA)/gpu_math_settings.h $(SHARED_CUDA)/kernel_profile.h $(SHARED_CUDA)/launch_router.h $(SHARED_CUDA)/recurrent_mirror.h)
 
 ENGINE_HDRS := \
 	model.inc \
 	$(SHARED_CUDA)/moe_account.inc \
+	$(SHARED_CUDA)/decode_timing.inc \
+	$(SHARED_CUDA)/gpu_math.inc \
 	$(SHARED)/constants.inc \
 	$(SHARED_CUDA)/cuda_driver.inc \
 	$(SHARED_CUDA)/model_format.inc \
@@ -97,15 +104,20 @@ WORKER_TARGET := $(BUILD)/flash-next-worker
 VISION_TARGET := $(BUILD)/flash-next-vision
 
 MAIN_OBJS := \
+	$(GPU_MATH_OBJS) \
 	$(BUILD)/moe_account.o \
+	$(BUILD)/decode_timing.o \
+	$(BUILD)/decode_timing_guard.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/memory_manager.o \
 	$(BUILD)/expert_cache.o \
 	$(BUILD)/expert_ram.o \
+	$(BUILD)/ram_readahead.o \
 	$(BUILD)/ram_tune.o \
 	$(BUILD)/expertCache.o \
+	$(BUILD)/expert_preload.o \
 	$(HOST_TIER_OBJ) \
 	$(CPU_OFFLOAD_OBJ) \
 	$(DECODE_PAIR_OBJ) \
@@ -113,6 +125,7 @@ MAIN_OBJS := \
 	$(BUILD)/expert_partition.o \
 	$(BUILD)/expert_cpu.o \
 	$(BUILD)/prefill_bind.o \
+	$(BUILD)/stage_copy.o \
 	$(BUILD)/prefill_split.o \
 	$(BUILD)/prefill_pipeline.o \
 	$(BUILD)/prefill_dump.o \
@@ -120,19 +133,25 @@ MAIN_OBJS := \
 	$(BUILD)/verify_parity.o \
 	$(BUILD)/prefill.o \
 	$(BUILD)/ple.o \
+	$(BUILD)/ple_parallel.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/cli_main.o
 
 WORKER_OBJS := \
+	$(GPU_MATH_OBJS) \
 	$(BUILD)/moe_account.o \
+	$(BUILD)/decode_timing.o \
+	$(BUILD)/decode_timing_guard.o \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/cuda_driver.o \
 	$(BUILD)/worker_memory_manager.o \
 	$(BUILD)/expert_cache.o \
 	$(BUILD)/expert_ram.o \
+	$(BUILD)/ram_readahead.o \
 	$(BUILD)/ram_tune.o \
 	$(BUILD)/expertCache.o \
+	$(BUILD)/expert_preload.o \
 	$(HOST_TIER_OBJ) \
 	$(CPU_OFFLOAD_OBJ) \
 	$(DECODE_PAIR_OBJ) \
@@ -140,6 +159,7 @@ WORKER_OBJS := \
 	$(BUILD)/expert_partition.o \
 	$(BUILD)/expert_cpu.o \
 	$(BUILD)/prefill_bind.o \
+	$(BUILD)/stage_copy.o \
 	$(BUILD)/prefill_split.o \
 	$(BUILD)/prefill_pipeline.o \
 	$(BUILD)/prefill_dump.o \
@@ -147,6 +167,7 @@ WORKER_OBJS := \
 	$(BUILD)/verify_parity.o \
 	$(BUILD)/prefill.o \
 	$(BUILD)/ple.o \
+	$(BUILD)/ple_parallel.o \
 	$(BUILD)/engine.o \
 	$(BUILD)/worker_main.o
 
@@ -167,6 +188,25 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 $(BUILD)/moe_account.o: $(SHARED_CUDA)/moe_account.asm $(SHARED_CUDA)/expert_dma.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/decode_timing.o: $(SHARED_CUDA)/decode_timing.c $(SHARED_CUDA)/decode_timing.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
+
+$(GPU_MATH_OBJS): $(BUILD)/%.o: $(SHARED_CUDA)/%.c $(GPU_MATH_HDRS) | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/test_gpu_math: $(SHARED_CUDA)/test_gpu_math.c $(filter-out %/gpu_math.o,$(GPU_MATH_OBJS))
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $^ -o $@
+
+# Lets the standalone kernel test drive the engine's own launch router.
+$(BUILD)/liblaunch_router.so: $(SHARED_CUDA)/launch_router.c $(SHARED_CUDA)/launch_router_probe.c $(SHARED_CUDA)/launch_router.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC $(filter %.c,$^) -o $@
+
+$(BUILD)/decode_timing_guard.o: $(SHARED_CUDA)/decode_timing_guard.asm | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/test_decode_timing: $(SHARED_CUDA)/test_decode_timing.c $(BUILD)/decode_timing.o
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $^ -o $@
+
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
@@ -186,10 +226,16 @@ $(BUILD)/expert_cache.o: $(SHARED_CUDA)/expert_cache.asm $(SHARED_CUDA)/expert_w
 $(BUILD)/expert_ram.o: $(SHARED_CUDA)/expert_ram.asm $(SHARED_CUDA)/expert_dma.inc $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/ram_readahead.o: $(SHARED_CUDA)/ram_readahead.c $(SHARED_CUDA)/ram_readahead.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -c $< -o $@
+
 $(BUILD)/ram_tune.o: $(SHARED_CUDA)/ram_tune.c $(SHARED_CUDA)/ram_tune.h | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/expertCache.o: $(SHARED_CUDA)/expertCache.c $(SHARED_CUDA)/expertCache.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/expert_preload.o: $(SHARED_CUDA)/expert_preload.c $(SHARED_CUDA)/expert_preload.h | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/test_expertCache: $(SHARED_CUDA)/test_expertCache.c $(BUILD)/expertCache.o
@@ -225,6 +271,12 @@ $(BUILD)/expert_cpu.o: $(SHARED_CUDA)/expert_cpu.asm $(SHARED_CUDA)/expert_dma.i
 $(BUILD)/prefill_bind.o: $(SHARED_CUDA)/prefill_bind.asm $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/stage_copy.o: $(SHARED_CUDA)/stage_copy.c $(SHARED_CUDA)/stage_copy.h | $(BUILD)
+	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -pthread -c $< -o $@
+
+$(BUILD)/test_stage_copy: $(SHARED_CUDA)/test_stage_copy.c $(BUILD)/stage_copy.o
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread $^ -o $@
+
 $(BUILD)/prefill_split.o: $(SHARED_CUDA)/prefill_split.asm | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
@@ -251,6 +303,12 @@ $(BUILD)/prefill.o: $(SHARED_CUDA)/prefill.asm $(SHARED_CUDA)/prefill.inc $(SHAR
 
 $(BUILD)/ple.o: $(SHARED_CUDA)/ple.asm $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/ple_parallel.o: $(SHARED_CUDA)/ple_parallel.c $(SHARED_CUDA)/ple_parallel.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -c $< -o $@
+
+$(BUILD)/test_ple_parallel: $(SHARED_CUDA)/test_ple_parallel.c $(BUILD)/ple_parallel.o $(BUILD)/ple.o $(BUILD)/memory_manager.o $(BUILD)/expertCache.o
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -no-pie -Wl,-z,noexecstack,--gc-sections $^ -pthread -o $@
 
 $(BUILD)/engine.o: $(SHARED_CUDA)/engine.asm $(SHARED_CUDA)/prefill_profile.inc $(SHARED_CUDA)/engine_dispatch.inc $(SHARED_CUDA)/decode_pair.inc $(SHARED_CUDA)/expert_dma.inc $(SHARED_CUDA)/engine_decode.inc $(SHARED_CUDA)/engine_prefill.inc $(SHARED_CUDA)/engine_verify.inc $(ENGINE_HDRS) $(ENGINE_PTX) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -324,11 +382,11 @@ $(BUILD)/test_prefill_layout: CPPFLAGS += -DTEST_Q4_DECODE_SCRATCH
 $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout: $(BUILD)/test_prefill_%: $(SHARED_CUDA)/test_prefill_%.c $(BUILD)/memory_manager.o $(BUILD)/ple.o $(BUILD)/expertCache.o
 	$(CC) $(CPPFLAGS) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--gc-sections $^ -o $@
 
-$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_ram.o $(BUILD)/ram_tune.o $(BUILD)/expertCache.o $(HOST_TIER_OBJ) $(CPU_OFFLOAD_OBJ) $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o
+$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_ram.o $(BUILD)/ram_readahead.o $(BUILD)/ram_tune.o $(BUILD)/expertCache.o $(BUILD)/expert_preload.o $(HOST_TIER_OBJ) $(CPU_OFFLOAD_OBJ) $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/stage_copy.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o $(BUILD)/decode_timing.o $(BUILD)/decode_timing_guard.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_clock_ns $(PREFILL_TEST_DEFS) $^ -pthread -o $@
 
-$(BUILD)/test_expert_ram: $(SHARED_CUDA)/test_expert_ram.c $(BUILD)/expert_ram.o $(BUILD)/ram_tune.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
-	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_mincore,--wrap=sys_mem_available $^ -o $@
+$(BUILD)/test_expert_ram: $(SHARED_CUDA)/test_expert_ram.c $(BUILD)/expert_ram.o $(BUILD)/ram_readahead.o $(BUILD)/ram_tune.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
+	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_mincore,--wrap=sys_mem_available,--wrap=sys_madvise,--wrap=ram_readahead_submit $^ -pthread -o $@
 
 $(BUILD)/test_decode_pair_engine.o: $(SHARED_CUDA)/test_decode_pair_engine.asm $(SHARED_CUDA)/decode_pair.inc $(SHARED_CUDA)/expert_dma.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -343,7 +401,7 @@ $(BUILD)/test_oracle_verify: $(SHARED_CUDA)/test_oracle_verify.c $(SHARED_CUDA)/
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack $(filter %.c %.o,$^) -o $@
 
 ifneq ($(filter pipeline layered,$(PREFILL)),)
-$(BUILD)/test_prefill_pair: $(SHARED_CUDA)/test_prefill_pair.c $(BUILD)/prefill_pipeline.o $(BUILD)/prefill_split.o $(BUILD)/prefill_bind.o $(BUILD)/prefill.o
+$(BUILD)/test_prefill_pair: $(SHARED_CUDA)/test_prefill_pair.c $(BUILD)/prefill_pipeline.o $(BUILD)/prefill_split.o $(BUILD)/prefill_bind.o $(BUILD)/stage_copy.o $(BUILD)/prefill.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=pthread_create $(PREFILL_TEST_DEFS) $^ -pthread -o $@
 
 test-cpu: $(BUILD)/test_prefill_pair
@@ -355,8 +413,8 @@ $(BUILD)/test_moe_account: $(SHARED_CUDA)/test_moe_account.c $(BUILD)/moe_accoun
 $(BUILD)/test_moe_worker.o: $(SHARED_CUDA)/test_moe_worker.asm $(ENGINE_HDRS) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/test_moe_worker: $(BUILD)/test_moe_worker.o $(BUILD)/worker_main.o $(BUILD)/moe_account.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
-	$(LD) -z noexecstack $^ -o $@
+$(BUILD)/test_moe_worker: $(BUILD)/test_moe_worker.o $(BUILD)/worker_main.o $(BUILD)/moe_account.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o $(BUILD)/decode_timing.o $(BUILD)/decode_timing_guard.o
+	$(LD) $(LDFLAGS) $^ -lc -o $@
 
 PREFILL_TEST_DEFS := $(filter -DPREFILL_PAIR -DPREFILL_WIDE -DHOST_TIER,$(AFLAGS))
 
@@ -370,11 +428,13 @@ test-host-tier: $(BUILD)/test_expert_host_tier
 test-gem-avx2: $(BUILD)/test_expert_gem_avx2
 	$(BUILD)/test_expert_gem_avx2
 
-test-cpu: $(BUILD)/test_layer_dump $(BUILD)/test_prompt_draft $(BUILD)/test_prefill_ram_probe $(BUILD)/test_expert_host_tier $(BUILD)/test_expert_gem_avx2 $(BUILD)/test_verify_parity $(BUILD)/test_ram_tune $(BUILD)/test_expertCache
+test-cpu: $(BUILD)/test_gpu_math $(BUILD)/test_decode_timing $(BUILD)/test_layer_dump $(BUILD)/test_prompt_draft $(BUILD)/test_prefill_ram_probe $(BUILD)/test_expert_host_tier $(BUILD)/test_expert_gem_avx2 $(BUILD)/test_verify_parity $(BUILD)/test_ram_tune $(BUILD)/test_expertCache $(BUILD)/test_ple_parallel $(BUILD)/test_stage_copy
 test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout $(BUILD)/test_expert_cache $(BUILD)/test_expert_ram $(BUILD)/test_moe_account $(BUILD)/test_moe_worker $(BUILD)/test_decode_pair $(BUILD)/test_oracle_verify $(BUILD)/test_prefill $(BUILD)/test_expert_lookahead $(BUILD)/test_cli_live
 	$(BUILD)/test_verify_parity
 	$(BUILD)/test_ram_tune
 	$(BUILD)/test_expertCache
+	$(BUILD)/test_ple_parallel
+	$(BUILD)/test_stage_copy
 	$(BUILD)/test_cli_live
 	$(BUILD)/test_prompt_draft
 	$(BUILD)/test_prefill_ram_probe
@@ -385,6 +445,9 @@ test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_pr
 	$(BUILD)/test_prefill_layout
 	$(BUILD)/test_prefill
 	$(BUILD)/test_moe_account
+	$(BUILD)/test_decode_timing
+	$(BUILD)/test_gpu_math
+	PYTHONDONTWRITEBYTECODE=1 python3 $(KERNELS)/gen/build.py --check
 	$(BUILD)/test_expert_ram
 	$(BUILD)/test_expert_ram pressure
 	python3 $(SHARED_CUDA)/compare_layer_residual.py --self-test $(BUILD)/test_layer_dump
@@ -402,6 +465,7 @@ test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_pr
 	$(BUILD)/test_expert_cache slru_scan
 	$(BUILD)/test_expert_cache tinylfu_age
 	$(BUILD)/test_expert_cache evictions
+	$(BUILD)/test_expert_cache preload
 ifeq ($(SUPERCHUNK),1)
 	$(BUILD)/test_expert_cache loan
 	$(BUILD)/test_expert_cache loan_lru

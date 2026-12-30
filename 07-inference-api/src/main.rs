@@ -5,6 +5,7 @@ mod expert_cache;
 mod model;
 mod moe;
 mod prefix_checkpoint;
+mod prefix_delta;
 mod prefix_ram;
 mod prefix_retention;
 mod pretokenize;
@@ -170,6 +171,26 @@ async fn expert_cache(State(app): State<App>) -> Json<expert_cache::ExpertCacheR
         persisted: app.expert_cache.snapshot(),
         live: app.queue.latest_expert_cache_live(),
     })
+}
+
+async fn decode_timing(
+    State(app): State<App>,
+    query: Result<
+        axum::extract::Query<moe::decode_summary::Filter>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Response {
+    let filter = match query {
+        Ok(axum::extract::Query(filter)) => filter,
+        Err(rejection) => return failure(400, &rejection.body_text()),
+    };
+    match filter.validate() {
+        Ok(filter) => {
+            let samples = app.queue.decode_samples(&filter);
+            Json(moe::decode_summary::report(filter, &samples)).into_response()
+        }
+        Err(error) => failure(400, &error.to_string()),
+    }
 }
 
 async fn metrics(State(app): State<App>) -> String {
@@ -438,6 +459,7 @@ async fn openapi() -> Json<Value> {
         "/metrics",
         "/telemetry",
         "/expert-cache",
+        "/decode-timing",
         "/openapi.json",
     ] {
         paths[path] = json!({"get":{"responses":{"200":{"description":"Successful request"}}}});
@@ -449,6 +471,14 @@ async fn openapi() -> Json<Value> {
         paths[path]["parameters"] =
             json!([{"name":param,"in":"path","required":true,"schema":{"type":kind}}]);
     }
+    paths["/decode-timing"]["get"] = json!({
+        "summary": "Where writing time went across the last 1,000 requests",
+        "parameters": moe::decode_summary::FILTERS.map(|(name, kind, description)| json!({
+            "name":name,"in":"query","required":false,"description":description,"schema":{"type":kind}
+        })),
+        "responses":{"200":{"description":"Summary, groups, GPU work, experts, breakdowns and trend"},
+            "400":{"description":"Invalid filter"}}
+    });
     paths["/queue/{id}"]["delete"] =
         json!({"responses":{"204":{"description":"Cancellation requested"}}});
     for (path, input) in [
@@ -558,6 +588,7 @@ fn routes(app: App) -> Router {
         .route("/metrics", get(metrics))
         .route("/telemetry", get(telemetry))
         .route("/expert-cache", get(expert_cache))
+        .route("/decode-timing", get(decode_timing))
         .nest("/dashboard", dashboard_ui_redirects())
         .merge(legacy_dashboard_redirects())
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
@@ -613,11 +644,12 @@ async fn main() -> io::Result<()> {
         }
     };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    let (model, adapter, engine, expert_cache): (
+    let (model, adapter, engine, expert_cache, checkpoints): (
         &str,
         &'static dyn model::Adapter,
         Option<engine::Engine>,
         expert_cache::ExpertCacheSource,
+        Option<Arc<prefix_checkpoint::PrefixCheckpoints>>,
     ) = match args.as_slice() {
         [arg] if arg == "--mock" => {
             let delay = Duration::from_millis(setting("MOCK_DELAY_MS", 10)? as u64);
@@ -635,6 +667,7 @@ async fn main() -> io::Result<()> {
                 &model::PlainText,
                 None,
                 expert_cache::ExpertCacheSource::from_env(None),
+                None,
             )
         }
         [worker, model_path, _] => {
@@ -648,8 +681,9 @@ async fn main() -> io::Result<()> {
                 .ok();
             let cache = expert_cache::ExpertCacheSource::from_env(Some(model_path.as_ref()));
             let backend = worker::Worker::start(args, qwen::Qwen).await?;
+            let checkpoints = backend.checkpoints();
             tokio::spawn(queue.clone().run(backend));
-            (qwen::MODEL, &qwen::Qwen, engine, cache)
+            (qwen::MODEL, &qwen::Qwen, engine, cache, checkpoints)
         }
         [worker, model_path, ple, flag, gguf] if flag == "--q2-gguf" || flag == "--q2-gguf-512k" => {
             if batch.max_batch > 1 {
@@ -668,8 +702,9 @@ async fn main() -> io::Result<()> {
             let cache = expert_cache::ExpertCacheSource::from_env(Some(model_path.as_ref()));
             let files = vec![worker.clone(), model_path.clone(), ple.clone(), gguf.clone()];
             let backend = worker::Worker::start(files, *profile).await?;
+            let checkpoints = backend.checkpoints();
             tokio::spawn(queue.clone().run(backend));
-            ("qwen3.8-flash-next", profile, engine, cache)
+            ("qwen3.8-flash-next", profile, engine, cache, checkpoints)
         }
         [worker, model_path, ple, flag] if flag == "--dual-gpu" => {
             if batch.max_batch > 1 {
@@ -683,8 +718,15 @@ async fn main() -> io::Result<()> {
             let cache = expert_cache::ExpertCacheSource::from_env(Some(model_path.as_ref()));
             let files = vec![worker.clone(), model_path.clone(), ple.clone()];
             let backend = worker::Worker::start(files, qwen::Profile::FlashNextQ4).await?;
+            let checkpoints = backend.checkpoints();
             tokio::spawn(queue.clone().run(backend));
-            ("qwen3.8-flash-next", &qwen::Profile::FlashNextQ4, engine, cache)
+            (
+                "qwen3.8-flash-next",
+                &qwen::Profile::FlashNextQ4,
+                engine,
+                cache,
+                checkpoints,
+            )
         }
         _ => {
             return Err(io::Error::other(
@@ -692,9 +734,13 @@ async fn main() -> io::Result<()> {
             ));
         }
     };
+    let (flush_stop_tx, flush_stop_rx) = tokio::sync::watch::channel(false);
+    let flusher = checkpoints
+        .as_ref()
+        .map(|store| store.spawn_flusher(flush_stop_rx));
     eprintln!("serving {model} at http://{}", listener.local_addr()?);
     let counters = queue.clone();
-    axum::serve(
+    let served = axum::serve(
         listener,
         routes(App {
             queue,
@@ -732,5 +778,17 @@ async fn main() -> io::Result<()> {
         tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=terminate.recv()=>{} }
         eprintln!("draining accepted requests");
     })
-    .await
+    .await;
+    let _ = flush_stop_tx.send(true);
+    if let Some(handle) = flusher {
+        let _ = handle.await;
+    }
+    if let Some(store) = checkpoints {
+        match tokio::task::spawn_blocking(move || store.flush_all()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => eprintln!("prefix_disk shutdown flush failed: {err}"),
+            Err(err) => eprintln!("prefix_disk shutdown flush join failed: {err}"),
+        }
+    }
+    served
 }

@@ -1254,6 +1254,13 @@ impl Queue {
         self.state.lock().unwrap().history.clone()
     }
 
+    pub(crate) fn decode_samples(
+        &self,
+        filter: &crate::moe::decode_summary::Filter,
+    ) -> Vec<crate::moe::decode_summary::Sample> {
+        filter.select(&self.state.lock().unwrap().history)
+    }
+
     pub fn comparison(&self) -> Option<crate::anchors::Comparison> {
         self.state.lock().unwrap().comparison.clone()
     }
@@ -1341,8 +1348,12 @@ impl Queue {
     fn record_completion(&self, mut job: Job, result: &std::io::Result<()>, queue_ms: u64, worker_ms: u64, single: bool) {
         let t = &job.telemetry;
         let mut prefill_experts = None;
+        let mut decode_experts = None;
+        let mut decode_timing = None;
         if result.is_ok() && t.complete && !t.failed {
             prefill_experts = job.moe.prefill_account();
+            decode_experts = job.moe.decode_account();
+            decode_timing = job.moe.decode_timing();
             self.reports.lock().unwrap().publish(
                 job.entry.id,
                 job.conversation_id.as_deref(),
@@ -1399,6 +1410,8 @@ impl Queue {
                 "id":job.entry.id,"status":status,"queue_ms":queue_ms,"worker_ms":worker_ms,
                 "first_ms":t.first_ms,"prompt":t.prompt,"cached":t.cached,"generated":t.generated,
                 "prefill_experts":prefill_experts,
+                "decode_experts":decode_experts,
+                "decode_timing":decode_timing,
                 "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
             }));
             s.corrections += u64::from(job.is_correction());

@@ -1,0 +1,83 @@
+#include "gpu_math_settings.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "launch_router.h"
+
+static const char *const names[FEATURE_COUNT] = {
+    "local_state", "local_residual", "project", "mixer", "linear",
+    "router", "shared", "attention", "argmax"};
+
+const char *gpu_math_feature_name(int index) { return names[index]; }
+
+static uint32_t find_feature(const char *name)
+{
+    for (int i = 0; i < FEATURE_COUNT; i++)
+        if (strcmp(names[i], name) == 0)
+            return 1u << i;
+    return 0;
+}
+
+static bool parse_interval(const char *digits, uint32_t *every)
+{
+    char *end;
+    errno = 0;
+    unsigned long value = strtoul(digits, &end, 10);
+    if (*digits < '0' || *digits > '9' || *end || errno || value > 1000000)
+        return false;
+    *every = (uint32_t)value;
+    return true;
+}
+
+static bool apply_entry(const char *entry, uint32_t all, GpuMathSettings *settings)
+{
+    static const char profile[] = "profile=";
+    if (strcmp(entry, "all") == 0) {
+        settings->features = all;
+        return true;
+    }
+    if (strcmp(entry, "none") == 0) {
+        settings->features = 0;
+        return true;
+    }
+    if (strncmp(entry, profile, sizeof profile - 1) == 0)
+        return parse_interval(entry + sizeof profile - 1, &settings->profile_every);
+    bool remove = entry[0] == '-';
+    uint32_t feature = find_feature(entry + remove);
+    if (!feature)
+        return false;
+    settings->features = remove ? settings->features & ~feature : settings->features | feature;
+    return true;
+}
+
+bool gpu_math_parse(const char *text, uint32_t all, GpuMathSettings *settings)
+{
+    char buffer[256];
+    if (strlen(text) >= sizeof buffer)
+        return false;
+    strcpy(buffer, text);
+    GpuMathSettings parsed = *settings;
+    for (char *entry = strtok(buffer, ", \t\r\n"); entry; entry = strtok(NULL, ", \t\r\n"))
+        if (!apply_entry(entry, all, &parsed))
+            return false;
+    *settings = parsed;
+    return true;
+}
+
+bool gpu_math_load(const char *text, const char *path, uint32_t all, GpuMathSettings *settings)
+{
+    if (!path || !*path)
+        return !text || gpu_math_parse(text, all, settings);
+    char buffer[256];
+    FILE *file = fopen(path, "r");
+    if (!file)
+        return false;
+    size_t length = fread(buffer, 1, sizeof buffer - 1, file);
+    bool complete = feof(file) != 0;
+    fclose(file);
+    buffer[length] = '\0';
+    return complete && gpu_math_parse(buffer, all, settings);
+}

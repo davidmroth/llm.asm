@@ -184,9 +184,11 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     mov     r12, rax
     ; Start RAM readahead for this layer's likely experts while attention runs.
     extern expert_ram_prefetch_layer
+    DT_ENTER DT_READAHEAD
     mov     rdi, r12
     mov     esi, ebp
     call    expert_ram_prefetch_layer
+    DT_ENTER DT_LAUNCH
 
 %ifdef EXPERT_LOOKAHEAD
     mov     dword [rsp + 4], 0
@@ -334,6 +336,16 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
 
    TAIL_SLAB add
 .do_attn_hc:
+%ifdef MOE_ACCOUNT
+    ; Sampled spans include the hyper-connection mixing around each block.
+    cmp     dword [r12 + LD_LAYER_TYPE], LAYER_FULL_ATTN
+    je      .time_full_attn
+    DT_GPU_BEGIN DT_GPU_LINEAR
+    jmp     .attn_timed
+.time_full_attn:
+    DT_GPU_BEGIN DT_GPU_FULL
+.attn_timed:
+%endif
     TRACE_LAYER serial, 'I', g_d_h, [rel g_cfg_hc_d]
     ; --- 3b. Attention Hyper-Connection ---
     mov     rdi, [r12 + LD_AHC_NORM]
@@ -773,6 +785,8 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     TRACE_LAYER serial, 'Y', g_d_y, [rel g_cfg_hidden]
     call    run_hc_inject
     TRACE_LAYER serial, 'A', g_d_h, [rel g_cfg_hc_d]
+    DT_GPU_END
+    DT_GPU_BEGIN DT_GPU_ROUTING
 
     ; --- 3d. MLP Hyper-Connection ---
     mov     rdi, [r12 + LD_MHC_NORM]
@@ -791,6 +805,18 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     mov     ecx, [rel g_cfg_nexp]
     mov     r8d, [rel g_cfg_hidden]
     call    run_gemv_f32
+%ifdef GPU_MATH
+    ; The shared gate reads the same input, so both projections can share a launch.
+    cmp     byte [rel gpu_math_early_gate], 0
+    je      .gate_later
+    mov     rdi, [r12 + LD_SH_GATE_W]
+    mov     rsi, [rel g_d_x]
+    mov     rdx, [rel g_d_sh_glogit]
+    mov     ecx, 1
+    mov     r8d, [rel g_cfg_hidden]
+    call    run_gemv_f32
+.gate_later:
+%endif
 
     mov     rax, [rel g_d_router]
     mov     [rel g_kargs + 0], rax
@@ -833,12 +859,19 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     jmp     .experts_done
 .serial_experts:
 %endif
+    GM_ACTIVE gpu_math_flush
+    DT_GPU_END
+    DT_ENTER DT_GPU_WAIT
     mov     rdi, r12
     mov     esi, ebp
     call    expert_cache_prepare_decode
+    DT_ENTER DT_LAUNCH
+    DT_GPU_BEGIN DT_GPU_EXPERTS
     mov     r13, rax
     mov     edi, [rel g_cfg_topk]
     call    run_routed_experts
+    DT_GPU_END
+    DT_GPU_BEGIN DT_GPU_SHARED
 %ifdef EXPERIMENTAL_DECODE_PAIR
 .experts_done:
 %endif
@@ -879,12 +912,17 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     mov     r9d, [rel g_cfg_sh_inter]
     call    run_gemv_q4
 
+%ifdef GPU_MATH
+    cmp     byte [rel gpu_math_early_gate], 0
+    jne     .gate_ready
+%endif
     mov     rdi, [r12 + LD_SH_GATE_W]
     mov     rsi, [rel g_d_x]
     mov     rdx, [rel g_d_sh_glogit]
     mov     ecx, 1
     mov     r8d, [rel g_cfg_hidden]
     call    run_gemv_f32
+.gate_ready:
 
     mov     rax, [rel g_d_y]
     mov     [rel g_kargs + 0], rax
@@ -905,6 +943,7 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
 
     call    run_hc_inject
     TRACE_LAYER serial, 'E', g_d_h, [rel g_cfg_hc_d]
+    DT_GPU_END
 
 %ifdef EXPERT_LOOKAHEAD
     cmp     qword [rsp + 24], 0
@@ -928,8 +967,10 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     cmp     eax, [rel g_cfg_nlayers]
     jae     .no_next_ram
     extern expert_ram_prefetch_ahead
+    DT_ENTER DT_READAHEAD
     mov     edi, ebp
     call    expert_ram_prefetch_ahead
+    DT_ENTER DT_LAUNCH
 .no_next_ram:
 
     inc     ebp
@@ -954,6 +995,7 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     cmp     dword [rsp + 0], 0
     je      .rec_done
 
+    DT_ENTER DT_SELECT
     call    engine_launch_head
 .rec_done:
     add     rsp, 40
@@ -1009,6 +1051,7 @@ qwen4_forward_token:
     mov     edx, 4
     mov     rcx, [rel g_stream]
     call    cuda_htod_async
+    DT_ENTER DT_LAUNCH
 
     ; 4. Execute all layers (CUDA Graph when resident, direct launch when host-cached)
 %ifdef MODEL_Q2_GGUF
@@ -1040,8 +1083,10 @@ qwen4_forward_token:
     call    cuda_graph_launch
     jmp     .post_pass
 .direct_pass:
+    GM_ALWAYS gpu_math_begin_pass
     mov     edi, [rsp + 8]
     call    record_forward_pass
+    GM_ACTIVE gpu_math_flush
 .post_pass:
 
     ; 5. Download 4-byte next_token (only if compute_logits != 0) & sync stream
@@ -1056,12 +1101,15 @@ qwen4_forward_token:
 
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
+    GM_ACTIVE gpu_math_end_pass
     mov     eax, [rel g_out_tok_host]
     jmp     .fwd_ret
 
 .sync_only:
+    DT_ENTER DT_GPU_WAIT
     mov     rdi, [rel g_stream]
     call    cuda_stream_sync
+    GM_ACTIVE gpu_math_end_pass
     xor     eax, eax
 
 .fwd_ret:

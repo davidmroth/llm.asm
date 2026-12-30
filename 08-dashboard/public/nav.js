@@ -138,7 +138,7 @@
   }
 
   if (!document.getElementById('poll-state')) {
-    fetch('/dashboard/data', { cache: 'no-store' })
+    fetch('/dashboard/data?scope=chrome', { cache: 'no-store' })
       .then(response => response.ok ? response.json() : null)
       .then(snapshot => { if (snapshot) fillChrome(snapshot); })
       .catch(() => {});

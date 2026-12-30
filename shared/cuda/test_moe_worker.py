@@ -10,8 +10,9 @@ def words(*values):
     return struct.pack(f"<{len(values)}I", *values)
 
 
-def run_worker(measured, requests, evict=False):
-    env = {**os.environ, "ASM_MOE_V1": str(int(measured))}
+def run_worker(measured, requests, evict=False, timing=False):
+    env = {**os.environ, "ASM_MOE_V1": str(int(measured)),
+           "ASM_DECODE_TIMING_V1": str(int(timing))}
     if evict:
         env["ASM_MOE_EVICT_V1"] = "1"
     process = subprocess.run(
@@ -32,6 +33,8 @@ HEADER = b"Q4W4" + words(524288 | (1 << 31))
 EVICT_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 30))
 TRAILER = b"MOE1" + words(98624)
 EVICT_TRAILER = b"EVC1" + words(98304)
+TIMING_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 28))
+TIMING_TRAILER = b"DEC1" + words(288)
 
 
 class WorkerAccountingTests(unittest.TestCase):
@@ -68,6 +71,41 @@ class WorkerAccountingTests(unittest.TestCase):
     def test_evict_env_without_moe_v1_stays_legacy(self):
         self.assertEqual(
             run_worker(False, GENERATE, evict=True),
+            b"Q4W4" + words(524288) + OUTPUT,
+        )
+
+    def test_decode_timing_precedes_moe1_and_resets_per_reply(self):
+        response = run_worker(True, GENERATE + PROMPT + words(0), timing=True)
+        start = len(TIMING_HEADER + OUTPUT)
+        assert response[:start] == TIMING_HEADER + OUTPUT
+        first, rest = self.split_timing(response[start:])
+        assert first[0] == 1
+        assert first[1] == sum(first[6:15]) + sum(first[21:30])
+        assert first[20] == 4096
+        assert rest[:8] == words(2, 0)
+        second, rest = self.split_timing(rest[8:])
+        assert second[0] == 0 and second[1] == 0
+        assert rest == b""
+
+    def test_skipped_reply_sends_an_empty_timing_report(self):
+        skipped = words((1 << 27) | 1) + GENERATE[4:]
+        response = run_worker(True, skipped + GENERATE, timing=True)
+        start = len(TIMING_HEADER + OUTPUT)
+        first, rest = self.split_timing(response[start:])
+        self.assertEqual(first[0], 0)
+        second, _ = self.split_timing(rest[len(OUTPUT):])
+        self.assertEqual(second[0], 1)
+
+    def split_timing(self, response):
+        assert response[:8] == TIMING_TRAILER
+        report = struct.unpack_from("<36Q", response, 8)
+        end = 8 + 288
+        assert response[end:end + 8] == TRAILER
+        return report, response[end + 8 + 98624:]
+
+    def test_decode_timing_without_moe_v1_stays_legacy(self):
+        self.assertEqual(
+            run_worker(False, GENERATE, timing=True),
             b"Q4W4" + words(524288) + OUTPUT,
         )
 

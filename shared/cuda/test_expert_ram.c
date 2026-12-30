@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "ram_readahead.h"
 
 enum { LAYERS = 2, EXPERTS = 160, BUNDLE = 8192, TILES = EXPERTS };
 static uint64_t available_bytes = 16ULL << 30;
@@ -39,10 +40,47 @@ extern uint64_t g_ram_prefetch_hits;
 extern uint64_t g_ram_prefetch_wasted;
 
 extern int __real_sys_mincore(void *addr, uint64_t length, unsigned char *vec);
+extern int __real_sys_madvise(void *addr, uint64_t length, int advice);
 
 static int g_wrap_mincore;
 static int g_wrap_flip;
 static uint64_t g_wrap_calls;
+
+static int g_record_madvise;
+static uint64_t g_madv_calls;
+static uint64_t g_madv_total_bytes;
+static uint64_t g_madv_max_chunk;
+static uintptr_t g_madv_expected_next;
+static int g_madv_contiguous;
+
+/* Trap unless every caller honors the 16-byte stack alignment C requires. */
+__asm__(".text\n"
+        ".globl __wrap_ram_readahead_submit\n"
+        "__wrap_ram_readahead_submit:\n"
+        "lea 8(%rsp), %rax\n"
+        "test $15, %al\n"
+        "jz __real_ram_readahead_submit\n"
+        "ud2\n");
+
+int __wrap_sys_madvise(void *addr, uint64_t length, int advice) {
+    if (g_record_madvise && advice == MADV_WILLNEED) {
+        if (g_madv_calls == 0) {
+            g_madv_expected_next = (uintptr_t)addr + length;
+            g_madv_contiguous = 1;
+        } else if ((uintptr_t)addr != g_madv_expected_next) {
+            g_madv_contiguous = 0;
+        } else {
+            g_madv_expected_next += length;
+        }
+        g_madv_calls++;
+        g_madv_total_bytes += length;
+        if (length > g_madv_max_chunk) {
+            g_madv_max_chunk = length;
+        }
+        return 0;
+    }
+    return __real_sys_madvise(addr, length, advice);
+}
 
 int __wrap_sys_mincore(void *addr, uint64_t length, unsigned char *vec) {
     g_wrap_calls++;
@@ -367,6 +405,61 @@ static void test_decode_prefetch_hit_and_waste_are_scored(void) {
     assert(g_ram_prefetch_wasted > wasted_before);
 }
 
+static void test_willneed_chunks_large_bundles_at_128k(void) {
+    const uint64_t big_bundle = 307200; /* 300 KiB = 128 KiB + 128 KiB + 44 KiB */
+    uint8_t *big_slab = mmap(NULL, big_bundle * 2, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(big_slab != MAP_FAILED);
+
+    uint8_t *saved_base = g_exp_host_base;
+    uint64_t saved_bundle = g_exp_bundle_bytes;
+    g_exp_host_base = big_slab;
+    g_exp_bundle_bytes = big_bundle;
+
+    reset_vram_map();
+    uint32_t experts[] = {0};
+    write_tasks(experts, 1);
+    g_pf_cur_layer = 0;
+    assert(madvise(big_slab, big_bundle, MADV_DONTNEED) == 0);
+
+    ram_readahead_drain();
+    g_record_madvise = 1;
+    g_madv_calls = 0;
+    g_madv_total_bytes = 0;
+    g_madv_max_chunk = 0;
+    g_madv_contiguous = 0;
+    uint64_t pref_before = g_expert_ram_prefetches;
+
+    expert_ram_touch_prefill();
+    ram_readahead_drain();
+
+    g_record_madvise = 0;
+    assert(g_expert_ram_prefetches == pref_before + 1);
+    assert(g_madv_calls == 3);
+    assert(g_madv_total_bytes == big_bundle);
+    assert(g_madv_max_chunk == 131072);
+    assert(g_madv_contiguous == 1);
+
+    /* Verify clean shutdown and lazy restart on subsequent submit. */
+    ram_readahead_shutdown();
+    g_record_madvise = 1;
+    g_madv_calls = 0;
+    g_madv_total_bytes = 0;
+    g_madv_max_chunk = 0;
+    g_madv_contiguous = 0;
+    ram_readahead_submit(big_slab, big_bundle);
+    ram_readahead_drain();
+    g_record_madvise = 0;
+    assert(g_madv_calls == 3);
+    assert(g_madv_total_bytes == big_bundle);
+    assert(g_madv_max_chunk == 131072);
+    assert(g_madv_contiguous == 1);
+
+    g_exp_host_base = saved_base;
+    g_exp_bundle_bytes = saved_bundle;
+    munmap(big_slab, big_bundle * 2);
+}
+
 static void test_pressure_only_allows_whole_bundles_above_reserve(void) {
     prepare_cold_routes();
     available_bytes = (8ULL << 30) + 3 * BUNDLE - 1;
@@ -391,6 +484,7 @@ int main(int argc, char **argv) {
     expert_ram_init();
     if (argc == 2 && !strcmp(argv[1], "pressure")) {
         test_pressure_only_allows_whole_bundles_above_reserve();
+        ram_readahead_shutdown();
         return 0;
     }
     test_dropped_pages_leave_ram();
@@ -412,6 +506,8 @@ int main(int argc, char **argv) {
     test_heat_min_skips_lukewarm_experts();
     test_lookahead_prefetches_the_next_layer();
     test_decode_prefetch_hit_and_waste_are_scored();
+    test_willneed_chunks_large_bundles_at_128k();
+    ram_readahead_shutdown();
     puts("expert ram prefetch ok");
     return 0;
 }

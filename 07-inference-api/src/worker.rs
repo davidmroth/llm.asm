@@ -142,7 +142,9 @@ fn discovery_tracks_non_adjacent_forks_and_expires_old_inputs() {
 pub struct Worker {
     moe: bool,
     evict: bool,
-    checkpoints: Option<crate::prefix_checkpoint::PrefixCheckpoints>,
+    timing: bool,
+    delta: bool,
+    checkpoints: Option<std::sync::Arc<crate::prefix_checkpoint::PrefixCheckpoints>>,
     encoder: Option<Command>,
     cache: bool,
     discovery: Option<Discovery>,
@@ -154,6 +156,18 @@ pub struct Worker {
 
 impl Worker {
     pub async fn start(command: Vec<OsString>, profile: crate::qwen::Profile) -> io::Result<Self> {
+        Self::start_with_checkpoints(command, profile, None).await
+    }
+
+    pub fn checkpoints(&self) -> Option<std::sync::Arc<crate::prefix_checkpoint::PrefixCheckpoints>> {
+        self.checkpoints.clone()
+    }
+
+    async fn start_with_checkpoints(
+        command: Vec<OsString>,
+        profile: crate::qwen::Profile,
+        existing_checkpoints: Option<std::sync::Arc<crate::prefix_checkpoint::PrefixCheckpoints>>,
+    ) -> io::Result<Self> {
         let cache = match std::env::var("PREFIX_CACHE").as_deref() {
             Ok("0") => false,
             Ok("1") | Err(std::env::VarError::NotPresent) => true,
@@ -182,11 +196,15 @@ impl Worker {
             _ => return Err(io::Error::other("PREFIX_ANCHORS must be 0 or 1")),
         }
         let anchors_enabled = discovery.as_ref().is_some_and(|d| d.anchors.is_some());
-        let checkpoints = crate::prefix_checkpoint::PrefixCheckpoints::from_env(
-            anchors_enabled,
-            &command,
-            profile,
-        )?;
+        let checkpoints = match existing_checkpoints {
+            Some(store) => Some(store),
+            None => crate::prefix_checkpoint::PrefixCheckpoints::from_env(
+                anchors_enabled,
+                &command,
+                profile,
+            )?
+            .map(std::sync::Arc::new),
+        };
         let mode = checkpoints
             .as_ref()
             .map(|c| c.protocol_mode())
@@ -198,6 +216,8 @@ impl Worker {
             .env_remove("API_KEY")
             .env("ASM_MOE_V1", "1")
             .env("ASM_MOE_EVICT_V1", "1")
+            .env("ASM_DECODE_TIMING_V1", "1")
+            .env("ASM_SNAP_DELTA_V1", "1")
             .args(&command[1..3])
             .args(mode)
             .args(profile.expert_flag())
@@ -213,13 +233,20 @@ impl Worker {
         let context = socket.read_u32_le().await?;
         let moe = context & crate::moe::CAPABILITY != 0;
         let evict = moe && (context & crate::moe::EVICT_CAPABILITY != 0);
-        let mask = crate::moe::CAPABILITY | crate::moe::EVICT_CAPABILITY;
+        let timing = moe && (context & crate::moe::decode_timing::CAPABILITY != 0);
+        let delta = checkpoints.is_some() && (context & crate::prefix_delta::CAPABILITY != 0);
+        let mask = crate::moe::CAPABILITY
+            | crate::moe::EVICT_CAPABILITY
+            | crate::moe::decode_timing::CAPABILITY
+            | crate::prefix_delta::CAPABILITY;
         if version != expected || context & !mask != profile.context() {
             return Err(io::Error::other("incompatible Qwen worker"));
         }
         Ok(Self {
             moe,
             evict,
+            timing,
+            delta,
             checkpoints,
             encoder: crate::vision::command(profile)?,
             cache,
@@ -244,11 +271,17 @@ impl Backend for Worker {
         if self.process.try_wait()?.is_none() {
             self.process.kill().await?;
         }
-        *self = Self::start(self.command.clone(), self.profile).await?;
+        *self = Self::start_with_checkpoints(
+            self.command.clone(),
+            self.profile,
+            self.checkpoints.clone(),
+        )
+        .await?;
         Ok(())
     }
 
     async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
+        let _checkpoint_activity = self.checkpoints.as_ref().map(|c| c.begin_request());
         let start = tokio::time::Instant::now();
         let mut first = None;
         let mut last = start;
@@ -393,7 +426,8 @@ impl Backend for Worker {
             }
             frame = consume_snapshots(
                 socket,
-                self.checkpoints.as_ref(),
+                self.checkpoints.as_deref(),
+                self.delta,
                 vision,
                 &checkpoint_tokens,
                 frame,
@@ -455,6 +489,10 @@ impl Backend for Worker {
         };
         // Even a cancelled grant has a trailer. Drain it before the next prompt.
         if self.moe {
+            if self.timing {
+                job.moe
+                    .include_timing(crate::moe::decode_timing::read_timing(socket).await?);
+            }
             job.moe.include(crate::moe::read_pass(socket).await?);
             if self.evict {
                 job.moe
@@ -628,6 +666,7 @@ impl crate::scheduler::BatchBackend for MockBatch {
 async fn consume_snapshots(
     socket: &mut UnixStream,
     checkpoints: Option<&crate::prefix_checkpoint::PrefixCheckpoints>,
+    delta: bool,
     vision: bool,
     tokens: &[u8],
     mut frame: u32,
@@ -639,7 +678,9 @@ async fn consume_snapshots(
         && frame == crate::q4w4::SNAPSHOT
         && let Some(checkpoints) = checkpoints
     {
-        checkpoints.handle_snapshot(socket, tokens).await?;
+        checkpoints
+            .handle_snapshot_delta(socket, tokens, delta)
+            .await?;
         frame = socket.read_u32_le().await?;
     }
     Ok(frame)
@@ -714,9 +755,10 @@ async fn snapshot_frames_read_trailing_progress_without_extra_grant_word() {
         assert!(res.is_err(), "API sent an unexpected extra grant word: {res:?}");
     });
 
-    let trailing = consume_snapshots(&mut api, Some(&store), false, &tokens, crate::q4w4::SNAPSHOT)
-        .await
-        .unwrap();
+    let trailing =
+        consume_snapshots(&mut api, Some(&store), false, false, &tokens, crate::q4w4::SNAPSHOT)
+            .await
+            .unwrap();
     assert_eq!(trailing, crate::q4w4::PREFILL_PROGRESS);
     writer.await.unwrap();
     assert_eq!(store.find(&tokens).unwrap().unwrap().0, 512);
@@ -725,7 +767,7 @@ async fn snapshot_frames_read_trailing_progress_without_extra_grant_word() {
 #[tokio::test]
 async fn snapshot_frame_with_vision_or_disabled_store_is_not_consumed() {
     let (mut api, _worker) = UnixStream::pair().unwrap();
-    let out = consume_snapshots(&mut api, None, false, &[], crate::q4w4::SNAPSHOT)
+    let out = consume_snapshots(&mut api, None, false, false, &[], crate::q4w4::SNAPSHOT)
         .await
         .unwrap();
     assert_eq!(out, crate::q4w4::SNAPSHOT);

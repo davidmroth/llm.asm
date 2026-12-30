@@ -30,12 +30,21 @@
     }
   });
 </script>
-<link rel="stylesheet" href="/dashboard/dashboard.css?v=15">
-<link rel="stylesheet" href="/dashboard/nav.css?v=15">
-<script src="/dashboard/nav.js?v=15" defer></script>
+<link rel="stylesheet" href="/dashboard/dashboard.css?v=16">
+<link rel="stylesheet" href="/dashboard/nav.css?v=16">
+<script src="/dashboard/nav.js?v=16" defer></script>
 </head>
 <body>
-<main>
+<div id="page-loader" class="page-loader" data-state="loading">
+  <div class="page-loader-body" role="status" aria-live="polite">
+    <span class="spinner" aria-hidden="true"></span>
+    <p class="page-loader-title" data-loader="title">Loading dashboard…</p>
+    <p class="page-loader-detail" data-loader="detail"></p>
+  </div>
+  <button type="button" class="page-loader-retry" data-loader="retry" hidden>Try again</button>
+</div>
+<script>if (requestsPage) document.querySelector('[data-loader="title"]').textContent = 'Loading requests…';</script>
+<main aria-busy="true">
   <header class="site-header">
     <strong>llm.asm</strong>
     <div class="pill" role="status" id="status" data-tone="neutral"></div>
@@ -65,6 +74,11 @@
       <button type="button" id="toggle-raw" aria-pressed="false"></button>
       <button type="button" id="pause" aria-pressed="false"></button>
     </div>
+  </div>
+
+  <div class="load-notice" id="load-notice" role="alert" hidden>
+    <span id="load-notice-text"></span>
+    <button type="button" id="load-notice-retry">Try again</button>
   </div>
 
   <nav class="health-only" aria-label="Dashboard views">
@@ -155,9 +169,18 @@
   </footer>
 </main>
 
+<script src="/dashboard/loading.js?v=16"></script>
 <script>
 (() => {
   'use strict';
+
+  if (!window.DashboardLoading) {
+    const overlay = document.getElementById('page-loader');
+    overlay.dataset.state = 'error';
+    overlay.querySelector('[data-loader="title"]').textContent = 'Could not load the dashboard';
+    overlay.querySelector('[data-loader="detail"]').textContent = 'Check your connection and reload the page.';
+    return;
+  }
 
   const ARROWS = { up: '↑', down: '↓', flat: '→' };
   const TONE_VARS = {
@@ -243,10 +266,13 @@
   const el = id => document.getElementById(id);
   const expandedIds = new Set();
   const expandedGroups = new Set();
+  const MEMBER_STEP = 25;
+  const MAX_MEMBERS = 1000;
+  let memberLimit = MEMBER_STEP;
+  let expanding = null;
+  let navigation = null;
   let showRaw = false;
   let paused = false;
-  let requestId = 0;
-  let timer = null;
   let lastUpdated = '';
   let latestSnapshot = null;
 
@@ -463,7 +489,7 @@
 
   const mobileFilter = el('mobile-filter');
   for (const filter of FILTERS) mobileFilter.add(new Option(filter.label, filter.key));
-  mobileFilter.onchange = () => poll(1, mobileFilter.value);
+  mobileFilter.onchange = () => navigate(1, mobileFilter.value);
 
   function renderFilterBar({filter: activeFilter, filter_counts: counts, page, pages}) {
     FILTERS.forEach(({label, key}, index) => {
@@ -481,7 +507,7 @@
           document.createTextNode(f.label),
           make('span', 'count-tag', String(counts[f.key] ?? 0))
         );
-        btn.onclick = () => poll(1, f.key);
+        btn.onclick = () => navigate(1, f.key);
         return btn;
       })
     );
@@ -491,7 +517,7 @@
       button.append(make('span', 'page-label', label), make('span', 'page-symbol', symbol));
       button.type = 'button';
       button.disabled = target === page || target < 1 || target > pages;
-      button.onclick = () => poll(target, activeFilter);
+      button.onclick = () => navigate(target, activeFilter);
       return button;
     };
     el('window-options').replaceChildren(
@@ -658,26 +684,6 @@
     return tr;
   }
 
-  function requestGroupKey(req) {
-    return req.conversation_id || `#${req.id}`;
-  }
-
-  function groupRequests(requests) {
-    const groups = [];
-    const index = new Map();
-    for (const req of requests) {
-      const key = requestGroupKey(req);
-      let group = index.get(key);
-      if (!group) {
-        group = {key, conversation_id: req.conversation_id || null, requests: []};
-        index.set(key, group);
-        groups.push(group);
-      }
-      group.requests.push(req);
-    }
-    return groups;
-  }
-
   function createRequestIdCell(req, open, numericOnly = false) {
     const cell = make('td');
     const chev = make('span', 'chev');
@@ -762,12 +768,6 @@
     return open ? [tr, createDetailRow(req)] : [tr];
   }
 
-  function average(values) {
-    const nums = values.filter(value => Number.isFinite(value));
-    if (!nums.length) return null;
-    return nums.reduce((sum, value) => sum + value, 0) / nums.length;
-  }
-
   function formatAvgMs(ms) {
     if (!Number.isFinite(ms)) return '—';
     if (ms <= 0) return '0 ms';
@@ -797,35 +797,12 @@
     return display;
   }
 
-  function summarizeGroup(group) {
-    const requests = group.requests;
-    const reuse = average(requests.map(req => req.reuse_pct));
-    const context = average(requests.map(req => req.context_pct));
-    const first = average(requests.map(req => req.first_token_ms));
-    const prefill = average(requests.map(req => req.prefill_tps));
-    const decode = average(requests.map(req => req.decode_tps));
-    const queue = average(requests.map(req => req.queue_pct)) ?? 0;
-    const prefillShare = average(requests.map(req => req.prefill_pct)) ?? 0;
-    const decodeShare = average(requests.map(req => req.decode_pct)) ?? 0;
-    const generated = requests.reduce((sum, req) => sum + (req.generated || 0), 0);
-    return {
-      reuse,
-      context,
-      first,
-      prefill,
-      decode,
-      queue,
-      prefillShare,
-      decodeShare,
-      generated,
-      hasTiming: requests.some(req => req.has_timing),
-      contextKind: requests[0].context_kind,
-      parts: [
-        `Avg prefill ${formatAvgTps(prefill)}`,
-        `Avg decode ${formatAvgTps(decode)}`,
-        `Avg first token ${formatAvgMs(first)}`
-      ]
-    };
+  function describeGroup(summary) {
+    return [
+      `Avg prefill ${formatAvgTps(summary.prefill_tps)}`,
+      `Avg decode ${formatAvgTps(summary.decode_tps)}`,
+      `Avg first token ${formatAvgMs(summary.first_token_ms)}`
+    ];
   }
 
   function createAvgCell(value, detail) {
@@ -838,21 +815,21 @@
   }
 
   function createGroupSummaryCells(summary) {
-    const reuse = createAvgCell(formatAvgPct(summary.reuse));
-    const context = createAvgCell(formatAvgPct(summary.context), summary.contextKind);
-    const first = createAvgCell(formatAvgMs(summary.first));
+    const reuse = createAvgCell(formatAvgPct(summary.reuse_pct));
+    const context = createAvgCell(formatAvgPct(summary.context_pct), summary.context_kind);
+    const first = createAvgCell(formatAvgMs(summary.first_token_ms));
     const split = make('td');
     const splitWrap = make('div', 'split-wrap');
-    const bar = summary.hasTiming
+    const bar = summary.has_timing
       ? createSegmentedBar(
-          [summary.queue, summary.prefillShare, summary.decodeShare],
+          [summary.queue_pct, summary.prefill_pct, summary.decode_pct],
           ['seg-queue', 'seg-prefill', 'seg-decode']
         )
       : createMeter(0, 'neutral', 'segments');
-    splitWrap.append(bar, make('span', 'split-text', formatAvgTps(summary.prefill)));
+    splitWrap.append(bar, make('span', 'split-text', formatAvgTps(summary.prefill_tps)));
     split.append(splitWrap);
     const gen = make('td');
-    gen.append(make('span', 'avg-label', 'Avg'), make('strong', '', formatAvgTps(summary.decode)));
+    gen.append(make('span', 'avg-label', 'Avg'), make('strong', '', formatAvgTps(summary.decode_tps)));
     const output = make('td', 'num');
     output.append(make('strong', '', compactCount(summary.generated)));
     output.title = `${summary.generated.toLocaleString('en-US')} tok total`;
@@ -860,15 +837,13 @@
     return [reuse, context, first, split, gen, output];
   }
 
-  function createGroupStatusCell(group) {
+  function createGroupStatusCell({issues, outcome}) {
     const statusTd = make('td');
-    const issues = group.requests.filter(req => req.is_issue).length;
     const pill = make('span', 'pill');
     if (issues) {
       pill.dataset.tone = 'warning';
       pill.append(icon('warning', true), document.createTextNode(`${issues} issue${issues > 1 ? 's' : ''}`));
     } else {
-      const outcome = group.requests[0].outcome;
       pill.dataset.tone = outcome.tone;
       pill.append(icon(outcome.icon, true), document.createTextNode(outcome.label));
     }
@@ -876,18 +851,34 @@
     return statusTd;
   }
 
+  function toggleGroup(group) {
+    const key = group.conversation_id;
+    const opening = !expandedGroups.delete(key);
+    if (opening) expandedGroups.add(key);
+    if (opening && !group.members.length) {
+      loadMembers(key);
+    } else if (expanding && expanding !== key) {
+      loadMembers(expanding);
+    } else {
+      expanding = null;
+      poller.retarget(buildQuery());
+      render(latestSnapshot);
+    }
+  }
+
+  function showMoreMembers(group) {
+    memberLimit = Math.min(MAX_MEMBERS, group.members.length + MEMBER_STEP);
+    loadMembers(group.conversation_id);
+  }
+
   function createGroupRow(group, open) {
-    const latest = group.requests[0];
+    const key = group.conversation_id;
     const tr = make('tr', 'group-row');
     tr.tabIndex = 0;
     tr.setAttribute('aria-expanded', String(open));
-    tr.dataset.group = group.key;
-    tr.setAttribute('aria-label', `${group.key}, ${group.requests.length} requests, averages`);
-    const toggle = () => {
-      if (expandedGroups.has(group.key)) expandedGroups.delete(group.key);
-      else expandedGroups.add(group.key);
-      if (latestSnapshot) render(latestSnapshot);
-    };
+    tr.dataset.group = key;
+    tr.setAttribute('aria-label', `${key}, ${group.count} requests, averages`);
+    const toggle = () => toggleGroup(group);
     tr.onclick = toggle;
     tr.onkeydown = e => {
       if (e.target !== tr) return;
@@ -896,12 +887,10 @@
         toggle();
       }
     };
-    const summary = summarizeGroup(group);
-    const idCell = createRequestIdCell(latest, open);
-    const count = group.requests.length;
-    idCell.append(make('span', 'group-count', `${count} request${count > 1 ? 's' : ''}`));
-    if (open) idCell.append(createGlanceLine('group-summary', summary.parts));
-    tr.append(idCell, createGroupStatusCell(group), ...createGroupSummaryCells(summary));
+    const idCell = createRequestIdCell({id: group.latest_id, conversation_id: key}, open);
+    idCell.append(make('span', 'group-count', `${group.count} requests`));
+    if (open) idCell.append(createGlanceLine('group-summary', describeGroup(group.summary)));
+    tr.append(idCell, createGroupStatusCell(group), ...createGroupSummaryCells(group.summary));
     const labels = ['Avg cache reuse', 'Avg context', 'Avg first token', 'Avg prefill', 'Avg decode', 'Total output'];
     Array.from(tr.cells).forEach((cell, index) => {
       if (index >= 2) cell.dataset.label = labels[index - 2];
@@ -909,20 +898,47 @@
     return tr;
   }
 
-  function createGroupRows(group, historyById) {
-    if (group.requests.length === 1) {
-      const req = group.requests[0];
-      const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
-      return createRequestRows({...req, reasoning, queued_at_s});
+  function createGroupFooter(group) {
+    const shown = group.members.length;
+    const remaining = group.count - shown;
+    if (!remaining) return [];
+    const tr = make('tr', 'group-footer');
+    const td = make('td');
+    td.colSpan = COLUMNS.length;
+    if (expanding === group.conversation_id) {
+      const note = make('span', 'inline-icon');
+      note.setAttribute('role', 'status');
+      const spinner = make('span', 'spinner spinner-sm');
+      spinner.setAttribute('aria-hidden', 'true');
+      note.append(spinner, document.createTextNode('Loading requests…'));
+      td.append(note);
+    } else if (!shown) {
+      const retry = make('button', '', 'Try again');
+      retry.type = 'button';
+      retry.onclick = () => loadMembers(group.conversation_id);
+      td.append(make('span', 'subtitle', 'Could not load these requests.'), retry);
+    } else if (shown < MAX_MEMBERS) {
+      const more = make('button', '', `Show ${Math.min(MEMBER_STEP, remaining)} more`);
+      more.type = 'button';
+      more.onclick = () => showMoreMembers(group);
+      td.append(more, make('span', 'subtitle', `${shown} of ${group.count} shown`));
+    } else {
+      return [];
     }
-    const open = expandedGroups.has(group.key);
+    tr.append(td);
+    return [tr];
+  }
+
+  function createGroupRows(group) {
+    if (group.kind === 'single') return createRequestRows(group.request);
+    const open = expandedGroups.has(group.conversation_id);
     const rows = [createGroupRow(group, open)];
     if (!open) return rows;
-    for (const req of group.requests) {
-      const {reasoning, queued_at_s} = historyById.get(req.id) ?? {};
-      rows.push(...createRequestRows({...req, reasoning, queued_at_s}, true));
-    }
-    return rows;
+    return [
+      ...rows,
+      ...group.members.flatMap(req => createRequestRows(req, true)),
+      ...createGroupFooter(group)
+    ];
   }
 
   function createPendingRow(id) {
@@ -947,6 +963,7 @@
 
   function renderBanner(banner) {
     const pill = el('status');
+    pill.removeAttribute('title');
     if (paused) {
       pill.dataset.tone = 'neutral';
       pill.replaceChildren(icon('pause', true), document.createTextNode('Paused'));
@@ -968,24 +985,20 @@
 
   function renderRequests(view) {
     renderFilterBar(view);
-    const {filter: activeFilter, requests: visible, filter_counts: counts} = view;
+    const {filter: activeFilter, groups, filter_counts: counts} = view;
     const active = FILTERS.find(f => f.key === activeFilter) || FILTERS[0];
     const start = (view.page - 1) * view.page_size;
-    const historyById = new Map(latestSnapshot.history.map(row => [row.id, row]));
-    const groups = groupRequests(visible);
-    const groupCount = Number.isInteger(view.group_count) ? view.group_count : groups.length;
-    const activeId = latestSnapshot.queue.active;
-    const pending = activeFilter === 'all' && view.page === 1 && activeId != null
-      && !visible.some(req => req.id === activeId);
+    const groupCount = view.group_count;
+    const pending = view.pending_id != null;
     el('rows').replaceChildren(
-      ...(pending ? [createPendingRow(activeId)] : []),
-      ...groups.flatMap(group => createGroupRows(group, historyById))
+      ...(pending ? [createPendingRow(view.pending_id)] : []),
+      ...groups.flatMap(createGroupRows)
     );
     el('filter-status').textContent = counts.all === 0
       ? 'Waiting for first completed request'
       : `${groups.length ? `${start + 1}–${start + groups.length}` : 0} of ${groupCount.toLocaleString('en-US')} groups · ${counts[activeFilter].toLocaleString('en-US')} requests`;
     const empty = el('empty');
-    empty.hidden = pending || visible.length > 0;
+    empty.hidden = pending || groups.length > 0;
     if (!empty.hidden) {
       empty.replaceChildren(
         icon('inbox'),
@@ -998,7 +1011,7 @@
       if (counts.all > 0 && activeFilter !== 'all') {
         const reset = make('button', '', 'Show all');
         reset.type = 'button';
-        reset.onclick = () => poll(1, 'all');
+        reset.onclick = () => navigate(1, 'all');
         empty.append(reset);
       }
     }
@@ -1148,36 +1161,113 @@
     if (!el('cache-panel').hidden) renderAnchors(snapshot.anchors);
   }
 
-  async function poll(page = latestSnapshot?.view.page ?? 1, filter = latestSnapshot?.view.filter ?? 'all') {
-    clearTimeout(timer);
-    const id = ++requestId;
-    if (page !== latestSnapshot?.view.page || filter !== latestSnapshot?.view.filter) {
-      el('filter-status').textContent = 'Loading requests...';
-    }
-    try {
-      const res = await fetch(`/dashboard/data?${new URLSearchParams({page, filter})}`, {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(6000)
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const snapshot = await res.json();
-      if (id !== requestId) return;
-      lastUpdated = new Date().toLocaleTimeString();
-      render(snapshot);
-    } catch (err) {
-      if (id !== requestId) return;
-      mobileFilter.value = latestSnapshot?.view.filter ?? 'all';
-      el('filter-status').textContent = 'Could not refresh requests';
-      const pill = el('status');
-      pill.dataset.tone = 'warning';
-      pill.replaceChildren(
-        icon('warning', true),
-        document.createTextNode(`Disconnected · ${err.message}`)
-      );
-    } finally {
-      if (id === requestId && !paused) timer = setTimeout(poll, 2000);
+  const subject = requestsPage ? 'requests' : 'dashboard';
+  const loader = new DashboardLoading.PageLoader(el('page-loader'), document.querySelector('main'));
+  const poller = new DashboardLoading.SnapshotPoller({
+    fetchSnapshot: DashboardLoading.createSnapshotClient({
+      endpoint: '/dashboard/data',
+      fetchImpl: (url, options) => fetch(url, options)
+    }),
+    isHidden: () => document.hidden,
+    listeners: {onStart: showLoadStart, onSuccess: showLoadSuccess, onFailure: showLoadFailure}
+  });
+
+  function buildQuery(page = latestSnapshot?.view.page ?? 1, filter = latestSnapshot?.view.filter ?? 'all') {
+    if (!requestsPage) return 'scope=health';
+    const params = new URLSearchParams({scope: 'requests', page, filter});
+    for (const key of expandedGroups) params.append('expand', key);
+    if (memberLimit !== MEMBER_STEP) params.set('members', memberLimit);
+    return params.toString();
+  }
+
+  function navigate(page, filter) {
+    navigation = {page, filter, groups: [...expandedGroups], limit: memberLimit};
+    expandedGroups.clear();
+    memberLimit = MEMBER_STEP;
+    expanding = null;
+    poller.load(buildQuery(page, filter));
+  }
+
+  function undoNavigation() {
+    const {page, filter, groups, limit} = navigation;
+    for (const key of groups) expandedGroups.add(key);
+    memberLimit = limit;
+    poller.retarget(buildQuery());
+    return () => navigate(page, filter);
+  }
+
+  function loadMembers(key) {
+    expanding = key;
+    showNotice('');
+    render(latestSnapshot);
+    poller.load(buildQuery(), 'inline');
+  }
+
+  function showNotice(text, action) {
+    el('load-notice').hidden = !text;
+    el('load-notice-text').textContent = text || '';
+    el('load-notice-retry').hidden = !action;
+    el('load-notice-retry').onclick = action || null;
+  }
+
+  function showLoadStart(mode) {
+    if (mode === 'foreground') {
+      showNotice('');
+      loader.showLoading(`Loading ${subject}…`, {overContent: poller.hasData});
+    } else if (mode === 'background' && loader.state === 'error') {
+      loader.markRetrying('Trying again…');
     }
   }
+
+  function hasRetryNotice() {
+    return Boolean(el('load-notice-retry').onclick);
+  }
+
+  function showLoadSuccess(result, mode) {
+    lastUpdated = new Date().toLocaleTimeString();
+    expanding = null;
+    if (mode !== 'background' || !hasRetryNotice()) showNotice('');
+    if (result.unchanged) {
+      renderBanner(latestSnapshot.view.banner);
+      syncControlButtons();
+    } else {
+      render(result.snapshot);
+    }
+    loader.hide();
+  }
+
+  function showLoadFailure(error, mode) {
+    const failedGroup = expanding;
+    expanding = null;
+    if (!poller.hasData) {
+      const hint = paused ? '' : ' Retrying automatically.';
+      loader.showError(`Could not load ${subject}`, `${error.message}${hint}`);
+      return;
+    }
+    loader.hide();
+    if (mode === 'foreground') {
+      render(latestSnapshot);
+      showNotice(`Could not load ${subject}. ${error.message}`, undoNavigation());
+      return;
+    }
+    if (mode === 'inline') {
+      render(latestSnapshot);
+      showNotice(`Could not load ${subject}. ${error.message}`, () => loadMembers(failedGroup));
+      return;
+    }
+    const pill = el('status');
+    pill.dataset.tone = 'warning';
+    pill.replaceChildren(icon('warning', true), document.createTextNode('Disconnected'));
+    pill.title = error.message;
+    if (!hasRetryNotice()) {
+      showNotice(`Showing data from ${lastUpdated}. ${error.message}`);
+    }
+  }
+
+  loader.onRetry(() => poller.load(buildQuery()));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) poller.refresh();
+  });
 
   el('toggle-raw').onclick = () => {
     showRaw = !showRaw;
@@ -1187,18 +1277,21 @@
 
   el('pause').onclick = () => {
     paused = !paused;
-    requestId++;
-    clearTimeout(timer);
     syncControlButtons();
-    if (paused && latestSnapshot) renderBanner(latestSnapshot.view.banner);
-    else if (paused) {
-      el('status').dataset.tone = 'neutral';
-      el('status').replaceChildren(icon('pause', true), document.createTextNode('Paused'));
-    } else poll();
+    if (!paused) {
+      poller.resume();
+      return;
+    }
+    poller.pause();
+    if (expanding) {
+      expanding = null;
+      render(latestSnapshot);
+    }
+    if (latestSnapshot) renderBanner(latestSnapshot.view.banner);
   };
 
   initStaticChrome();
-  poll();
+  poller.load(buildQuery());
 })();
 </script>
 </body>

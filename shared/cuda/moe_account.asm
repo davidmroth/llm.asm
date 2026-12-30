@@ -42,6 +42,7 @@ alignb 8
 stage_wall: resq 2
 stage_cpu: resq 2
 stage_faults: resq 2
+stage_helper_faults: resq 2
 
 section .text
 moe_reset:
@@ -216,12 +217,21 @@ moe_stage_begin:
     and ebx, 1
     call thread_faults
     mov [stage_faults + rbx*8], rax
+    mov qword [stage_helper_faults + rbx*8], 0
     call thread_cpu_ns
     mov [stage_cpu + rbx*8], rax
     call sys_clock_ns
     mov [stage_wall + rbx*8], rax
     pop rbx
 .done:
+    ret
+
+; rdi = major faults taken by copy helpers inside the open staging span.
+global moe_stage_helper_faults
+moe_stage_helper_faults:
+    mov eax, [pf_installed]
+    and eax, 1
+    mov [stage_helper_faults + rax*8], rdi
     ret
 
 ; rdi = bundle bytes. Leave ordinary scheduling gaps unattributed.
@@ -246,6 +256,7 @@ moe_stage_end:
     mov r12, rax
     call thread_faults
     sub rax, [stage_faults + r13*8]
+    add rax, [stage_helper_faults + r13*8]
     mov rcx, rax
     call current_card
     add rsp, 8

@@ -2,6 +2,7 @@ mod assets;
 mod gpu;
 #[cfg(test)]
 mod http_tests;
+mod revalidate;
 mod scorecard;
 mod telemetry;
 mod view;
@@ -10,7 +11,7 @@ use assets::AssetStore;
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -19,7 +20,8 @@ use scorecard::Hub;
 use serde_json::{Value, json};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 use telemetry::Telemetry;
-use view::PageQuery;
+use tower_http::compression::CompressionLayer;
+use view::{PageQuery, scoped};
 
 #[derive(Clone)]
 pub(crate) struct Dashboard {
@@ -128,7 +130,18 @@ fn routes(app: Dashboard) -> Router {
         .route("/dashboard/data", get(data))
         .route("/dashboard/model/data", get(model_data))
         .route("/dashboard/expert-cache/data", get(expert_cache_data))
+        .route("/dashboard/decode-timing/data", get(decode_timing_data))
+        .route(
+            "/dashboard/model/decode-timing.js",
+            get(|State(app): State<Dashboard>| async move {
+                serve_asset(&app, "model/decode-timing.js")
+            }),
+        )
         .route("/dashboard/dashboard.css", get(asset_dashboard_css))
+        .route(
+            "/dashboard/loading.js",
+            get(|State(app): State<Dashboard>| async move { serve_asset(&app, "loading.js") }),
+        )
         .route("/dashboard/nav.css", get(asset_nav_css))
         .route("/dashboard/nav.js", get(asset_nav_js))
         .route("/dashboard/scorecard.css", get(asset_scorecard_css))
@@ -155,6 +168,7 @@ fn routes(app: Dashboard) -> Router {
         .route("/model", get(|| async { Redirect::permanent("/dashboard/model") }))
         .route("/nav.css", get(|| async { Redirect::permanent("/dashboard/nav.css") }))
         .route("/nav.js", get(|| async { Redirect::permanent("/dashboard/nav.js") }))
+        .layer(CompressionLayer::new())
         .with_state(app)
 }
 
@@ -216,38 +230,61 @@ fn serve_asset(app: &Dashboard, name: &str) -> Response {
     }
 }
 
-async fn data(State(app): State<Dashboard>, Query(query): Query<PageQuery>) -> Response {
-    match load_telemetry(&app).await {
-        Ok(telemetry) => {
-            let gpus = match &app.gpu {
-                Some(monitor) => monitor.readings().await,
-                None => Vec::new(),
-            };
-            let (overview, history) = view::build(
-                telemetry.ready,
-                telemetry.context_limit,
-                &telemetry.stats,
-                &telemetry.queue,
-                &telemetry.history,
-                &gpus,
-                query,
-            );
-            Json(json!({
-                "model": telemetry.model,
-                "engine": telemetry.engine,
-                "ready": telemetry.ready,
-                "stats": telemetry.stats,
-                "queue": telemetry.queue,
-                "history": history,
-                "anchors": telemetry.anchors,
-                "gpu": gpus.first(),
-                "gpus": gpus,
-                "view": overview
-            }))
-            .into_response()
-        }
-        Err(message) => unavailable(message),
+async fn data(
+    State(app): State<Dashboard>,
+    Query(query): Query<PageQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+) -> Response {
+    let expansion = match scoped::Expansion::from_pairs(pairs) {
+        Ok(expansion) => expansion,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+    let scope = query.scope();
+    let (telemetry, gpus) = tokio::join!(load_telemetry(&app), read_gpus(&app, scope));
+    let telemetry = match telemetry {
+        Ok(telemetry) => telemetry,
+        Err(message) => return unavailable(message),
+    };
+    if scope == scoped::Scope::Full {
+        return full_snapshot(telemetry, &gpus, query);
     }
+    revalidate::json_response(
+        &headers,
+        &scoped::build(&telemetry, &gpus, &query, &expansion),
+    )
+}
+
+async fn read_gpus(app: &Dashboard, scope: scoped::Scope) -> Vec<Value> {
+    match &app.gpu {
+        Some(monitor) if scope.needs_gpu() => monitor.readings().await,
+        _ => Vec::new(),
+    }
+}
+
+fn full_snapshot(telemetry: Telemetry, gpus: &[Value], query: PageQuery) -> Response {
+    let (overview, history) = view::build(
+        telemetry.ready,
+        telemetry.context_limit,
+        &telemetry.stats,
+        &telemetry.queue,
+        &telemetry.history,
+        gpus,
+        query,
+    );
+    Json(json!({
+        "model": telemetry.model,
+        "engine": telemetry.engine,
+        "ready": telemetry.ready,
+        "stats": telemetry.stats,
+        "queue": telemetry.queue,
+        "history": history,
+        "anchors": telemetry.anchors,
+        "gpu": gpus.first(),
+        "gpus": gpus,
+        "view": overview
+    }))
+    .into_response()
 }
 
 async fn model_data(State(app): State<Dashboard>) -> Response {
@@ -262,7 +299,22 @@ async fn model_data(State(app): State<Dashboard>) -> Response {
 }
 
 async fn expert_cache_data(State(app): State<Dashboard>) -> Response {
-    match fetch_json(&app, "/expert-cache").await {
+    relay_json(&app, "/expert-cache").await
+}
+
+/// Forwards filters unchanged; the API validates them and does the math.
+async fn decode_timing_data(
+    State(app): State<Dashboard>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    match query {
+        Some(query) => relay_json(&app, &format!("/decode-timing?{query}")).await,
+        None => relay_json(&app, "/decode-timing").await,
+    }
+}
+
+async fn relay_json(app: &Dashboard, path: &str) -> Response {
+    match fetch_json(app, path).await {
         Ok(payload) => ([(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response(),
         Err(message) => unavailable(message),
     }

@@ -56,6 +56,10 @@ dispatch_kernel_z:
     mov     r10, [rel g_stream]
     mov     [rax + LAUNCH_STREAM], r10
     mov     rsi, rax
+%ifdef GPU_MATH
+    cmp     byte [rel gpu_math_active], 0
+    jne     gpu_math_launch
+%endif
     jmp     cuda_launch
 
 ; ----------------------------------------------------------------------------
@@ -184,6 +188,16 @@ run_hc_mix:
     mov     r14, rcx            ; up_q
     mov     r15, r8             ; up_s
     mov     rbx, r9             ; inj_off (0 for final mixer)
+%ifdef GPU_MATH
+    cmp     byte [rel gpu_math_active], 0
+    je      .announced
+    mov     eax, [rel g_cfg_hc_d]
+    shl     rax, 32
+    mov     esi, [rel g_cfg_hc]
+    or      rsi, rax
+    GM_ARGS gpu_math_expect_inject, {mov rdi, rbx}, {nop}
+.announced:
+%endif
 
     ; 1. g_d_hnorm = rmsnorm(g_d_h, hc_norm)
     mov     rsi, rdi

@@ -1296,6 +1296,11 @@
       "description": "Live turn slice rejects a short checkpoint. This CPU eval check does not use the GPUs.",
       "group": "eval-unit"
     },
+    "test_load_live_prefix_reads_both_checkpoint_namespaces": {
+      "name": "Load live prefix reads both checkpoint namespaces",
+      "description": "Load live prefix reads both checkpoint namespaces. This CPU eval check does not use the GPUs.",
+      "group": "eval-unit"
+    },
     "test_recover_depth_reads_the_filename_hash": {
       "name": "Recover depth reads the filename hash",
       "description": "Recover depth reads the filename hash. This CPU eval check does not use the GPUs.",

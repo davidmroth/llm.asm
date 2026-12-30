@@ -14,7 +14,10 @@ from blake3_hash import Hasher
 from checkpoint_tokens import (
     CHECKSUM_LEN,
     CheckpointError,
+    delta_scope,
     live_turn_slice,
+    load_live_prefix,
+    model_scope,
     prefix_filename,
     read_prefix_tokens,
     recover_depth,
@@ -42,6 +45,18 @@ class CheckpointTokenTests(unittest.TestCase):
             path = _write_checkpoint(Path(directory), scope, tokens, 768)
             self.assertEqual(recover_depth(path, [scope]), 768)
             self.assertEqual(read_prefix_tokens(path, 768), tokens[:768])
+
+    def test_load_live_prefix_reads_both_checkpoint_namespaces(self) -> None:
+        tokens = [100 + (index % 50) for index in range(512)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model, ple = root / "model", root / "ple"
+            model.write_bytes(b"model")
+            ple.write_bytes(b"ple")
+            raw = model_scope([model, ple])
+            for scope in (raw, delta_scope(raw)):
+                path = _write_checkpoint(root, scope, tokens, 512)
+                self.assertEqual(load_live_prefix(path, model, ple), (512, tokens))
 
     def test_live_turn_slice_keeps_cached_prefix_and_new_tokens(self) -> None:
         tokens = list(range(2048))

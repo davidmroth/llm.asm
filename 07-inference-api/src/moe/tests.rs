@@ -36,6 +36,28 @@ async fn missing_pass_does_not_report_partial_prefill_measurements() {
 }
 
 #[tokio::test]
+async fn request_history_keeps_decode_counters_for_each_card() {
+    let [first, second] = measured().await.decode_account().unwrap();
+    assert_eq!(first.stages, [0, 1, 2, 8, 8]);
+    assert_eq!(second.stages, [0, 1, 1, 8, 4]);
+    assert_eq!((first.cached_picks, second.cached_picks), (900, 600));
+}
+
+#[tokio::test]
+async fn request_history_adds_retried_decode_counters() {
+    let mut reply = measured().await;
+    reply.include(read_pass(&mut trailer().as_slice()).await.unwrap());
+    assert_eq!(reply.decode_account().unwrap()[1].uploads, 10);
+}
+
+#[tokio::test]
+async fn missing_pass_does_not_report_partial_decode_measurements() {
+    let mut reply = measured().await;
+    reply.include(None);
+    assert!(reply.decode_account().is_none());
+}
+
+#[tokio::test]
 async fn known_pass_sums_each_stage_and_selects_largest_across_both_cards() {
     let mut reports = Reports::default();
     reports.publish(5, None, measured().await);

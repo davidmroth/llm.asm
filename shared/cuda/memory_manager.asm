@@ -324,6 +324,7 @@ g_d_pf_ple_gnorm:   resq 1
 g_d_pf_ple_cout:    resq 1
 %ifdef MODEL_DUAL_GPU
 pf_alias_end:
+global pf_alloc_bytes, peer_pf_base
 pf_alloc_bytes:     resq 1
 peer_pf_base:       resq 1
 global peer_pf
@@ -1568,7 +1569,8 @@ init_peer_prefill:
     mov     rdx, [rel peer_bytes]
     call    cuda_htod
     ; Q4 keeps KV and recurrent state on GPU 0. Only the Q2 resident path
-    ; splits those buffers. Splitting them on Q4 changes the token.
+    ; splits those buffers. Splitting them on Q4 once changed the token.
+    ; During decode, recurrent_mirror.c lends GPU 1 an exact local copy.
     cmp     qword [rel g_q2_path], 0
     je      .q4_decode
     ; Bias peer pointers so kernels retain their global layer ordinals.
@@ -1966,16 +1968,25 @@ qwen4_prefix:
 
 ; Walk live state at an aligned prefill boundary. Only the populated
 ; portion of each layer belongs to the snapshot, not the capacity stride.
+; engine_snapshot(uint32 depth) snapshots [0..depth).
+; engine_snapshot_delta(uint32 depth, uint32 base_depth) snapshots fixed
+; recurrent state plus the KV slice [base_depth..depth) per full-attn layer.
 global engine_snapshot
 global qwen4_snapshot
+global engine_snapshot_delta
 engine_snapshot:
 qwen4_snapshot:
+    xor     esi, esi
+engine_snapshot_delta:
+    push    rbp
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
-    mov     r15d, edi
+    sub     rsp, 8                  ; 6*8 + 8 + 8 = 64 (16B aligned); [rsp] = base_off
+    mov     r15d, edi               ; depth
+    mov     ebp, esi                ; base_depth
     call    cuda_sync
 %ifdef MODEL_Q2_GGUF
     xor     edi, edi
@@ -1998,11 +2009,18 @@ qwen4_snapshot:
     mov     rbx, [rel %1]
     mov     r12, [rel %2]
     mov     rax, r12
+    imul    rax, rbp
+    xor     edx, edx
+    mov     ecx, [rel g_cfg_max_seq]
+    div     rcx
+    mov     [rsp], rax              ; base_off
+    mov     rax, r12
     imul    rax, r15
     xor     edx, edx
     mov     ecx, [rel g_cfg_max_seq]
     div     rcx
-    mov     r13, rax
+    sub     rax, [rsp]
+    mov     r13, rax                ; delta_len = end_off - base_off
     mov     r14d, [rel g_cfg_n_full_layers]
 %%loop:
     test    r14, r14
@@ -2020,6 +2038,7 @@ qwen4_snapshot:
 %%local:
 %endif
     mov     rdi, rbx
+    add     rdi, [rsp]
     mov     rsi, r13
     call    snapshot_region
     add     rbx, r12
@@ -2040,6 +2059,85 @@ qwen4_snapshot:
     SNAP_LAYERS g_d_vs_caches, g_kvs_layer_stride
     SNAP_LAYERS g_d_idx_k_caches, g_idx_k_layer_stride
     call    cuda_sync
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+
+; uint32 engine_snapshot_layout(uint32 depth, uint32 base_depth, void *out)
+; Serializes the self-describing wire layout for engine_snapshot_delta:
+;   u64 recurrent_bytes
+;   u32 n_kv_slices (5 * g_cfg_n_full_layers)
+;   u64 slice_len[n_kv_slices]
+;   u64 tail_bytes (16)
+; Returns total header bytes written in eax.
+global engine_snapshot_layout
+engine_snapshot_layout:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r15d, edi               ; depth
+    mov     r14d, esi               ; base_depth
+    mov     rbx, rdx                ; out cursor
+    mov     r12, rdx                ; out start
+
+    ; Sum fixed recurrent state sizes from prefix_table.
+    xor     rax, rax
+    lea     rcx, [rel prefix_table]
+    lea     r8, [rel prefix_table + prefix_count * 24]
+.sum_rec:
+    add     rax, [rcx + 16]
+    add     rcx, 24
+    cmp     rcx, r8
+    jb      .sum_rec
+    mov     [rbx], rax
+    add     rbx, 8
+
+    mov     eax, [rel g_cfg_n_full_layers]
+    imul    eax, 5
+    mov     [rbx], eax
+    add     rbx, 4
+
+%macro LAYOUT_SLICE 1
+    mov     r13, [rel %1]
+    mov     rax, r13
+    imul    rax, r14
+    xor     edx, edx
+    mov     ecx, [rel g_cfg_max_seq]
+    div     rcx
+    mov     r9, rax                 ; base_off
+    mov     rax, r13
+    imul    rax, r15
+    xor     edx, edx
+    mov     ecx, [rel g_cfg_max_seq]
+    div     rcx
+    sub     rax, r9                 ; delta_len
+    mov     ecx, [rel g_cfg_n_full_layers]
+%%emit:
+    test    ecx, ecx
+    jz      %%done
+    mov     [rbx], rax
+    add     rbx, 8
+    dec     ecx
+    jmp     %%emit
+%%done:
+%endmacro
+    LAYOUT_SLICE g_kvq_layer_stride
+    LAYOUT_SLICE g_kvq_layer_stride
+    LAYOUT_SLICE g_kvs_layer_stride
+    LAYOUT_SLICE g_kvs_layer_stride
+    LAYOUT_SLICE g_idx_k_layer_stride
+
+    mov     qword [rbx], 16         ; tail_bytes (g_prev_tok1 + g_prev_tok2)
+    add     rbx, 8
+    mov     rax, rbx
+    sub     rax, r12
     pop     r15
     pop     r14
     pop     r13

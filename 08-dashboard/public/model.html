@@ -6,10 +6,11 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <script>document.documentElement.dataset.theme=localStorage.getItem("llm-asm-theme")||"dark";</script>
   <title>Inside the model · llm.asm</title>
-  <link rel="stylesheet" href="/dashboard/model/view.css?v=16">
+  <link rel="stylesheet" href="/dashboard/model/view.css?v=17">
   <link rel="stylesheet" href="/dashboard/nav.css?v=15">
   <script defer src="/dashboard/nav.js?v=15"></script>
-  <script defer src="/dashboard/model/view.js?v=17"></script>
+  <script defer src="/dashboard/model/decode-timing.js?v=2"></script>
+  <script defer src="/dashboard/model/view.js?v=18"></script>
 </head>
 <body>
   <main>
@@ -38,6 +39,14 @@
         <button type="button" id="refresh">Refresh</button>
       </div>
     </div>
+    <section aria-labelledby="decode-timing-title" id="decode-timing">
+      <div class="row">
+        <h2 id="decode-timing-title">Where writing time goes</h2>
+        <label hidden><input type="checkbox" id="decode-timing-exact"> Show exact times</label>
+      </div>
+      <p id="decode-timing-status" role="alert" hidden></p>
+      <div id="decode-timing-body"></div>
+    </section>
     <section id="empty" hidden>
       <h2>Waiting for a measured reply</h2>
       <p>Send a prompt. The breakdown will appear here when the reply finishes.</p>
@@ -75,7 +84,7 @@
       <details id="method">
         <summary>How to read these measurements</summary>
         <p>Drive wait estimates time off the processor during staging copies with major page faults. It is not a direct drive timer. Memory copy measures processor time spent staging weights.</p>
-        <p>GPU timers cover weight transfers and routed specialist math. Card wait measures the other card's turn in serial passes, or the handoff wait during parallel prompt reading. It does not measure all GPU idle time.</p>
+        <p>GPU timers cover weight transfers and routed specialist math. Other card's turn is the time one card sits idle while the other works. The cards take turns by design, so this is expected and is mostly not lost time. During parallel prompt reading it is the wait at each handoff.</p>
         <p>Cache coverage counts picks already on that card before placement. Counts include routed specialists, not shared layers. Other model work and time in the queue are excluded.</p>
       </details>
     </div>

@@ -1616,21 +1616,24 @@ prefill_stage_inputs:
     mov     edx, [rel g_pf_start_pos]
     add     edx, ebx
     call    stage_embedding
-    cmp     qword [rel g_ple_base], 0
-    je      .next_stage
-    mov     eax, [rel g_cfg_hidden]
-    imul    rax, rbx
-    shl     rax, 2
-    add     rax, [rel g_host_pf_ple]
-    mov     rsi, rax
-    mov     edi, [rsp + 24]
-    call    host_lookup_ple_into
 
 .next_stage:
     inc     ebx
     jmp     .stage_lp
 
 .stage_up:
+    cmp     qword [rel g_ple_base], 0
+    je      .stage_timed
+    extern ple_stage_batch
+    extern prefill_yield_call4
+    mov     rdi, [rsp + 0]
+    mov     esi, [rel g_pf_B]
+    mov     rdx, [rel g_host_pf_ple]
+    mov     ecx, [rel g_cfg_hidden]
+    lea     r8, [rel ple_stage_batch]
+    call    prefill_yield_call4
+
+.stage_timed:
     cmp     byte [rel pf_active], 0
     je      .upload
     call    sys_clock_ns

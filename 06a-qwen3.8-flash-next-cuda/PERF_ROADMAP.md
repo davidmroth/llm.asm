@@ -104,6 +104,13 @@ tokens with 768 added each turn. Logs on the GPU host:
    - The CPU overlap test exercised 42 waves, 21 on each bank, with zero full copy-stream syncs. This is a scheduling check, not a GPU speed measurement.
    - Next step inside Option 4 (requires GPU profiling): adaptive leading-query routing and wider multi-chunk tuning for 15k–60k rebuilds beyond the 4k/8k bench ceiling.
 
+5. **Move MobileCode's clock out of the system prompt** *(2026-12-30, on hold)*
+   - MobileCode rewrites the `Local time` line in the system prompt on every user message. On `#5402`–`#5404` that was the only system-prompt change, and each turn re-prefilled about 15k tokens in 12–25 s.
+   - In MobileCode, stamp the send time once on each user message, preferably as a field on the `MobileCode-Conversation` line, and keep earlier stamps unchanged. Keep the timezone and scheduling guidance in the system prompt.
+   - Stamp every new turn, including scheduled wakes, and tell the model to use the newest stamp. Check that header parsers still work and that reminders use the current time.
+   - Each existing chat pays one rebuild after the switch. Other system-prompt churn, such as the MindForge tool list toggling at token 36,638, still breaks reuse.
+   - Fallback: rewrite the line in the inference API. That couples the API to MobileCode's wording. Do not reuse cached state after the changed clock.
+
 ---
 
 ## Decode Improvements (Q4_0)
@@ -178,6 +185,232 @@ tokens with 768 added each turn. Logs on the GPU host:
 
 5. **Tighter thinking budgets for faster perceived latency** *(optional, pending)*
    - Turns like `#4629` and `#4632` spent 95–98.5% of generated tokens in thinking (~165 s before the visible answer at 29.5 tok/s). Trimming thought loops improves time-to-answer without changing raw tok/s.
+
+---
+
+## Next Up After the Prefill Speedup (2026-12-30)
+
+Live results on `releases/prefill-speedup-1185da96` (API) and `releases/prefill-speedup-aac76fef` (worker), requests `#5445`–`#5477`: a cold 49,893-token prefill took 34.5 s, and short follow-ups averaged 2.8 s against 7.1 s earlier that day. Decode was about 95% of worker time, mostly reasoning. Items are in priority order.
+
+1. **Fix the periodic checkpoint flush timer** *(deployed 2026-12-30)*
+   - `settle_delta_plan` in `07-inference-api/src/prefix_checkpoint.rs` dropped the replaced in-memory terminal, and its successor started with a new `captured_at`. Steady follow-ups kept postponing the five-minute flush. Nothing was flushed from 11:33 to past 12:10 CST.
+   - `07-inference-api/src/prefix_ram.rs` now tracks `dirty_since` separately from `captured_at`. A successor inherits the flush age of the unsaved entry it replaces, and `captured_at` remains the identity checked by `mark_clean`.
+
+2. **Record where decode time goes** *(deployed 2026-12-30)*
+   - `shared/cuda/decode_timing.c` charges all decode wall time to one of nine groups per GPU, counts actual disk reads, records expert capacity, and samples GPU work on 1 token in 32 (`ASM_DECODE_SAMPLE_EVERY`). The worker sends a `DEC1` report when started with `ASM_DECODE_TIMING_V1=1`.
+   - Request history keeps that report and the older decode expert timings. `GET /decode-timing` summarizes them, and `/dashboard/model` shows them under "Where writing time goes".
+   - `07-inference-api/eval/worker_decode_timing.py` generated 2,000 greedy tokens after a 79,093-token real chat (78,848 cached). Passes in off/on/on/off order took 48.11, 47.63, 47.37 and 46.76 s: 0.13% overhead, with identical output on every pass. Raw data: `/home/bot/asm-prefill-speedup/gates/timing.jsonl`.
+
+   | Group | Warm ms/token | Warm share | Cold ms/token |
+   |---|---:|---:|---:|
+   | GPU doing math | 14.45 | 60.8% | 13.66 |
+   | CPU loading experts | 3.71 | 15.6% | 5.79 |
+   | CPU sending work to GPU | 2.50 | 10.5% | 2.62 |
+   | CPU preparing disk reads | 1.95 | 8.2% | 41.52 |
+   | Choosing the next token | 0.85 | 3.6% | 0.88 |
+   | Handing tokens to the API | 0.27 | 1.1% | 0.24 |
+   | Preparing the input | 0.02 | 0.1% | 0.81 |
+   | Switching GPUs and other | <0.01 | <0.1% | <0.01 |
+   | **Total** | **23.75** | | **65.5** |
+
+   | Sampled GPU work (ms/token) | GPU 0 | GPU 1 |
+   |---|---:|---:|
+   | Running-summary attention (18 layers each) | 2.27 | 4.47 |
+   | KV-cache attention (6 layers each) | 1.17 | 1.91 |
+   | Choosing experts | 1.36 | 1.39 |
+   | Routed experts | 1.15 | 1.14 |
+   | Shared expert math | 0.58 | 0.63 |
+
+   - Sampled spans include the hyper-connection mixing around each block and overlap CPU launch time.
+   - The cold pass was the first reply after a restart and read 21.9 GB from disk. Warm passes read 11–56 MB.
+   - GPU 0 held 5,482 experts (94.1% hits, 14.1 uploads/token) and GPU 1 held 6,899 (98.5% hits, 3.7 uploads/token).
+   - Gates for API `e17a4777` and worker `df6ec203` passed: GPU check 4/4 (token `248046`, serial 1,857.75 and split 1,603.95 tok/s, without saved expert history), Quick cold 23/23, Quick warm 23/23, Greedy 23/23. Across those 124 replies `GET /decode-timing` attributed 25% of decode time to read-ahead bookkeeping and 1.7 ms/token to KV-cache attention, against 3.1 ms at 79K context.
+   - Deployed as `releases/decode-timing-e17a4777` (API), `releases/decode-timing-df6ec203` (worker) and dashboard release `dashboard.pvakGUyQ` (relabeled in `dashboard.KSuj5iGn`). `run.previous` restores the `prefill-speedup` pair; the previous dashboard is `dashboard.DQldPn3h`.
+
+   **Recommended next steps from this measurement:**
+   - **Take decode read-ahead off the critical path.** Each layer ranks up to 64 guessed experts twice per token (`expert_ram_prefetch_ahead`, then `expert_ram_prefetch_layer`) and probes every page with `mincore` on the decode thread. Move that work to the background thread, drop the duplicate pass, and remember recently confirmed residents. This cannot change output. It is worth up to 8% warm and covers 63% of the cold pass, though some cold disk wait may move into expert loading.
+   - **Keep GPU 1's layer state on GPU 1.** Its attention takes 2.9 ms longer per token (about 12%) while expert work matches GPU 0. The likely cause is that Q4 keeps all KV and recurrent state on GPU 0. The Q2 path in `memory_manager.asm` already splits it, but a comment there says splitting on Q4 changed the token, so find that cause first and require exact parity. Start with the recurrent state, which is small and holds 2.2 ms of the gap. Moving KV as well would also free expert capacity on GPU 0.
+
+3. **Give GPU 0 more expert capacity** *(pending; lower priority after item 2)*
+   - All expert management on GPU 0 is 2.8 ms/token (12%), so this has a low ceiling.
+   - Q4 keeps all KV and recurrent state on GPU 0. On `#5477` that card made 58,004 of 70,544 decode uploads.
+   - `worker_main.asm` reserves KV for 524,288 tokens, about 4 GB. The longest of the last 1,000 requests used about 124,000. Try 262,144 tokens, which frees room for roughly 700 experts, and update the matching limit in `07-inference-api/src/qwen.rs`.
+   - Also try moving the fixed 24/24 layer split in `engine.asm` so GPU 1 owns more layers. Expect a modest gain, and require exact output parity.
+
+4. **Resume speculative decoding** *(pending)*
+   - Continue the batched-checker work in item 4 under Decode Improvements. The exact checker reached only about 1.15× on live-length context with perfect guesses, so a faster exact checker comes before any learned guesser.
+
+Deferred: more host RAM and further prefill work. A 10-second decode sample read only 44 MB from disk, and prefill is about 5% of worker time.
+
+---
+
+## Faster GPU Math (2026-12-30) — deployed
+
+Bit-exact decode speedups for dual-GPU, host-cached Q4_0. `shared/cuda/gpu_math.c` wires them into the serial decode path. `ASM_GPU_MATH=none` turns them off, `ASM_GPU_MATH=-mixer` turns one off, and `ASM_GPU_MATH=profile=16 ASM_KERNEL_PROFILE=file` records per-kernel timing. `ASM_GPU_MATH_FILE` is reread for every reply so one process can compare settings.
+
+### Per-kernel profile before tuning
+
+Milliseconds per token at 79,093 tokens of context. Per-launch events add overhead, so the 21.4 ms total is above the 16.3 ms measured by the coarser spans. 1,794 launches per token.
+
+| Kernel | GPU 0 | GPU 1 | Total | Launches |
+|---|---:|---:|---:|---:|
+| `gemv_q4_0_dp4a` | 2.19 | 1.68 | 3.88 | 267 |
+| `gemv_f32` | 1.69 | 1.58 | 3.27 | 264 |
+| `deltanet_step` | 0.38 | 2.35 | 2.73 | 36 |
+| `quantize_q8_0` | 1.07 | 1.09 | 2.16 | 436 |
+| `gemv_q4_0_moe_gate_up_dp4a` | 0.65 | 0.63 | 1.27 | 48 |
+| `rmsnorm_zero_centered` | 0.52 | 0.60 | 1.12 | 112 |
+| `hc_down_silu_dp4a` | 0.46 | 0.44 | 0.91 | 97 |
+| `hc_up_mix_dp4a` | 0.44 | 0.39 | 0.83 | 97 |
+| `qsa_score_groups` | 0.13 | 0.67 | 0.81 | 12 |
+| `gemv_q4_0_moe_down_dp4a` | 0.40 | 0.39 | 0.78 | 48 |
+| `gqa_q4_sparse_splitk` | 0.28 | 0.41 | 0.69 | 12 |
+| `hc_inject_streams` | 0.24 | 0.38 | 0.62 | 96 |
+| `moe_router_topk` | 0.25 | 0.22 | 0.48 | 48 |
+| `conv1d_silu_step` | 0.11 | 0.28 | 0.40 | 37 |
+| `qsa_topk_groups` | 0.19 | 0.18 | 0.36 | 12 |
+| `swiglu_vec` | 0.11 | 0.11 | 0.22 | 48 |
+
+### Speedups
+
+Each was tried in off/on/on/off order with `07-inference-api/eval/worker_gpu_math.py`. Every candidate produced identical output. Savings are sampled GPU time per token.
+
+| Setting | Change | Saved ms/token |
+|---|---|---:|
+| `local_state` | GPU 1 keeps its DeltaNet and convolution state in idle prefill scratch for the length of a reply (`recurrent_mirror.c`) | 2.01 |
+| `local_residual` | GPU 1 works on a local copy of the residual | 0.23 |
+| `project` | Projections of one input share a launch; the shared gate is projected beside the router | 0.62 |
+| `mixer` | Injection, norm and quantization fuse; the injection projection runs with the down projection | 1.61 |
+| `linear` | DeltaNet split over four warps per head; gated norm fused with quantization | 0.41 |
+| `attention` | One warp per head on GPU 0, shared reads per KV head on GPU 1 | 0.25 |
+| `shared` | SwiGLU fused with quantization, gated add fused into the next mixer | 0.16 |
+| `router` | Top-10 selection in one warp | 0.10 |
+| `argmax` | 1,024 threads with the original tie order (148 µs to 19 µs) | 0.13 |
+| *(dropped)* | Unrolled routed-expert kernels | −0.01 |
+
+- A second round (hoisting the shared gate, staging the 10,240-wide injection rows, and quantizing the mixer output in the same launch) saved a further 0.6 ms.
+- The first attention version read the cache separately per head and was 0.7 ms slower on GPU 1. The Dec 20 note about split state changing output did not reproduce.
+- Launches per token fell from 1,794 to 1,040. Expert capacity stayed at 5,482 and 6,899.
+- The largest remaining gap is `fast_qsa_score` on GPU 1 (0.73 ms against 0.08 ms on GPU 0), which reads indexer keys across cards. That belongs to the saved plan's chat-memory step. Texture reads were not tried because this cost comes from cross-card reads.
+- Kernels are generated by `shared/cuda/kernels/gen/build.py`. `shared/cuda/kernels/test_decode_fast.py` compares each with the reference bit for bit on five input profiles.
+
+### Results
+
+Within one process, off/on/on/off over 1,500 tokens each: **42.9 → 59.4 tok/s** (1.38×), sampled GPU time 16.1 → 10.2 ms. Tokens, top-8 scores and argmax output matched. Raw data: `/home/bot/asm-prefill-speedup/gates/gm/` on the GPU host.
+
+Against the previous worker `df6ec203`, in old/new/new/old order with separate processes, 800 warmup tokens and 1,000 measured tokens each:
+
+| Worker | Decode tok/s | Sampled GPU ms/token | Cold prefill | Cached prefill |
+|---|---:|---:|---:|---:|
+| `df6ec203` | 41.4 | 16.14 | 50.9 s | 1.13 s |
+| `9239b1fb` | 56.1 | 10.24 | 49.4 s | 1.12 s |
+
+- All four runs produced identical tokens, top-8 scores and argmax output. All 23 standalone kernel cases matched.
+- Gates for worker `9239b1fb` passed: GPU check 4/4 (token `248046`, serial 1,841.60 and split 1,612.06 tok/s), Quick cold 23/23 in 171.9 s, Quick warm 23/23 in 98.5 s, Greedy 23/23. The previous worker took 180.5 s and 110.1 s on the Quick runs. Over the 124 gate replies decode averaged 50.7 tok/s against 38.4, and GPU wait fell from 11.7 to 6.6 ms/token.
+- Deployed as `releases/gpu-math-9239b1fb` with the unchanged API `decode-timing-e17a4777`. `run.previous` restores worker `df6ec203`.
+
+---
+
+## Saved Plan: Bring Strata-style Speedups to the Engine (2026-12-30)
+
+*(Saved for later.)* This is the full five-stage plan, kept here before the active plan was narrowed to GPU math. Its to-dos and locked decisions come first, followed by the original plan text.
+
+### To-dos
+
+1. Set up an exact-match comparison from a saved chat state and record the baseline *(pending)*
+2. Move disk-read preparation to a background thread and run it once per layer *(pending)*
+3. Find why split working memory changed output and move it onto the second GPU *(pending)*
+4. Keep experts that aren't on the GPUs in locked RAM without duplicates *(pending)*
+5. Overlap missing-expert transfers with GPU work and free room for more experts *(pending)*
+6. Let the GPU look up its own experts and call the CPU only on a miss *(pending)*
+7. Run each GPU's work as one prepared batch *(pending)*
+8. Profile individual GPU steps and speed up the slowest without changing results *(pending)*
+9. Run the usual quality gates and record results in the roadmap *(pending)*
+
+### Locked decisions
+
+- **Scope:** Fewer stops, better handling of missing experts, and faster GPU math.
+- **Quality:** Stay on Q4_0 and keep output exactly the same. No looser rules.
+- **Release:** Pause the live engine and deploy only when asked, after the usual gates pass.
+
+#### Goal
+
+Adopt three of Strata's techniques while keeping the engine's output exactly the same. Today the engine writes about 40 tokens a second. Strata wrote about 80 on this same server.
+
+My rough target is **55–65 tokens a second**. That's an estimate. Reaching 80 under the exact-output rule isn't something I can promise.
+
+#### What to expect
+
+| Stage | Change | Time it targets per token | Effort |
+|---|---|---:|---:|
+| 1 | Move disk-read preparation into the background | 2–3.5 ms | 2–3 hours |
+| 2 | Keep each GPU's working memory on that GPU | up to 2.8 ms | 4–8 hours |
+| 3 | Keep missing experts locked in RAM and overlap their transfer | up to 3.7 ms | 6–10 hours |
+| 4 | Let the GPU run without stopping for the CPU | 2.5 ms plus stalls | 10–16 hours |
+| 5 | Speed up the slowest GPU math | part of about 11 ms | 8–14 hours |
+
+The total is roughly **30–50 hours** of my working time. Each stage stands alone, so a finished stage can ship before the rest. A change that doesn't measurably help gets dropped.
+
+#### One part I recommend leaving out
+
+**Computing missing experts on the CPU.** The GPU uses its own approximate rounding for one step of expert math, and the CPU can't cheaply reproduce it bit for bit. The CPU version we tested on Dec 29 also took about 0.5 ms per expert, against about 0.14 ms to send one to the GPU, and its output differed. I'll keep that math on the GPU and overlap the transfer instead.
+
+#### How the work changes
+
+```mermaid
+flowchart TD
+  subgraph Now["Today, 48 times per token"]
+    A["GPU picks experts"] --> B["GPU stops"]
+    B --> C["CPU checks and copies experts"]
+    C --> D["GPU runs experts"]
+  end
+  subgraph Next["Planned"]
+    E["GPU picks experts"] --> F["GPU runs the experts it holds"]
+    E -. "only if one is missing" .-> G["CPU sends it from locked RAM"]
+    G --> H["GPU runs that expert"]
+    F --> I["GPU combines results in the same order"]
+    H --> I
+  end
+```
+
+#### Stages
+
+##### 1. Background disk-read preparation
+
+The engine ranks up to 64 guessed experts twice per layer and checks every memory page on the main thread. A background thread will do this once and remember what it recently confirmed.
+
+##### 2. Local working memory
+
+The second GPU reads its working memory from the first. The Q2 mode already keeps it local. A code note says doing the same on Q4 changed the output, so I'll trace that layer by layer and fix the cause. The running summary moves first, then the chat memory. Checkpoints keep their current format.
+
+##### 3. Locked RAM and overlapped transfers
+
+- Store only the experts the GPUs don't hold, about 31 GiB, in locked RAM. The GPU copies straight from there and skips the extra CPU copy.
+- When the GPU takes an expert, the one it drops goes back to that RAM slot, so nothing is stored twice.
+- Start sending missing experts while the GPU works on the ones it has.
+- Free GPU memory for more experts by trimming unused scratch space and checking whether the 512,000-token reservation can shrink.
+
+Earlier attempts failed for known reasons. One locked 42 GiB that duplicated experts already on the GPUs, and another copied each expert twice. This design avoids both and always leaves at least 8 GiB of RAM free.
+
+##### 4. No stop at every layer
+
+The GPU gets its own directory of the experts it holds. It signals the CPU only when one is missing, and the CPU updates its usage records afterward. Each GPU's work then runs as one prepared batch (a CUDA graph). A Dec 22 attempt was slower because it still stopped at every layer, so removing that stop is the requirement here.
+
+##### 5. Faster GPU math
+
+I'll time each GPU step individually, then tune the slowest ones. Likely targets are the mixing step around each layer, expert selection, and attention. Every change keeps the same arithmetic in the same order and is checked bit for bit.
+
+#### Keeping output identical
+
+One catch: when reading a prompt, today's engine hands some lightly used missing experts to the CPU. Changing which experts sit on the GPU can therefore change the result of reading, even when writing is exact.
+
+- Writing is compared from the same saved chat state, and every token and score must match.
+- For stages that change GPU cache contents, I'll first compare with that CPU prompt path switched off in both engines, to prove the new code is exact.
+- If the normal setup then differs only because of that existing path, I'll stop and show you before going further.
+
+#### Testing and release
+
+Each stage needs the live engine paused for about 20–40 minutes. I'll ask before each pause. Tests use the same 79,000-token real chat, run in both orders, and also check that reading prompts doesn't get slower. Releases go through the usual GPU check and quality tests, and only when you ask.
 
 ---
 

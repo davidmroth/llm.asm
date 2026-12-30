@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const byId = id => document.getElementById(id);
-  const labels = ['Drive wait (est.)', 'Memory copy', 'Copy to GPU', 'Specialist math', 'Card wait'];
+  const labels = ['Drive wait (est.)', 'Memory copy', 'Copy to GPU', 'Specialist math', "Other card's turn"];
   const number = value => value.toLocaleString('en-US');
   const percent = (part, total) => total ? `${(Math.round(1000 * part / total) / 10).toFixed(1)}%` : '—';
   const duration = ns => ns && ns < 10000 ? '<0.01 ms' : `${number(Math.round(ns / 10000) / 100)} ms`;
@@ -36,7 +36,7 @@
     const takeaway = byId('takeaway');
     if (takeaway) {
       takeaway.textContent = largest === 4
-        ? 'GPU waiting dominates — overlap or transfer bottleneck'
+        ? 'Expected: the cards take turns, so one is idle while the other works'
         : largest === 0
           ? 'Drive wait dominates — staging copies are the largest share'
           : `${labels[largest]} is the largest measured share`;
@@ -306,7 +306,8 @@
     try {
       const [modelResult] = await Promise.allSettled([
         fetch('/dashboard/model/data', {cache: 'no-store', signal: AbortSignal.timeout(8000)}),
-        refreshExpertCache()
+        refreshExpertCache(),
+        window.decodeTiming?.refresh()
       ]);
       if (modelResult.status !== 'fulfilled') throw modelResult.reason;
       const response = modelResult.value;

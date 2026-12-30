@@ -180,6 +180,12 @@ async fn mock_api() -> String {
             Router::new()
                 .route("/telemetry", get(|| async { Json(sample_telemetry()) }))
                 .route("/expert-cache", get(|| async { Json(sample_expert_cache()) }))
+                .route(
+                    "/decode-timing",
+                    get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                        Json(serde_json::json!({"query": query, "summary": {"replies": 3}}))
+                    }),
+                )
                 .route("/metrics", get(|| async { "inference_finished 3\n" }))
                 .route("/health", get(|| async { "ok" }))
                 .route("/ready", get(|| async { "ok" })),
@@ -280,4 +286,84 @@ async fn dashboard_data_fails_when_telemetry_is_missing() {
 
     let expert_cache = http_get(addr, "/dashboard/expert-cache/data").await;
     assert!(expert_cache.starts_with("HTTP/1.1 502"), "{expert_cache}");
+
+    let timing = http_get(addr, "/dashboard/decode-timing/data").await;
+    assert!(timing.starts_with("HTTP/1.1 502"), "{timing}");
+}
+
+async fn serve_mock_dashboard(dir: &tempfile::TempDir) -> String {
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../public");
+    let dashboard = Dashboard::for_tests(
+        mock_api().await,
+        assets,
+        &dir.path().join("dashboard.sqlite"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, routes(dashboard)).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn scoped_data_answers_not_modified_for_an_unchanged_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "{}/dashboard/data?scope=requests&expand=alpha&expand=beta",
+        serve_mock_dashboard(&dir).await
+    );
+    let client = reqwest::Client::new();
+    let first = client.get(&url).send().await.unwrap();
+    let tag = first.headers()["etag"].clone();
+    let snapshot: Value = first.json().await.unwrap();
+    assert_eq!(snapshot["view"]["groups"][0]["members"].as_array().unwrap().len(), 2);
+
+    let second = client.get(&url).header("if-none-match", tag).send().await.unwrap();
+    assert_eq!(second.status(), 304);
+}
+
+#[tokio::test]
+async fn scoped_data_rejects_an_unknown_scope_or_member_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = serve_mock_dashboard(&dir).await;
+    for query in ["scope=everything", "scope=requests&members=0"] {
+        let response = reqwest::get(format!("{origin}/dashboard/data?{query}")).await.unwrap();
+        assert_eq!(response.status(), 400, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn pages_and_scripts_are_compressed_for_browsers() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = serve_mock_dashboard(&dir).await;
+    let client = reqwest::Client::new();
+    for path in ["/dashboard/requests", "/dashboard/loading.js"] {
+        let response = client
+            .get(format!("{origin}{path}"))
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.headers()["content-encoding"], "gzip", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn decode_timing_relays_filters_to_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = serve_mock_dashboard(&dir).await;
+    let addr = base.trim_start_matches("http://").parse().unwrap();
+
+    let all = http_get(addr, "/dashboard/decode-timing/data").await;
+    assert!(all.to_ascii_lowercase().contains("cache-control: no-store"), "{all}");
+    assert_eq!(json_body(&all)["summary"]["replies"], 3);
+    assert!(json_body(&all)["query"].is_null());
+
+    let filtered = http_get(addr, "/dashboard/decode-timing/data?request=7&since=10").await;
+    assert_eq!(json_body(&filtered)["query"], "request=7&since=10");
+
+    let script = http_get(addr, "/dashboard/model/decode-timing.js").await;
+    assert!(script.starts_with("HTTP/1.1 200"), "{script}");
 }

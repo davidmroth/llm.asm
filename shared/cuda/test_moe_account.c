@@ -17,7 +17,7 @@ extern void moe_record_eviction(unsigned);
 extern void moe_gpu_start(void *, unsigned), moe_gpu_end(void *), moe_collect(void);
 extern void moe_prefill_routes(unsigned, const void *);
 extern void moe_decode_routes(unsigned, const uint32_t *, unsigned);
-extern void moe_stage_begin(void), moe_stage_end(uint64_t);
+extern void moe_stage_begin(void), moe_stage_end(uint64_t), moe_stage_helper_faults(uint64_t);
 
 uint8_t g_dual_gpu = 1;
 uint32_t pf_installed;
@@ -119,6 +119,19 @@ static void test_stage_spans_are_isolated_per_device(void) {
     assert(moe_reply.cards[2].stage + moe_reply.cards[2].drive <= 1250000);
     assert(moe_reply.cards[3].stage + moe_reply.cards[3].drive <= 250000);
 }
+static void test_helper_faults_count_as_drive_wait_for_one_span(void) {
+    moe_reset();
+    moe_begin(WRITE);
+    pf_installed = 0;
+    moe_stage_begin();
+    now += 1000000;
+    moe_stage_helper_faults(5);
+    moe_stage_end(4096);
+    assert(moe_reply.cards[2].faults == 5 && moe_reply.cards[2].drive > 0);
+    moe_stage_begin();
+    moe_stage_end(4096);
+    assert(moe_reply.cards[2].faults == 5);
+}
 static void test_collect_keeps_an_open_gpu_sample(void) {
     moe_reset();
     moe_begin(WRITE);
@@ -166,6 +179,7 @@ int main(void) {
     test_routes_are_layer_specific_and_tiles_are_counted_once();
     test_transfer_counters_are_not_gpu_time();
     test_stage_spans_are_isolated_per_device();
+    test_helper_faults_count_as_drive_wait_for_one_span();
     test_collect_keeps_an_open_gpu_sample();
     test_failed_sample_is_discarded();
     test_eviction_churn_tracks_keys_and_resets();

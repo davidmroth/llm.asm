@@ -30,3 +30,11 @@ Run the tests from this folder:
 cd 08-dashboard/backend
 cargo test
 ```
+
+Browser-side loading tests:
+
+```sh
+node --test tests/loading.test.js
+node tests/browser_loading.js   # needs the playwright package
+node tests/browser_decode_timing.js
+```

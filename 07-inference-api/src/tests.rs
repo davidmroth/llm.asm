@@ -193,6 +193,7 @@ impl scheduler::Backend for MeasuredReply {
         let bytes = moe::measured_trailer();
         job.moe
             .include(moe::read_pass(&mut bytes.as_slice()).await?);
+        job.moe.include_timing(Some(moe::decode_timing::fixture::sample()));
         job.emit(Event::Text("pong".into())).await;
         job.emit(Event::Done {
             timings: Default::default(),
@@ -245,6 +246,152 @@ async fn prefill_counters_survive_later_requests_and_dashboard_restart() {
     assert_eq!(reading["stages"], json!([7, 8, 42, 6, 4]));
     assert_eq!(reading["uploads"], 30);
     assert_eq!(reading["faults"], 3);
+}
+
+#[tokio::test]
+async fn decode_counters_survive_later_requests_and_dashboard_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    let queue = Queue::open(1, 256, &db).unwrap();
+    finish_measured(&queue, Some("chat")).await;
+    finish_measured(&queue, Some("chat")).await;
+    drop(queue);
+
+    let history = Queue::open(1, 256, &db).unwrap().history();
+    for entry in &history {
+        let writing = &entry["decode_experts"];
+        assert_eq!(writing[0]["stages"], json!([0, 1, 2, 8, 8]));
+        assert_eq!(writing[1]["cached_picks"], 600);
+    }
+    assert_eq!(history.len(), 2);
+}
+
+#[tokio::test]
+async fn decode_timing_survives_a_dashboard_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    let queue = Queue::open(1, 256, &db).unwrap();
+    finish_measured(&queue, Some("chat")).await;
+    drop(queue);
+
+    let history = Queue::open(1, 256, &db).unwrap().history();
+    let stored = serde_json::from_value(history[0]["decode_timing"].clone()).unwrap();
+    assert_eq!(moe::decode_timing::fixture::sample(), stored);
+}
+
+/// A worker that answers each prompt with one token. With `timed` it
+/// negotiates DEC1 and sends `trailer` before an empty MOE1 account.
+async fn history_from_worker(timed: bool, trailer: &[u8]) -> std::collections::VecDeque<Value> {
+    let script = format!(
+        r#"
+import os, struct, sys
+src, dst = sys.stdin.buffer, sys.stdout.buffer
+timed = {timed}
+trailer = bytes.fromhex("{trailer}")
+def word():
+    data = src.read(4)
+    if len(data) < 4:
+        sys.exit(0)
+    return struct.unpack("<I", data)[0]
+def send(data):
+    dst.write(data); dst.flush()
+def send_word(n):
+    send(struct.pack("<I", n))
+caps = 0
+if timed and os.environ.get("ASM_DECODE_TIMING_V1") == "1":
+    caps = (1 << 31) | (1 << 28)
+send(b"Q4W4"); send_word(524288 | caps)
+while True:
+    word()
+    while (n := word()):
+        if n < 0x80000000:
+            src.read(n)
+    send_word(2); send_word(0)
+    word(); send_word(0xFFFFFFFB)
+    word(); send_word(2); send(b"x")
+    word(); send_word(0)
+    if caps:
+        send(trailer + b"MOE1"); send_word(0)
+"#,
+        timed = if timed { "True" } else { "False" },
+        trailer = trailer.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    );
+    let command = vec!["/usr/bin/python3".into(), "-c".into(), script.into()];
+    let backend = worker::Worker::start(command, qwen::Profile::FlashNextQ4).await.unwrap();
+    let queue = Queue::new(1, 256);
+    let runner = tokio::spawn(queue.clone().run(backend));
+    for _ in 0..2 {
+        let mut ticket = queue.submit(vec![1, 0, 0, 0, b'a', 0, 0, 0, 0], 4).unwrap();
+        while ticket.rx.recv().await.is_some() {}
+    }
+    runner.abort();
+    queue.history()
+}
+
+#[tokio::test]
+async fn worker_stores_negotiated_decode_timing() {
+    let sample = moe::decode_timing::fixture::sample();
+    let history = history_from_worker(true, &moe::decode_timing::fixture::trailer(&sample)).await;
+    assert_eq!(history.len(), 2);
+    for entry in &history {
+        assert_eq!(entry["status"], "ok");
+        assert_eq!(entry["decode_timing"]["tokens"], 10);
+    }
+}
+
+#[tokio::test]
+async fn inconsistent_decode_timing_does_not_fail_the_reply() {
+    let mut sample = moe::decode_timing::fixture::sample();
+    sample.total_ns += 1;
+    let history = history_from_worker(true, &moe::decode_timing::fixture::trailer(&sample)).await;
+    assert_eq!(history.len(), 2);
+    for entry in &history {
+        assert_eq!(entry["status"], "ok");
+        assert!(entry["decode_timing"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn older_workers_run_without_decode_timing() {
+    let history = history_from_worker(false, &[]).await;
+    assert_eq!(history.len(), 2);
+    for entry in &history {
+        assert_eq!(entry["status"], "ok");
+        assert!(entry["decode_timing"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn decode_timing_endpoint_serves_filtered_history() {
+    let queue = Queue::new(1, 256);
+    finish_measured(&queue, Some("chat")).await;
+    let app = routes(App {
+        queue,
+        model: "mock",
+        adapter: &model::PlainText,
+        engine: None,
+        expert_cache: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let get = async |path: &str| -> Value {
+        let response = http_get(addr, path).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+
+    let report = get("/decode-timing?conversation_id=chat&request=1").await;
+    assert_eq!(report["summary"]["replies"], 1);
+    assert_eq!(report["experts"]["per_gpu"][0]["cache"]["cached_picks"], 900);
+    assert_eq!(get("/decode-timing?conversation_id=other").await["summary"]["replies"], 0);
+    let spec = get("/openapi.json").await;
+    assert_eq!(spec["paths"]["/decode-timing"]["get"]["parameters"][1]["name"], "request");
+    for invalid in ["request=abc", "since=9&until=3", "chat=x"] {
+        let response = http_get(addr, &format!("/decode-timing?{invalid}")).await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+    server.abort();
 }
 
 #[tokio::test]

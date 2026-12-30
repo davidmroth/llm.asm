@@ -15,6 +15,7 @@ from pathlib import Path
 from blake3_hash import Hasher
 
 PROTOCOL_MODE = b"Q4S3"
+DELTA_MAGIC = b"Q4SD0001"
 CHECKSUM_LEN = 32
 TOKENS_PER_BLOCK = 256
 BYTES_PER_TOKEN = 4
@@ -50,6 +51,14 @@ def model_scope(model_files: list[Path], profile_flag: bytes = FLASH_NEXT_Q4_FLA
     hasher.update(profile_flag)
     for path in model_files:
         hash_launch_file(hasher, path)
+    return hasher.digest()
+
+
+def delta_scope(scope: bytes) -> bytes:
+    """Derive the namespace the API writes self-describing checkpoints under."""
+    hasher = Hasher()
+    hasher.update(DELTA_MAGIC)
+    hasher.update(scope)
     return hasher.digest()
 
 
@@ -120,7 +129,8 @@ def newest_checkpoint(directory: Path) -> Path:
 
 
 def load_live_prefix(path: Path, model: Path, ple: Path) -> tuple[int, list[int]]:
-    depth = recover_depth(path, [model_scope([model, ple])])
+    scope = model_scope([model, ple])
+    depth = recover_depth(path, [delta_scope(scope), scope])
     return depth, read_prefix_tokens(path, depth)
 
 

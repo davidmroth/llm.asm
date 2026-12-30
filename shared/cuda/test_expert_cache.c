@@ -46,6 +46,12 @@ extern void *g_exp_tbl_event[2];
 extern uint32_t g_exp_local_layers;
 extern uint8_t g_exp_per_layer;
 extern uint32_t g_exp_gpu_keep;
+extern uint32_t *g_ram_heat;
+extern uint8_t g_ram_ready;
+extern int32_t *g_exp_key_to_slot;
+extern void expert_cache_preload_hot(void);
+uint8_t *g_layer_descs;
+static uint8_t layer_descs[LAYERS * 288];
 extern void expert_cache_arm_pair_layers(void);
 extern unsigned expert_cache_layer_bucket(unsigned layer);
 extern const Layer *g_pf_cur_ld;
@@ -394,6 +400,15 @@ static void init_model(void) {
     memcpy(model + 232, &(uint64_t){BUNDLE}, 8);
     for (uint32_t key = 0; key < LAYERS * EXPERTS; ++key)
         memcpy(model + HEADER + key * BUNDLE, &key, 4);
+    for (uint32_t layer = 0; layer < LAYERS; ++layer) {
+        uint64_t offset = layer * EXPERTS * BUNDLE;
+        memcpy(layer_descs + layer * 288 + 208, &offset, sizeof(offset));
+    }
+    g_layer_descs = layer_descs;
+    /* A second init keeps the live heat table. Clear it so each fixture
+     * starts with an empty cache unless the test records usage itself. */
+    if (g_ram_ready && g_ram_heat)
+        memset(g_ram_heat, 0, (size_t)g_cfg_nlayers * EXPERTS * sizeof(uint32_t));
     expert_cache_init(model);
 }
 
@@ -556,6 +571,33 @@ static void test_warm_prompt_keeps_hot_decode_experts(unsigned windows) {
     fflush(stdout);
     assert(warm <= windows * LAYERS * (EXPERTS - HOT));
     assert(decode == 0);
+}
+
+static int expert_resident(unsigned layer, unsigned expert) {
+    int32_t slot = g_exp_key_to_slot[layer * EXPERTS + expert];
+    return slot >= 0;
+}
+
+static void test_preload_seats_hottest_layer_experts(void) {
+    assert(g_ram_ready && g_ram_heat && g_exp_key_to_slot);
+    assert(!expert_resident(0, 0));
+    expert_cache_preload_hot();
+    assert(!expert_resident(0, 0));
+
+    for (unsigned layer = 0; layer < LAYERS; ++layer) {
+        for (unsigned expert = 0; expert < TOP_K; ++expert)
+            g_ram_heat[layer * EXPERTS + expert] = 20 + expert;
+        g_ram_heat[layer * EXPERTS + 100] = 1;
+    }
+    expert_cache_preload_hot();
+    for (unsigned layer = 0; layer < LAYERS; ++layer) {
+        for (unsigned expert = 0; expert < TOP_K; ++expert)
+            assert(expert_resident(layer, expert));
+        assert(expert_resident(layer, 100));
+        assert(!expert_resident(layer, 101));
+    }
+    assert(generate_token(0) == 0);
+    printf("preload: hottest experts seated, cold decode hits\n");
 }
 
 static void test_cold_decode_promotes_experts(void) {
@@ -1015,6 +1057,11 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "evictions")) {
         test_eviction_churn_counts_occupied_replacements_only();
+        return 0;
+    }
+    if (!strcmp(argv[1], "preload")) {
+        init_model();
+        test_preload_seats_hottest_layer_experts();
         return 0;
     }
     init_model();

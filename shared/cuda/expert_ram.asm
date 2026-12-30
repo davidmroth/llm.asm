@@ -20,6 +20,7 @@ extern sys_mmap_anon
 extern sys_madvise
 extern sys_mincore
 extern sys_mem_available
+extern ram_readahead_submit
 extern expert_count_routes
 extern ram_tune_load
 extern g_expert_cache_mode
@@ -230,21 +231,23 @@ expert_ram_bundle_in_ram:
     xor     eax, eax
     ret
 
-; rdi = bundle. Starts readahead if any page is not already resident.
-; Returns 1 when a readahead was issued, 0 if already in RAM.
+; rdi = bundle. Starts async 128 KiB-chunked readahead if any page is not yet
+; resident. Returns 1 when a readahead was queued, 0 if already in RAM.
 ram_willneed:
-    push    rdi
-    sub     rsp, 8
+    push    rbx
+    mov     rbx, rdi
     call    expert_ram_bundle_in_ram
-    add     rsp, 8
-    pop     rdi
     test    eax, eax
     jnz     .already
+    mov     rdi, rbx
     call    ram_page_span
     mov     rdi, rax
     mov     rsi, rdx
-    mov     edx, MADV_WILLNEED
-    call    sys_madvise
+    ; Engine callers predate this C call and may leave the stack misaligned.
+    mov     rbx, rsp
+    and     rsp, -16
+    call    ram_readahead_submit
+    mov     rsp, rbx
     inc     qword [rel g_expert_ram_prefetches]
     cmp     byte [rel g_ram_phase], RAM_PHASE_DECODE
     jne     .prefill_count
@@ -254,9 +257,11 @@ ram_willneed:
     inc     qword [rel g_ram_prefill_prefetches]
 .counted:
     mov     eax, 1
+    pop     rbx
     ret
 .already:
     xor     eax, eax
+    pop     rbx
     ret
 
 ; void expert_ram_begin_prefill(void)
@@ -669,9 +674,11 @@ expert_ram_prefetch_layer:
     mov     esi, [rsp + rbx * 4]
     mov     edi, r12d
     push    rsi
+    sub     rsp, 8                          ; ram_willneed calls into C
     call    ram_bundle_addr
     mov     rdi, rax
     call    ram_willneed
+    add     rsp, 8
     pop     rsi
     test    eax, eax
     jz      .next_guess

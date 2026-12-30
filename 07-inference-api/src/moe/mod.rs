@@ -1,3 +1,5 @@
+pub(crate) mod decode_summary;
+pub(crate) mod decode_timing;
 mod eviction;
 mod heat;
 pub(crate) mod journal;
@@ -47,17 +49,36 @@ pub(crate) struct Pass {
 pub(crate) struct Reply {
     pass: Option<Pass>,
     evictions: Option<Vec<u64>>,
+    timing: decode_timing::ReplyTiming,
     incomplete: bool,
 }
 
 impl Reply {
-    /// Retain only prefill counters in request history. Card times overlap;
+    /// Combined prefill counters for request history. Card times overlap;
     /// they measure work across GPUs, not elapsed wall time.
     pub(crate) fn prefill_account(&self) -> Option<Card> {
-        let pass = self.pass.as_ref().filter(|_| !self.incomplete)?;
+        let pass = self.complete_pass()?;
         let mut reading = pass.cards[0];
         reading.add(&pass.cards[1]);
         Some(reading)
+    }
+
+    /// Per-GPU decode counters for request history.
+    pub(crate) fn decode_account(&self) -> Option<[Card; 2]> {
+        let [_, _, first, second] = self.complete_pass()?.cards;
+        Some([first, second])
+    }
+
+    pub(crate) fn include_timing(&mut self, pass: Option<decode_timing::DecodeTiming>) {
+        self.timing.include(pass);
+    }
+
+    pub(crate) fn decode_timing(&self) -> Option<decode_timing::DecodeTiming> {
+        self.timing.measured()
+    }
+
+    fn complete_pass(&self) -> Option<&Pass> {
+        self.pass.as_ref().filter(|_| !self.incomplete)
     }
 
     // Tool correction can run a second pass within the same user reply.

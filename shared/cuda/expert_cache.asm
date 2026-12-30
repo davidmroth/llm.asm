@@ -19,6 +19,7 @@ default rel
 %ifdef MOE_ACCOUNT
 %include "moe_account.inc"
 %endif
+%include "decode_timing.inc"
 
 extern sys_mmap_anon
 extern sys_exit_group
@@ -62,6 +63,7 @@ extern expert_accumulate_routes
 extern expert_rank_admit
 extern expert_ram_init
 extern expertCache_restore_current
+extern expert_cache_preload_hot
 extern expert_ram_note_prefill
 extern expert_ram_note_decode
 extern expert_ram_touch_prefill
@@ -254,6 +256,8 @@ g_exp_copy_stream:          resq 1
 g_exp_copy_event:           resq 2
 g_exp_bank_event:           resq 2
 g_exp_upload_stream:        resq 1
+global g_exp_swap_base
+global g_exp_swap_n
 g_exp_swap_base:            resd 1
 g_exp_swap_n:               resd 1
 g_exp_overlap:              resb 1
@@ -606,6 +610,7 @@ expert_cache_init:
     call    expert_cache_arm_layers
     call    expert_ram_init
     call    expertCache_restore_current
+    call    expert_cache_preload_hot
 %ifdef HOST_TIER
     call    expert_host_tier_init
 %endif
@@ -1738,6 +1743,12 @@ expert_stage_and_upload:
     call    prefill_yield_memcpy
 
 %ifdef MOE_ACCOUNT
+%ifdef STREAM_STAGING
+    extern stage_copy_take_helper_faults
+    call    stage_copy_take_helper_faults
+    mov     rdi, rax
+    call    moe_stage_helper_faults
+%endif
     mov     rdi, [rel g_exp_bundle_bytes]
     call    moe_stage_end
     mov     rdi, r15
@@ -2597,6 +2608,94 @@ expert_resolve_slot:
     pop     rbx
     ret
 
+; int32 expert_cache_install_hot(host_bundle, layer, expert, stage)
+; Seats one historically hot expert in an empty managed slot and uploads it.
+; Returns the next staging index, or -1 when this card has no free seat.
+; Does not count a hit, a miss, or a frequency bump.
+global expert_cache_install_hot
+expert_cache_install_hot:
+    cmp     dword [rel g_expert_cache_mode], EXPERT_HOST_CACHED
+    jne     .fail
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+
+    mov     r12, rdi            ; host bundle
+    mov     ebx, esi            ; layer
+    mov     r13d, edx           ; expert
+    mov     r14d, ecx           ; stage
+
+    mov     ebp, ebx
+    imul    ebp, [rel g_cfg_nexp]
+    add     ebp, r13d           ; key
+
+    mov     r15, [rel g_exp_key_to_slot]
+    test    r15, r15
+    jz      .fail_saved
+    mov     eax, [r15 + rbp * 4]
+    test    eax, eax
+    jns     .already
+
+    mov     rax, [rel g_local_slots]
+    cmp     dword [rel g_exp_swap_n], 0
+    je      .scan
+    mov     eax, [rel g_exp_swap_base]
+.scan:
+    mov     rcx, [rel g_slot_nodes]
+    test    rcx, rcx
+    jz      .fail_saved
+    xor     edx, edx
+.empty:
+    cmp     rdx, rax
+    jae     .fail_saved
+    mov     rsi, rdx
+    shl     rsi, 4
+    cmp     dword [rcx + rsi], -1
+    je      .take
+    inc     edx
+    jmp     .empty
+.take:
+    mov     [r15 + rbp * 4], edx
+    mov     rsi, rdx
+    shl     rsi, 4
+    mov     [rcx + rsi], ebp
+    mov     r8d, [rel g_cache_stamp]
+    mov     [rcx + rsi + 12], r8d
+
+    mov     edi, edx
+    mov     esi, ebp
+    xor     edx, edx
+    mov     r15d, edi           ; slot
+    call    slru_admit_miss
+
+    mov     rdi, r15
+    mov     rsi, r12
+    mov     edx, r14d
+    call    expert_stage_and_upload
+    jmp     .out
+
+.already:
+    mov     eax, r14d
+    jmp     .out
+.fail_saved:
+    mov     eax, -1
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.fail:
+    mov     eax, -1
+    ret
+
 ; ----------------------------------------------------------------------------
 ; CUdeviceptr expert_cache_prepare_decode(const LayerDesc *ld, uint32 layer_idx)
 ; Resolves & uploads top_k routed experts for one decode token, returning
@@ -2660,6 +2759,10 @@ expert_cache_queue_host_ids:
     call    prefill_yield_sync
 
 %ifdef MOE_ACCOUNT
+    ; Swap slots only stage uploads, so they are not usable capacity.
+    mov     eax, [rel g_local_slots]
+    sub     eax, [rel g_exp_swap_n]
+    DT_CALL decode_timing_routed, eax
     call    moe_collect
 %endif
 .routes_ready:
@@ -2669,10 +2772,12 @@ expert_cache_queue_host_ids:
     mov     edx, r14d
     call    moe_decode_routes
 %endif
+    DT_ENTER DT_READAHEAD
     mov     edi, r13d
     lea     rsi, [rbx + DMA_OFF_EXP_IDS]
     mov     edx, r14d
     call    expert_ram_note_decode
+    DT_ENTER DT_EXPERTS
 %ifdef HOST_TIER
     call    expert_host_tier_note_decode
 %endif

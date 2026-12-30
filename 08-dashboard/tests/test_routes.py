@@ -39,6 +39,12 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(route.kind, "proxy")
         self.assertEqual(route.path, "/dashboard/expert-cache/data")
 
+    def test_decode_timing_routes(self) -> None:
+        route = classify("/dashboard/decode-timing/data?request=7")
+        self.assertEqual((route.kind, route.query), ("proxy", "request=7"))
+        script = classify("/dashboard/model/decode-timing.js")
+        self.assertEqual(script.asset_name, "model/decode-timing.js")
+
     def test_legacy_requests_path_redirects(self) -> None:
         route = classify("/requests")
         self.assertEqual(route.kind, "redirect")

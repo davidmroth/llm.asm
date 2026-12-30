@@ -31,6 +31,7 @@ extern parse_u64
 extern write_cstr
 extern write_u64
 extern moe_enabled, moe_reply, moe_reset, moe_begin, moe_end, moe_collect, moe_parallel
+extern ple_timing_reset, ple_timing_report_stderr
 extern write_f64_2dp
 
 extern tok_encode_bpe
@@ -976,6 +977,7 @@ _start:
 .bench_prefill_mode:
     mov     r12, [rel g_bench_prefill]
     mov     byte [rel bench_pass], 0
+    call    ple_timing_reset
     call    sys_clock_ns
     mov     [rel g_t0_ns], rax
 .bp_run:
@@ -985,6 +987,7 @@ _start:
     mov     byte [rel g_have_first], 1
     cmp     byte [rel bench_pass], 0
     jne     .prefill_done
+    call    ple_timing_report_stderr
     call    sys_clock_ns
     sub     rax, [rel g_t0_ns]
     xor     edx, edx
@@ -1012,12 +1015,14 @@ _start:
     call    sys_clock_ns
     mov     [rel g_t0_ns], rax
     mov     byte [rel moe_enabled], 1
+    call    ple_timing_reset
     call    moe_reset
     xor     edi, edi
     call    moe_begin
     jmp     .bp_run
 
 .prefill_done:
+    call    ple_timing_report_stderr
     call    sys_clock_ns
     sub     rax, [rel g_t0_ns]
     mov     r15, rax
