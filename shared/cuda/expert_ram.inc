@@ -9,6 +9,8 @@ extern expert_ram_begin_prefill
 extern expert_ram_begin_decode
 extern expert_ram_prefetch_layer
 extern expert_ram_prefetch_ahead
+extern expert_ram_submit_decode_prep
+extern expert_ram_wait_decode_prep
 extern expert_ram_note_prefill
 extern expert_ram_note_decode
 extern expert_ram_touch_prefill

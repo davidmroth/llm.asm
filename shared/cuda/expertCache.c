@@ -357,6 +357,21 @@ void expertCache_drop_live(void)
     g_freq_cursor = 0;
 }
 
+void expertCache_forget_gpu(unsigned gpu)
+{
+    if (gpu >= EXPERT_CACHE_MAX_GPUS)
+        return;
+    g_live_freq[gpu] = NULL;
+}
+
+void expertCache_prepare_restore_gpu(unsigned gpu)
+{
+    if (gpu >= EXPERT_CACHE_MAX_GPUS)
+        return;
+    g_live_freq[gpu] = NULL;
+    g_freq_cursor = gpu;
+}
+
 void expertCache_arm(void)
 {
     if (g_armed)

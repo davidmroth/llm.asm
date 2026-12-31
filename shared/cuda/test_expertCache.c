@@ -148,6 +148,26 @@ static void test_it_saves_both_gpu_frequency_tables(void)
     cleanup_temp_model();
 }
 
+static void test_it_restores_gpu1_frequency_after_a_park(void)
+{
+    reset_live_tables();
+    g_dual_gpu = 1;
+    bind_temp_model();
+    fill_live_tables();
+    expertCache_restore_current();
+    g_freq_table = freq_gpu1;
+    g_freq_accesses = 13;
+    expertCache_restore_current();
+    expertCache_save();
+
+    expertCache_forget_gpu(1);
+    memset(freq_gpu1, 0, sizeof(freq_gpu1));
+    expertCache_prepare_restore_gpu(1);
+    expertCache_restore_current();
+    assert(freq_gpu1[2] == 22);
+    cleanup_temp_model();
+}
+
 static void test_it_rejects_a_truncated_file(void)
 {
     FILE *file;
@@ -175,6 +195,7 @@ int main(void)
     test_it_rejects_a_table_from_a_different_model_size();
     test_it_leaves_tables_unchanged_when_the_file_is_missing();
     test_it_saves_both_gpu_frequency_tables();
+    test_it_restores_gpu1_frequency_after_a_park();
     test_it_rejects_a_truncated_file();
     puts("expertCache persist ok");
     return 0;

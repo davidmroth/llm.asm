@@ -36,6 +36,12 @@ g_d_logits: resq 1
 g_vision_count: resq 1
 g_vision_grids: resq 1
 g_vision_rows: resq 1
+g_vision_dynamic: resb 1
+vision_parked: resb 1
+global g_cpu_expert_off
+g_cpu_expert_off: resb 1
+alignb 8
+g_model_base: resq 1
 
 section .text
 global engine_init, engine_prepare_positions, engine_reset, engine_prefix
@@ -43,6 +49,9 @@ global prefill_consume, engine_forward_token, engine_fit_prefill_chunk
 global tok_encode_bpe, engine_snapshot, engine_snapshot_delta, engine_snapshot_layout, cuda_htod, cuda_dtoh
 global cuEventCreate, cuEventRecord, cuEventElapsedTime
 global expertCache_save
+global g_vision_dynamic, g_model_base
+global vision_cache_bind, vision_cache_park_gpu1, vision_cache_restore_gpu1
+global vision_cache_is_parked
 global ple_timing_reset, ple_timing_report_stderr
 global gpu_math_begin_reply, gpu_math_end_reply, gpu_math_begin_prefill, gpu_math_end_prefill
 gpu_math_begin_prefill:
@@ -52,6 +61,18 @@ gpu_math_end_reply:
 expertCache_save:
 ple_timing_reset:
 ple_timing_report_stderr:
+vision_cache_bind:
+    ret
+vision_cache_park_gpu1:
+    mov byte [vision_parked], 1
+    mov eax, 1
+    ret
+vision_cache_restore_gpu1:
+    mov byte [vision_parked], 0
+    mov eax, 1
+    ret
+vision_cache_is_parked:
+    movzx eax, byte [vision_parked]
     ret
 engine_init:
     lea rax, [offsets]

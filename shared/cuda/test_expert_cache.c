@@ -114,11 +114,12 @@ uint64_t __wrap_sys_clock_ns(void) {
 
 static int gpu1_gets_vision_room = 1;
 extern uint64_t g_expert_cache_slots;
+extern uint8_t g_vision_dynamic;
 uint64_t cuda_free_bytes(void) {
     uint64_t free_bytes = (uint64_t)HEADROOM + (uint64_t)SLOTS * BUNDLE;
     /* The second init is GPU 1. Existing dual-card fixtures keep the same
      * slot count by giving that card the extra vision reserve. */
-    if (gpu1_gets_vision_room && g_expert_cache_slots)
+    if (!g_vision_dynamic && gpu1_gets_vision_room && g_expert_cache_slots)
         free_bytes += (uint64_t)VISION_HEADROOM - HEADROOM + (uint64_t)SWAP_SLOTS * BUNDLE;
     return free_bytes;
 }
@@ -211,6 +212,20 @@ void cuda_htod_async(void *dst, const void *src, size_t bytes, void *stream) {
 void cuda_host_register(void) {}
 void cuda_host_unregister(void) {}
 void cuda_free(void *ptr) { free(ptr); }
+void cuda_sync(void) {}
+extern void swap_expert_cache(void);
+extern void vision_cache_bind(void *model);
+extern int vision_cache_park_gpu1(void);
+extern int vision_cache_restore_gpu1(void);
+extern int vision_cache_is_parked(void);
+static int cache_on_peer;
+void switch_device(void *runtime) {
+    int want_peer = runtime == peer_rt;
+    if (want_peer != cache_on_peer) {
+        swap_expert_cache();
+        cache_on_peer = want_peer;
+    }
+}
 void cuda_stream_sync(void *stream) {
     /* The miss-overlap path waits for the copy stream before filling a bank.
      * That wait does not retire the compute stream's task-table copy. */
@@ -966,7 +981,6 @@ static void test_eviction_churn_counts_occupied_replacements_only(void) {
 }
 
 #ifdef PREFILL_WIDE
-extern void swap_expert_cache(void);
 extern int expert_cache_borrow_windows(size_t primary, size_t peer, void **buffers);
 extern void expert_cache_return_windows(void);
 enum { GATE_BYTES = WIDTH * WIDTH, LOAN_SLOTS = TOP_K * 2 };
@@ -1062,6 +1076,49 @@ static void test_gpu1_keeps_the_vision_reserve(void) {
            gpu0_left, gpu1_left, g_local_slots);
 }
 
+static void test_gpu1_parks_and_restores_the_full_cache(void) {
+    uint8_t *model;
+    uint64_t gpu0_slots;
+    uint64_t gpu1_slots;
+    uint64_t both_slots;
+
+    g_vision_dynamic = 1;
+    gpu1_gets_vision_room = 0;
+    cache_on_peer = 0;
+    init_model();
+    gpu0_slots = g_local_slots;
+    assert(gpu0_slots == TOTAL_SLOTS);
+    swap_expert_cache();
+    cache_on_peer = 1;
+    init_model();
+    gpu1_slots = g_local_slots;
+    assert(gpu1_slots == TOTAL_SLOTS);
+    swap_expert_cache();
+    cache_on_peer = 0;
+    both_slots = g_expert_cache_slots;
+    assert(both_slots == gpu0_slots + gpu1_slots);
+
+    model = calloc(1, HEADER + LAYERS * EXPERTS * BUNDLE);
+    assert(model);
+    memcpy(model + 108, &g_cfg_flags, 4);
+    memcpy(model + 216, &(uint64_t){HEADER}, 8);
+    memcpy(model + 232, &(uint64_t){BUNDLE}, 8);
+    vision_cache_bind(model);
+    assert(vision_cache_park_gpu1() == 1);
+    assert(vision_cache_is_parked());
+    assert(g_expert_cache_slots == gpu0_slots);
+    assert(vision_cache_restore_gpu1() == 1);
+    assert(!vision_cache_is_parked());
+    assert(g_expert_cache_slots == both_slots);
+    swap_expert_cache();
+    assert(g_local_slots == gpu1_slots);
+    swap_expert_cache();
+    free(model);
+    g_vision_dynamic = 0;
+    gpu1_gets_vision_room = 1;
+    printf("dynamic vision: GPU 1 slots=%lu parked and restored\n", gpu1_slots);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
 #ifdef PREFILL_WIDE
@@ -1101,6 +1158,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "vision")) {
         test_gpu1_keeps_the_vision_reserve();
+        return 0;
+    }
+    if (!strcmp(argv[1], "vision_dynamic")) {
+        test_gpu1_parks_and_restores_the_full_cache();
         return 0;
     }
     init_model();

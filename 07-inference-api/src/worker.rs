@@ -145,6 +145,7 @@ pub struct Worker {
     timing: bool,
     prefill_timing: bool,
     delta: bool,
+    vision_park: bool,
     checkpoints: Option<std::sync::Arc<crate::prefix_checkpoint::PrefixCheckpoints>>,
     encoder: Option<Command>,
     cache: bool,
@@ -220,6 +221,7 @@ impl Worker {
             .env("ASM_DECODE_TIMING_V1", "1")
             .env("ASM_PREFILL_TIMING_V1", "1")
             .env("ASM_SNAP_DELTA_V1", "1")
+            .env("ASM_VISION_PARK_V1", "1")
             .args(&command[1..3])
             .args(mode)
             .args(profile.expert_flag())
@@ -238,11 +240,13 @@ impl Worker {
         let timing = moe && (context & crate::moe::decode_timing::CAPABILITY != 0);
         let prefill_timing = timing && (context & crate::moe::prefill_timing::CAPABILITY != 0);
         let delta = checkpoints.is_some() && (context & crate::prefix_delta::CAPABILITY != 0);
+        let vision_park = context & crate::q4w4::VISION_PARK_CAPABILITY != 0;
         let mask = crate::moe::CAPABILITY
             | crate::moe::EVICT_CAPABILITY
             | crate::moe::decode_timing::CAPABILITY
             | crate::moe::prefill_timing::CAPABILITY
-            | crate::prefix_delta::CAPABILITY;
+            | crate::prefix_delta::CAPABILITY
+            | crate::q4w4::VISION_PARK_CAPABILITY;
         if version != expected || context & !mask != profile.context() {
             return Err(io::Error::other("incompatible Qwen worker"));
         }
@@ -252,6 +256,7 @@ impl Worker {
             timing,
             prefill_timing,
             delta,
+            vision_park,
             checkpoints,
             encoder: crate::vision::command(profile)?,
             cache,
@@ -286,20 +291,28 @@ impl Backend for Worker {
     }
 
     async fn generate(&mut self, job: &mut Job) -> io::Result<()> {
-        let _checkpoint_activity = self.checkpoints.as_ref().map(|c| c.begin_request());
         let start = tokio::time::Instant::now();
         let mut first = None;
         let mut last = start;
-        let socket = &mut self.socket;
         let vision = !job.images.is_empty();
         let frame = if vision {
-            let encoder = self
-                .encoder
-                .as_mut()
-                .ok_or_else(|| io::Error::other("missing encoder"))?;
+            if self.vision_park {
+                self.park_gpu1_for_vision().await?;
+            }
+            if self.encoder.is_none() {
+                if self.vision_park {
+                    self.restore_gpu1_after_vision().await?;
+                }
+                return Err(io::Error::other("missing encoder"));
+            }
+            let encoder = self.encoder.as_mut().expect("encoder checked above");
             let gpu1_free_mib = crate::vision::gpu1_free_mib();
             let encode_started = tokio::time::Instant::now();
-            match crate::vision::encode(encoder, &job.images, self.profile).await {
+            let encoded = crate::vision::encode(encoder, &job.images, self.profile).await;
+            if self.vision_park {
+                self.restore_gpu1_after_vision().await?;
+            }
+            match encoded {
                 Ok(frame) => {
                     job.vision = Some(vision_record(job, encode_started, gpu1_free_mib, true, None));
                     frame
@@ -320,6 +333,8 @@ impl Backend for Worker {
         } else {
             Vec::new()
         };
+        let _checkpoint_activity = self.checkpoints.as_ref().map(|c| c.begin_request());
+        let socket = &mut self.socket;
         let ephemeral = job.is_correction();
         let trace_tokens = job.has_tool_trace();
         if trace_tokens {
@@ -570,6 +585,28 @@ fn vision_record(
         gpu1_free_mib,
         ok,
         error,
+    }
+}
+
+impl Worker {
+    async fn park_gpu1_for_vision(&mut self) -> io::Result<()> {
+        self.socket
+            .write_u32_le(crate::q4w4::VISION_PARK)
+            .await?;
+        match self.socket.read_u32_le().await? {
+            1 => Ok(()),
+            _ => Err(io::Error::other("worker could not free GPU 1 for vision")),
+        }
+    }
+
+    async fn restore_gpu1_after_vision(&mut self) -> io::Result<()> {
+        self.socket
+            .write_u32_le(crate::q4w4::VISION_RESTORE)
+            .await?;
+        match self.socket.read_u32_le().await? {
+            1 => Ok(()),
+            _ => Err(io::Error::other("worker could not restore GPU 1 after vision")),
+        }
     }
 }
 

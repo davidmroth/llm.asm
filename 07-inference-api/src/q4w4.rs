@@ -18,6 +18,12 @@ pub const TRACE: u32 = 0xffff_fffc;
 pub const READY_TO_WRITE: u32 = 0xffff_fffb;
 /// Current request is rejected. The worker stays in the request loop.
 pub const PROTOCOL_ERROR: u32 = 0xffff_fffa;
+/// Free GPU 1 expert-cache memory so the vision encoder can allocate.
+pub const VISION_PARK: u32 = 0xffff_fff9;
+/// Rebuild GPU 1's expert cache after the vision encoder exits.
+pub const VISION_RESTORE: u32 = 0xffff_fff8;
+/// Handshake bit: worker can park GPU 1 for a dynamic vision encode.
+pub const VISION_PARK_CAPABILITY: u32 = 1 << 26;
 
 /// Phase of one Q4W4 request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

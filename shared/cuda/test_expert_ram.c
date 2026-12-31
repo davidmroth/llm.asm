@@ -1,11 +1,13 @@
 /* Lock down RAM residency, heat ranking, TOCTOU safety, and miss order. */
 #define _DEFAULT_SOURCE
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "ram_decode_prep.h"
 #include "ram_readahead.h"
 
 enum { LAYERS = 2, EXPERTS = 160, BUNDLE = 8192, TILES = EXPERTS };
@@ -29,6 +31,8 @@ extern void expert_ram_prefer_ram(void);
 extern int expert_ram_bundle_in_ram(const void *bundle);
 extern uint32_t expert_ram_heat_of(unsigned layer, unsigned expert);
 extern void expert_ram_prefetch_ahead(unsigned layer);
+extern void expert_ram_submit_decode_prep(unsigned layer);
+extern void expert_ram_wait_decode_prep(unsigned layer);
 extern uint32_t g_ram_decay_interval;
 extern uint32_t g_ram_prefetch_cap;
 extern uint32_t g_ram_lookahead;
@@ -45,6 +49,11 @@ extern int __real_sys_madvise(void *addr, uint64_t length, int advice);
 static int g_wrap_mincore;
 static int g_wrap_flip;
 static uint64_t g_wrap_calls;
+
+static pthread_mutex_t g_block_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_block_cv = PTHREAD_COND_INITIALIZER;
+static int g_block_mincore;
+static int g_mincore_entered;
 
 static int g_record_madvise;
 static uint64_t g_madv_calls;
@@ -84,6 +93,14 @@ int __wrap_sys_madvise(void *addr, uint64_t length, int advice) {
 
 int __wrap_sys_mincore(void *addr, uint64_t length, unsigned char *vec) {
     g_wrap_calls++;
+    pthread_mutex_lock(&g_block_lock);
+    if (g_block_mincore) {
+        g_mincore_entered = 1;
+        pthread_cond_broadcast(&g_block_cv);
+        while (g_block_mincore)
+            pthread_cond_wait(&g_block_cv, &g_block_lock);
+    }
+    pthread_mutex_unlock(&g_block_lock);
     if (!g_wrap_mincore)
         return __real_sys_mincore(addr, length, vec);
     size_t pages = length / 4096;
@@ -112,6 +129,7 @@ static uint8_t *bundle_at(unsigned layer, unsigned expert) {
 
 static void drop_bundle(unsigned layer, unsigned expert) {
     uint8_t *bundle = bundle_at(layer, expert);
+    ram_resident_forget(bundle);
     assert(madvise(bundle, BUNDLE, MADV_DONTNEED) == 0);
 }
 
@@ -405,6 +423,72 @@ static void test_decode_prefetch_hit_and_waste_are_scored(void) {
     assert(g_ram_prefetch_wasted > wasted_before);
 }
 
+static void wait_for_blocked_mincore(void) {
+    pthread_mutex_lock(&g_block_lock);
+    while (!g_mincore_entered)
+        pthread_cond_wait(&g_block_cv, &g_block_lock);
+    pthread_mutex_unlock(&g_block_lock);
+}
+
+static void unblock_mincore(void) {
+    pthread_mutex_lock(&g_block_lock);
+    g_block_mincore = 0;
+    pthread_cond_broadcast(&g_block_cv);
+    pthread_mutex_unlock(&g_block_lock);
+}
+
+static void test_decode_submit_returns_before_prep_finishes(void) {
+    prepare_layer1_heat();
+    expert_ram_begin_decode();
+    pthread_mutex_lock(&g_block_lock);
+    g_block_mincore = 1;
+    g_mincore_entered = 0;
+    pthread_mutex_unlock(&g_block_lock);
+    uint64_t before = g_ram_decode_prefetches;
+    expert_ram_submit_decode_prep(1);
+    wait_for_blocked_mincore();
+    assert(g_ram_decode_prefetches == before);
+    unblock_mincore();
+    expert_ram_wait_decode_prep(1);
+    ram_decode_prep_drain();
+    assert(g_ram_decode_prefetches > before);
+}
+
+static void test_decode_submit_prepares_each_layer_once(void) {
+    prepare_layer1_heat();
+    expert_ram_begin_decode();
+    g_ram_lookahead = 1;
+    uint64_t before = g_ram_decode_prefetches;
+    expert_ram_submit_decode_prep(0);
+    ram_decode_prep_drain();
+    uint64_t after_first = g_ram_decode_prefetches;
+    assert(after_first > before);
+    expert_ram_submit_decode_prep(1);
+    ram_decode_prep_drain();
+    assert(g_ram_decode_prefetches == after_first);
+}
+
+static void test_resident_cache_skips_repeat_mincore(void) {
+    prepare_layer1_heat();
+    fill_bundle(1, 4);
+    fill_bundle(1, 5);
+    expert_ram_begin_decode();
+    expert_ram_prefetch_layer(NULL, 1);
+    uint64_t before = g_wrap_calls;
+    expert_ram_prefetch_layer(NULL, 1);
+    assert(g_wrap_calls == before);
+}
+
+static void test_wait_then_note_decode_scores_async_hits(void) {
+    uint32_t routed[] = {4};
+    prepare_layer1_heat();
+    expert_ram_begin_decode();
+    uint64_t hits_before = g_ram_prefetch_hits;
+    expert_ram_submit_decode_prep(1);
+    expert_ram_note_decode(1, routed, 1);
+    assert(g_ram_prefetch_hits > hits_before);
+}
+
 static void test_willneed_chunks_large_bundles_at_128k(void) {
     const uint64_t big_bundle = 307200; /* 300 KiB = 128 KiB + 128 KiB + 44 KiB */
     uint8_t *big_slab = mmap(NULL, big_bundle * 2, PROT_READ | PROT_WRITE,
@@ -484,6 +568,7 @@ int main(int argc, char **argv) {
     expert_ram_init();
     if (argc == 2 && !strcmp(argv[1], "pressure")) {
         test_pressure_only_allows_whole_bundles_above_reserve();
+        ram_decode_prep_shutdown();
         ram_readahead_shutdown();
         return 0;
     }
@@ -506,7 +591,12 @@ int main(int argc, char **argv) {
     test_heat_min_skips_lukewarm_experts();
     test_lookahead_prefetches_the_next_layer();
     test_decode_prefetch_hit_and_waste_are_scored();
+    test_decode_submit_returns_before_prep_finishes();
+    test_decode_submit_prepares_each_layer_once();
+    test_resident_cache_skips_repeat_mincore();
+    test_wait_then_note_decode_scores_async_hits();
     test_willneed_chunks_large_bundles_at_128k();
+    ram_decode_prep_shutdown();
     ram_readahead_shutdown();
     puts("expert ram prefetch ok");
     return 0;

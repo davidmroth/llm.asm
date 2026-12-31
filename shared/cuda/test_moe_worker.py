@@ -10,10 +10,13 @@ def words(*values):
     return struct.pack(f"<{len(values)}I", *values)
 
 
-def run_worker(measured, requests, evict=False, timing=False, prefill=False):
+def run_worker(measured, requests, evict=False, timing=False, prefill=False, vision=False,
+               gpu_experts_only=False):
     env = {**os.environ, "ASM_MOE_V1": str(int(measured)),
            "ASM_DECODE_TIMING_V1": str(int(timing)),
-           "ASM_PREFILL_TIMING_V1": str(int(prefill))}
+           "ASM_PREFILL_TIMING_V1": str(int(prefill)),
+           "ASM_VISION_PARK_V1": str(int(vision)),
+           "ASM_GPU_EXPERTS_ONLY": str(int(gpu_experts_only))}
     if evict:
         env["ASM_MOE_EVICT_V1"] = "1"
     process = subprocess.run(
@@ -38,6 +41,7 @@ TIMING_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 28))
 TIMING_TRAILER = b"DEC1" + words(288)
 PREFILL_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 28) | (1 << 27))
 PREFILL_TRAILER = b"PRE1" + words(312)
+VISION_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 26))
 
 
 class WorkerAccountingTests(unittest.TestCase):
@@ -135,6 +139,32 @@ class WorkerAccountingTests(unittest.TestCase):
         end = 8 + 288
         assert response[end:end + 8] == TRAILER
         return report, response[end + 8 + 98624:]
+
+    def test_vision_park_and_restore_ack_without_starting_a_request(self):
+        parked = run_worker(True, words(0xfffffff9, 0xfffffff8) + GENERATE, vision=True)
+        self.assertEqual(parked[:len(VISION_HEADER)], VISION_HEADER)
+        self.assertEqual(parked[len(VISION_HEADER):len(VISION_HEADER) + 8], words(1, 1))
+        generated = parked[len(VISION_HEADER) + 8:]
+        self.assertEqual(generated[:len(OUTPUT + TRAILER)], OUTPUT + TRAILER)
+        self.assertEqual(len(generated), len(OUTPUT + TRAILER) + 98624)
+
+    def test_request_while_gpu1_is_parked_is_rejected(self):
+        parked = run_worker(
+            True,
+            words(0xfffffff9, 1, 0xfffffff8) + GENERATE,
+            vision=True,
+        )
+        self.assertEqual(parked[:len(VISION_HEADER)], VISION_HEADER)
+        self.assertEqual(parked[len(VISION_HEADER):len(VISION_HEADER) + 12], words(1, 0, 1))
+        generated = parked[len(VISION_HEADER) + 12:]
+        self.assertEqual(generated[:len(OUTPUT + TRAILER)], OUTPUT + TRAILER)
+        self.assertEqual(len(generated), len(OUTPUT + TRAILER) + 98624)
+
+    def test_gpu_experts_only_keeps_the_measured_generate_path(self):
+        response = run_worker(True, GENERATE, gpu_experts_only=True)
+        prefix = HEADER + OUTPUT + TRAILER
+        self.assertEqual(response[:len(prefix)], prefix)
+        self.assertEqual(len(response), len(prefix) + 98624)
 
     def test_decode_timing_without_moe_v1_stays_legacy(self):
         self.assertEqual(

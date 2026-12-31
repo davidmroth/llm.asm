@@ -182,12 +182,12 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     imul    rax, LD_SIZE
     add     rax, [rel g_layer_descs]
     mov     r12, rax
-    ; Start RAM readahead for this layer's likely experts while attention runs.
-    extern expert_ram_prefetch_layer
+    ; Queue RAM readahead for this layer and the lookahead window. The prep
+    ; thread ranks guessed experts and probes pages while attention runs.
+    extern expert_ram_submit_decode_prep
     DT_ENTER DT_READAHEAD
-    mov     rdi, r12
-    mov     esi, ebp
-    call    expert_ram_prefetch_layer
+    mov     edi, ebp
+    call    expert_ram_submit_decode_prep
     DT_ENTER DT_LAUNCH
 
 %ifdef EXPERT_LOOKAHEAD
@@ -962,17 +962,6 @@ record_exact_pass:               ; rsi = stack-owned row bindings, no head
     jmp     .row
 .layer_complete:
 %endif
-    mov     eax, ebp
-    inc     eax
-    cmp     eax, [rel g_cfg_nlayers]
-    jae     .no_next_ram
-    extern expert_ram_prefetch_ahead
-    DT_ENTER DT_READAHEAD
-    mov     edi, ebp
-    call    expert_ram_prefetch_ahead
-    DT_ENTER DT_LAUNCH
-.no_next_ram:
-
     inc     ebp
     jmp     .layer_lp
 

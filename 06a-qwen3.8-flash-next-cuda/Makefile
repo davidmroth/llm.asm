@@ -61,6 +61,16 @@ AFLAGS += -DHOST_TIER
 HOST_TIER_OBJ := $(BUILD)/expert_host_tier.o
 endif
 
+# Locked RAM for experts the GPUs do not hold. Off until exact gates pass.
+ifeq ($(LOCKED_RAM),1)
+ifeq ($(HOST_TIER),1)
+$(error LOCKED_RAM and HOST_TIER cannot both be enabled)
+endif
+BUILD := $(BUILD)-lockedram
+AFLAGS += -DLOCKED_RAM
+LOCKED_RAM_OBJ := $(BUILD)/expert_locked_ram.o
+endif
+
 # Optional fast AVX2+FMA+F16C CPU rare-miss offload (keeps global SLRU pool).
 ifeq ($(CPU_OFFLOAD),1)
 BUILD := $(BUILD)-cpu
@@ -118,10 +128,13 @@ MAIN_OBJS := \
 	$(BUILD)/expert_cache.o \
 	$(BUILD)/expert_ram.o \
 	$(BUILD)/ram_readahead.o \
+	$(BUILD)/ram_decode_prep.o \
 	$(BUILD)/ram_tune.o \
 	$(BUILD)/expertCache.o \
+	$(BUILD)/vision_cache.o \
 	$(BUILD)/expert_preload.o \
 	$(HOST_TIER_OBJ) \
+	$(LOCKED_RAM_OBJ) \
 	$(CPU_OFFLOAD_OBJ) \
 	$(DECODE_PAIR_OBJ) \
 	$(BUILD)/expert_gem.o \
@@ -153,10 +166,13 @@ WORKER_OBJS := \
 	$(BUILD)/expert_cache.o \
 	$(BUILD)/expert_ram.o \
 	$(BUILD)/ram_readahead.o \
+	$(BUILD)/ram_decode_prep.o \
 	$(BUILD)/ram_tune.o \
 	$(BUILD)/expertCache.o \
+	$(BUILD)/vision_cache.o \
 	$(BUILD)/expert_preload.o \
 	$(HOST_TIER_OBJ) \
+	$(LOCKED_RAM_OBJ) \
 	$(CPU_OFFLOAD_OBJ) \
 	$(DECODE_PAIR_OBJ) \
 	$(BUILD)/expert_gem.o \
@@ -239,10 +255,16 @@ $(BUILD)/expert_ram.o: $(SHARED_CUDA)/expert_ram.asm $(SHARED_CUDA)/expert_dma.i
 $(BUILD)/ram_readahead.o: $(SHARED_CUDA)/ram_readahead.c $(SHARED_CUDA)/ram_readahead.h | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -c $< -o $@
 
+$(BUILD)/ram_decode_prep.o: $(SHARED_CUDA)/ram_decode_prep.c $(SHARED_CUDA)/ram_decode_prep.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -c $< -o $@
+
 $(BUILD)/ram_tune.o: $(SHARED_CUDA)/ram_tune.c $(SHARED_CUDA)/ram_tune.h | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/expertCache.o: $(SHARED_CUDA)/expertCache.c $(SHARED_CUDA)/expertCache.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/vision_cache.o: $(SHARED_CUDA)/vision_cache.c $(SHARED_CUDA)/vision_cache.h | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/expert_preload.o: $(SHARED_CUDA)/expert_preload.c $(SHARED_CUDA)/expert_preload.h | $(BUILD)
@@ -258,6 +280,12 @@ $(BUILD)/expert_host_tier.o: $(SHARED_CUDA)/expert_host_tier.c $(SHARED_CUDA)/ex
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/test_expert_host_tier: $(SHARED_CUDA)/test_expert_host_tier.c $(BUILD)/expert_host_tier.o
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $^ -o $@
+
+$(BUILD)/expert_locked_ram.o: $(SHARED_CUDA)/expert_locked_ram.c $(SHARED_CUDA)/expert_locked_ram.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/test_expert_locked_ram: $(SHARED_CUDA)/test_expert_locked_ram.c $(BUILD)/expert_locked_ram.o
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $^ -o $@
 
 $(BUILD)/decode_pair.o: $(SHARED_CUDA)/decode_pair.asm $(SHARED_CUDA)/expert_dma.inc | $(BUILD)
@@ -392,10 +420,10 @@ $(BUILD)/test_prefill_layout: CPPFLAGS += -DTEST_Q4_DECODE_SCRATCH
 $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout: $(BUILD)/test_prefill_%: $(SHARED_CUDA)/test_prefill_%.c $(BUILD)/memory_manager.o $(BUILD)/ple.o $(BUILD)/expertCache.o
 	$(CC) $(CPPFLAGS) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--gc-sections $^ -o $@
 
-$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_ram.o $(BUILD)/ram_readahead.o $(BUILD)/ram_tune.o $(BUILD)/expertCache.o $(BUILD)/expert_preload.o $(HOST_TIER_OBJ) $(CPU_OFFLOAD_OBJ) $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/stage_copy.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o $(BUILD)/decode_timing.o $(BUILD)/prefill_timing.o $(BUILD)/decode_timing_guard.o
+$(BUILD)/test_expert_cache: $(SHARED_CUDA)/test_expert_cache.c $(BUILD)/expert_cache.o $(BUILD)/expert_ram.o $(BUILD)/ram_readahead.o $(BUILD)/ram_decode_prep.o $(BUILD)/ram_tune.o $(BUILD)/expertCache.o $(BUILD)/vision_cache.o $(BUILD)/expert_preload.o $(HOST_TIER_OBJ) $(LOCKED_RAM_OBJ) $(CPU_OFFLOAD_OBJ) $(BUILD)/expert_cpu.o $(BUILD)/expert_partition.o $(BUILD)/expert_gem.o $(BUILD)/prefill_bind.o $(BUILD)/stage_copy.o $(BUILD)/syscalls.o $(BUILD)/moe_account.o $(BUILD)/decode_timing.o $(BUILD)/prefill_timing.o $(BUILD)/decode_timing_guard.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_clock_ns $(PREFILL_TEST_DEFS) $^ -pthread -o $@
 
-$(BUILD)/test_expert_ram: $(SHARED_CUDA)/test_expert_ram.c $(BUILD)/expert_ram.o $(BUILD)/ram_readahead.o $(BUILD)/ram_tune.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
+$(BUILD)/test_expert_ram: $(SHARED_CUDA)/test_expert_ram.c $(BUILD)/expert_ram.o $(BUILD)/ram_readahead.o $(BUILD)/ram_decode_prep.o $(BUILD)/ram_tune.o $(BUILD)/expert_partition.o $(BUILD)/syscalls.o
 	$(CC) -std=c11 -Wall -Wextra -O2 -no-pie -Wl,-z,noexecstack,--wrap=sys_mincore,--wrap=sys_mem_available,--wrap=sys_madvise,--wrap=ram_readahead_submit $^ -pthread -o $@
 
 $(BUILD)/test_decode_pair_engine.o: $(SHARED_CUDA)/test_decode_pair_engine.asm $(SHARED_CUDA)/decode_pair.inc $(SHARED_CUDA)/expert_dma.inc | $(BUILD)
@@ -435,10 +463,13 @@ $(BUILD)/test_prefill: $(SHARED_CUDA)/test_prefill.c $(BUILD)/prefill.o
 test-host-tier: $(BUILD)/test_expert_host_tier
 	$(BUILD)/test_expert_host_tier
 
+test-locked-ram: $(BUILD)/test_expert_locked_ram
+	$(BUILD)/test_expert_locked_ram
+
 test-gem-avx2: $(BUILD)/test_expert_gem_avx2
 	$(BUILD)/test_expert_gem_avx2
 
-test-cpu: $(BUILD)/test_gpu_math $(BUILD)/test_prefill_timing $(BUILD)/test_decode_timing $(BUILD)/test_layer_dump $(BUILD)/test_prompt_draft $(BUILD)/test_prefill_ram_probe $(BUILD)/test_expert_host_tier $(BUILD)/test_expert_gem_avx2 $(BUILD)/test_verify_parity $(BUILD)/test_ram_tune $(BUILD)/test_expertCache $(BUILD)/test_ple_parallel $(BUILD)/test_stage_copy
+test-cpu: $(BUILD)/test_gpu_math $(BUILD)/test_prefill_timing $(BUILD)/test_decode_timing $(BUILD)/test_layer_dump $(BUILD)/test_prompt_draft $(BUILD)/test_prefill_ram_probe $(BUILD)/test_expert_host_tier $(BUILD)/test_expert_locked_ram $(BUILD)/test_expert_gem_avx2 $(BUILD)/test_verify_parity $(BUILD)/test_ram_tune $(BUILD)/test_expertCache $(BUILD)/test_ple_parallel $(BUILD)/test_stage_copy
 test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_prefill_layout $(BUILD)/test_expert_cache $(BUILD)/test_expert_ram $(BUILD)/test_moe_account $(BUILD)/test_moe_worker $(BUILD)/test_decode_pair $(BUILD)/test_oracle_verify $(BUILD)/test_prefill $(BUILD)/test_expert_lookahead $(BUILD)/test_cli_live
 	$(BUILD)/test_verify_parity
 	$(BUILD)/test_ram_tune
@@ -449,6 +480,7 @@ test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_pr
 	$(BUILD)/test_prompt_draft
 	$(BUILD)/test_prefill_ram_probe
 	$(BUILD)/test_expert_host_tier
+	$(BUILD)/test_expert_locked_ram
 	$(BUILD)/test_expert_gem_avx2
 	$(BUILD)/test_expert_lookahead
 	$(BUILD)/test_prefill_reset
@@ -478,6 +510,7 @@ test-cpu: $(BUILD)/test_prefill_cpu $(BUILD)/test_prefill_reset $(BUILD)/test_pr
 	$(BUILD)/test_expert_cache evictions
 	$(BUILD)/test_expert_cache preload
 	$(BUILD)/test_expert_cache vision
+	$(BUILD)/test_expert_cache vision_dynamic
 ifeq ($(SUPERCHUNK),1)
 	$(BUILD)/test_expert_cache loan
 	$(BUILD)/test_expert_cache loan_lru

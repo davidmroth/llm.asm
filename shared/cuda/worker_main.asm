@@ -20,6 +20,8 @@ evict_offer: db "ASM_MOE_EVICT_V1=1", 0
 delta_offer: db "ASM_SNAP_DELTA_V1=1", 0
 timing_offer: db "ASM_DECODE_TIMING_V1=1", 0
 prefill_offer: db "ASM_PREFILL_TIMING_V1=1", 0
+vision_offer: db "ASM_VISION_PARK_V1=1", 0
+gpu_experts_offer: db "ASM_GPU_EXPERTS_ONLY=1", 0
 %else
 %include "decode_timing.inc"
 %include "prefill_timing.inc"
@@ -42,6 +44,10 @@ extern engine_init, engine_reset, engine_prefix, engine_forward_token
 %include "prefill.inc"
 extern tok_encode_bpe, sys_write_all, sys_exit_group
 extern expertCache_save
+extern g_vision_dynamic, g_model_base
+extern g_cpu_expert_off
+extern vision_cache_bind, vision_cache_park_gpu1, vision_cache_restore_gpu1
+extern vision_cache_is_parked
 %include "prompt_bpe.inc"
 
 %ifdef MODEL_DUAL_GPU
@@ -79,6 +85,7 @@ prefill_enabled: resb 1
 %endif
 delta_requested: resb 1
 delta_enabled: resb 1
+vision_requested: resb 1
 layout_buf: resb 2048
 anchor: resd 1
 sample_k: resd 1
@@ -133,8 +140,24 @@ _start:
     lea     rsi, [rel prefill_offer]
     call    str_eq
     test    eax, eax
-    jz      .environment
+    jz      .check_vision_offer
     mov     byte [prefill_requested], 1
+    jmp     .environment
+.check_vision_offer:
+    mov     rdi, r12
+    lea     rsi, [rel vision_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .check_gpu_experts_offer
+    mov     byte [vision_requested], 1
+    jmp     .environment
+.check_gpu_experts_offer:
+    mov     rdi, r12
+    lea     rsi, [rel gpu_experts_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .environment
+    mov     byte [rel g_cpu_expert_off], 1
     jmp     .environment
 .options:
 %endif
@@ -203,7 +226,17 @@ _start:
     mov     edx, r15d
 .init_ctx:
 %endif
+%ifdef MODEL_DUAL_GPU
+    cmp     byte [vision_requested], 1
+    jne     .engine
+    cmp     byte [rel g_dual_gpu], 1
+    jne     .engine
+    mov     byte [rel g_vision_dynamic], 1
+.engine:
+%endif
     call    engine_init
+    mov     rdi, [rel g_model_base]
+    call    vision_cache_bind
     mov     eax, 'Q4W4'
     cmp     byte [discovery], 0
     je      .version
@@ -256,16 +289,28 @@ _start:
 .context:
 %endif
     cmp     byte [disk], 1
-    jne     .send_context
+    jne     .vision_capability
     cmp     byte [delta_requested], 1
-    jne     .send_context
+    jne     .vision_capability
     mov     byte [delta_enabled], 1
     bts     eax, 29
+.vision_capability:
+    cmp     byte [rel g_vision_dynamic], 1
+    jne     .send_context
+    bts     eax, 26
 .send_context:
     call    send_word
 .request:
     mov     dword [g_vision_count], 0
     call    read_word
+    cmp     eax, 0xfffffff9
+    je      .vision_park
+    cmp     eax, 0xfffffff8
+    je      .vision_restore
+    call    vision_cache_is_parked
+    test    eax, eax
+    jnz     .reject
+    mov     eax, [word_buf]
     mov     [limit], eax
     xor     r12d, r12d
     xor     r15d, r15d
@@ -679,6 +724,14 @@ _start:
     test    rax, rax
     jnz     fail
 %endif
+    jmp     .request
+.vision_park:
+    call    vision_cache_park_gpu1
+    call    send_word
+    jmp     .request
+.vision_restore:
+    call    vision_cache_restore_gpu1
+    call    send_word
     jmp     .request
 .reject:
     xor     eax, eax

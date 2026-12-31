@@ -78,6 +78,13 @@ extern expert_host_tier_retire
 extern expert_host_tier_begin_prefill
 extern expert_host_tier_note_decode
 %endif
+%ifdef LOCKED_RAM
+extern expert_locked_ram_init
+extern expert_locked_ram_reset
+extern expert_locked_ram_bind
+extern expert_locked_ram_note_gpu_admit
+extern expert_locked_ram_note_gpu_evict
+%endif
 
 %ifdef MOE_ACCOUNT
 extern moe_record_eviction
@@ -149,6 +156,7 @@ g_exp_evict_policy:         dd EXP_POLICY_SLRU_TINYLFU
 
 section .bss
 alignb 8
+global g_vision_dynamic
 global g_expert_cache_mode
 global g_expert_cache_budget_mb
 global g_expert_cache_slots
@@ -166,6 +174,7 @@ global g_exp_swap_base
 global g_exp_gpu_keep
 
 g_expert_cache_mode:        resd 1
+g_vision_dynamic:           resb 1
 alignb 8
 g_expert_cache_budget_mb:   resq 1
 g_expert_cache_total:       resq 1
@@ -459,12 +468,15 @@ expert_cache_init:
     call    cuda_free_bytes
     mov     rcx, EXP_HEADROOM_BYTES
 %ifdef MODEL_DUAL_GPU
-    ; GPU 1 is the second cache init. Keep the vision reserve free, and
-    ; reserve the spare slots on top of it so they cannot consume that room.
+    ; GPU 1 is the second cache init. A standing vision reserve stays the
+    ; default. Dynamic vision keeps the full expert cache until an image
+    ; encode parks that card.
     cmp     byte [rel g_dual_gpu], 0
     je      .headroom_ready
     cmp     qword [rel g_expert_cache_slots], 0
     je      .headroom_ready
+    cmp     byte [rel g_vision_dynamic], 0
+    jne     .headroom_ready
     mov     rcx, EXP_VISION_HEADROOM_BYTES
     mov     rdx, [rel g_exp_bundle_bytes]
     imul    rdx, EXP_SWAP_SLOTS
@@ -632,6 +644,9 @@ expert_cache_init:
 %ifdef HOST_TIER
     call    expert_host_tier_init
 %endif
+%ifdef LOCKED_RAM
+    call    expert_locked_ram_init
+%endif
     add     rsp, 16
     pop     r15
     pop     r14
@@ -713,6 +728,9 @@ expert_cache_release:
     mov     [rel g_freq_table], rax
     mov     [rel g_expert_evictions], rax
     mov     [rel g_exp_dma_base], rax
+%ifdef LOCKED_RAM
+    call    expert_locked_ram_reset
+%endif
     pop     rbx
 .done:
     ret
@@ -953,8 +971,40 @@ evict_record_victim:
     call    moe_record_eviction
     add     rsp, 8
 %endif
+%ifdef LOCKED_RAM
+    sub     rsp, 8
+    call    locked_ram_note_evict
+    add     rsp, 8
+%endif
 .done:
     ret
+
+%ifdef LOCKED_RAM
+; edi = key. Drops any locked copy once the GPU holds this expert.
+locked_ram_note_admit:
+    sub     rsp, 8
+    call    expert_locked_ram_note_gpu_admit
+    add     rsp, 8
+    ret
+
+; edi = key. Returns the evicted bundle to locked RAM when budget allows.
+locked_ram_note_evict:
+    test    edi, edi
+    js      .done
+    cmp     rdi, [rel g_expert_cache_total]
+    jae     .done
+    cmp     qword [rel g_exp_host_base], 0
+    je      .done
+    mov     eax, edi
+    imul    rax, [rel g_exp_bundle_bytes]
+    add     rax, [rel g_exp_host_base]
+    mov     rsi, rax
+    sub     rsp, 8
+    call    expert_locked_ram_note_gpu_evict
+    add     rsp, 8
+.done:
+    ret
+%endif
 
 ; uint32 expert_cache_evictions_of(uint32 key)
 expert_cache_evictions_of:
@@ -1729,6 +1779,29 @@ expert_stage_and_upload:
     add     rax, [rel g_exp_dma_base]
     mov     r14, rax            ; pinned stage buffer
 
+%ifdef LOCKED_RAM
+    mov     rdi, r12
+    call    expert_locked_ram_bind
+    test    rax, rax
+    jz      .stage_copy
+    mov     r14, rax
+%ifdef MOE_ACCOUNT
+    mov     rdi, r15
+    mov     esi, MoeCard.upload_ns
+    call    moe_gpu_start
+%endif
+    mov     edi, ebx
+    mov     rsi, r14
+    call    expert_dma_bundle
+%ifdef MOE_ACCOUNT
+    mov     rdi, r15
+    call    moe_gpu_end
+%endif
+    ; Keep the wave upload count even though the staging ring was skipped.
+    lea     eax, [r13d + 1]
+    jmp     .leave
+.stage_copy:
+%endif
 %ifdef HOST_TIER
     mov     rdi, r12
     call    expert_host_tier_bind
@@ -2188,6 +2261,10 @@ expert_cache_drop_unowned:
     mov     ecx, eax
     shl     rcx, 4
     mov     dword [r13 + rcx], -1
+%ifdef LOCKED_RAM
+    mov     edi, ebx
+    call    locked_ram_note_evict
+%endif
     cmp     dword [rel g_exp_evict_policy], EXP_POLICY_LRU
     je      .next
     mov     edi, eax
@@ -2369,6 +2446,10 @@ expert_cache_seed_peer_slot:
     mov     esi, r14d
     xor     edx, edx
     call    slru_admit_miss
+%ifdef LOCKED_RAM
+    mov     edi, r14d
+    call    locked_ram_note_admit
+%endif
     mov     edi, r13d
     mov     esi, ebx
     call    expert_cache_copy_peer_bundle
@@ -2596,6 +2677,10 @@ expert_resolve_slot:
     mov     esi, ebx
     mov     edx, ebp
     call    slru_admit_miss
+%ifdef LOCKED_RAM
+    mov     edi, ebx
+    call    locked_ram_note_admit
+%endif
 
     ; host_bundle = g_exp_host_base + ld->gu_wq + eid * g_exp_bundle_bytes
     mov     rsi, [rel g_exp_bundle_bytes]
@@ -2689,6 +2774,10 @@ expert_cache_install_hot:
     xor     edx, edx
     mov     r15d, edi           ; slot
     call    slru_admit_miss
+%ifdef LOCKED_RAM
+    mov     edi, ebp
+    call    locked_ram_note_admit
+%endif
 
     mov     rdi, r15
     mov     rsi, r12
@@ -3620,6 +3709,10 @@ expert_hold_miss:
     mov     esi, ebx
     xor     edx, edx
     call    slru_admit_miss
+%ifdef LOCKED_RAM
+    mov     edi, ebx
+    call    locked_ram_note_admit
+%endif
 .upload:
     mov     rsi, [rel g_exp_bundle_bytes]
     imul    rsi, r12

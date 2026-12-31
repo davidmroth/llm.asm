@@ -6,7 +6,8 @@
 ;   The expert slab is mmap'd and larger than this host's RAM, so this
 ;   module never copies the slab. It records recent heat, skips experts that
 ;   already sit in VRAM, probes page residency with chunked stack-local
-;   mincore buffers, and starts bounded readahead for the rest.
+;   mincore buffers, and starts bounded readahead for the rest. Decode
+;   ranking and probes run on the background prep thread.
 ; ============================================================================
 
 bits 64
@@ -23,6 +24,14 @@ extern sys_mem_available
 extern ram_readahead_submit
 extern expert_count_routes
 extern ram_tune_load
+extern ram_state_lock
+extern ram_state_unlock
+extern ram_resident_known
+extern ram_resident_remember
+extern ram_decode_prep_begin
+extern ram_decode_prep_begin_prefill
+extern ram_decode_prep_submit
+extern ram_decode_prep_wait
 extern g_expert_cache_mode
 extern g_exp_host_base
 extern g_exp_bundle_bytes
@@ -233,12 +242,18 @@ expert_ram_bundle_in_ram:
 
 ; rdi = bundle. Starts async 128 KiB-chunked readahead if any page is not yet
 ; resident. Returns 1 when a readahead was queued, 0 if already in RAM.
+; Recently confirmed residents skip the mincore probe.
 ram_willneed:
     push    rbx
     mov     rbx, rdi
-    call    expert_ram_bundle_in_ram
+    mov     rdi, rbx
+    call    ram_resident_known
     test    eax, eax
     jnz     .already
+    mov     rdi, rbx
+    call    expert_ram_bundle_in_ram
+    test    eax, eax
+    jnz     .remember
     mov     rdi, rbx
     call    ram_page_span
     mov     rdi, rax
@@ -259,6 +274,9 @@ ram_willneed:
     mov     eax, 1
     pop     rbx
     ret
+.remember:
+    mov     rdi, rbx
+    call    ram_resident_remember
 .already:
     xor     eax, eax
     pop     rbx
@@ -267,13 +285,23 @@ ram_willneed:
 ; void expert_ram_begin_prefill(void)
 global expert_ram_begin_prefill
 expert_ram_begin_prefill:
+    sub     rsp, 8
+    call    ram_decode_prep_begin_prefill
+    call    ram_state_lock
     mov     byte [rel g_ram_phase], RAM_PHASE_PREFILL
+    call    ram_state_unlock
+    add     rsp, 8
     ret
 
 ; void expert_ram_begin_decode(void)
 global expert_ram_begin_decode
 expert_ram_begin_decode:
+    sub     rsp, 8
+    call    ram_decode_prep_begin
+    call    ram_state_lock
     mov     byte [rel g_ram_phase], RAM_PHASE_DECODE
+    call    ram_state_unlock
+    add     rsp, 8
     ret
 
 ; rdi = pending row, esi = expert. Sets the speculative bit.
@@ -428,6 +456,7 @@ expert_ram_note_prefill:
     cmp     byte [rel g_ram_ready], 0
     je      .done
     sub     rsp, RAM_MAX_EXPERTS * 4 + 8    ; 16B aligned
+    call    ram_state_lock
     mov     edi, [rel g_pf_cur_layer]
     call    ram_maybe_decay_layer
     mov     rdi, rsp
@@ -439,6 +468,7 @@ expert_ram_note_prefill:
     mov     edi, [rel g_pf_cur_layer]
     mov     rsi, rsp
     call    ram_add_heat
+    call    ram_state_unlock
     add     rsp, RAM_MAX_EXPERTS * 4 + 8
 .done:
     ret
@@ -454,6 +484,9 @@ expert_ram_note_decode:
     mov     ebx, edi
     mov     r12, rsi
     mov     r13d, edx
+    mov     edi, ebx
+    call    ram_decode_prep_wait
+    call    ram_state_lock
     mov     edi, ebx
     call    ram_maybe_decay_layer
     mov     eax, ebx
@@ -491,6 +524,7 @@ expert_ram_note_decode:
     mov     edi, ebx
     call    ram_retire_pending
 .out:
+    call    ram_state_unlock
     pop     r13
     pop     r12
     pop     rbx
@@ -658,6 +692,7 @@ expert_ram_prefetch_layer:
     push    r13
     sub     rsp, RAM_MAX_EXPERTS * 4        ; 3*8+8+2048 => 16B aligned
     mov     r12d, esi
+    call    ram_state_lock
     call    ram_guess_budget
     test    eax, eax
     jz      .out
@@ -698,9 +733,37 @@ expert_ram_prefetch_layer:
     mov     byte [rel g_ram_speculative], 0
     jmp     .out
 .out:
+    call    ram_state_unlock
     add     rsp, RAM_MAX_EXPERTS * 4
     pop     r13
     pop     r12
+    pop     rbx
+.done:
+    ret
+
+; void expert_ram_submit_decode_prep(uint32 layer)
+; Queues this layer and the lookahead window on the prep thread.
+global expert_ram_submit_decode_prep
+expert_ram_submit_decode_prep:
+    cmp     byte [rel g_ram_ready], 0
+    je      .done
+    push    rbx
+    mov     ebx, edi
+    mov     edi, ebx
+    call    ram_decode_prep_submit
+    pop     rbx
+.done:
+    ret
+
+; void expert_ram_wait_decode_prep(uint32 layer)
+global expert_ram_wait_decode_prep
+expert_ram_wait_decode_prep:
+    cmp     byte [rel g_ram_ready], 0
+    je      .done
+    push    rbx
+    mov     ebx, edi
+    mov     edi, ebx
+    call    ram_decode_prep_wait
     pop     rbx
 .done:
     ret
@@ -745,6 +808,7 @@ expert_ram_touch_prefill:
     push    r14
     push    r15
     sub     rsp, RAM_MAX_EXPERTS            ; 5*8+8+512 => 16B aligned
+    call    ram_state_lock
     call    ram_routed_budget
     test    eax, eax
     jz      .out
@@ -789,6 +853,7 @@ expert_ram_touch_prefill:
     inc     ebx
     jmp     .lp
 .out:
+    call    ram_state_unlock
     add     rsp, RAM_MAX_EXPERTS
     pop     r15
     pop     r14
@@ -813,6 +878,7 @@ expert_ram_touch_decode:
     mov     ebx, edi
     mov     r12, rsi
     mov     r13d, edx
+    call    ram_state_lock
     call    ram_guess_budget
     test    eax, eax
     jz      .out
@@ -844,6 +910,7 @@ expert_ram_touch_decode:
     dec     r13d
     jmp     .lp
 .out:
+    call    ram_state_unlock
     add     rsp, 8
     pop     r15
     pop     r14
@@ -959,6 +1026,7 @@ expert_ram_prefer_ram:
     push    r14
     push    r15
     sub     rsp, RAM_MAX_EXPERTS            ; 5*8+8+512 => 16B aligned
+    call    ram_state_lock
     mov     ebx, [rel g_pf_wave_total]
     test    ebx, ebx
     jz      .out
@@ -1000,6 +1068,7 @@ expert_ram_prefer_ram:
     inc     ecx
     jmp     .back
 .out:
+    call    ram_state_unlock
     add     rsp, RAM_MAX_EXPERTS
     pop     r15
     pop     r14
