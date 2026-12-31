@@ -20,6 +20,7 @@ default rel
 %include "moe_account.inc"
 %endif
 %include "decode_timing.inc"
+%include "prefill_timing.inc"
 
 extern sys_mmap_anon
 extern sys_exit_group
@@ -89,6 +90,10 @@ extern moe_record_eviction
 %define EXP_STREAM_OVERLAP_MIN 64
 %define EXP_MIN_SLOTS       16
 %define EXP_HEADROOM_BYTES  (256 * 1024 * 1024)
+; Measured flash-next-vision peak at the live 1,440×1,440 cap, plus 256 MiB.
+%define EXP_VISION_PEAK_MIB     1330
+%define EXP_VISION_MARGIN_MIB   256
+%define EXP_VISION_HEADROOM_BYTES ((EXP_VISION_PEAK_MIB + EXP_VISION_MARGIN_MIB) * 1024 * 1024)
 %define SLOT_NODE_SIZE      16
 
 %define EXP_POLICY_LRU          0
@@ -453,6 +458,19 @@ expert_cache_init:
 .auto_budget:
     call    cuda_free_bytes
     mov     rcx, EXP_HEADROOM_BYTES
+%ifdef MODEL_DUAL_GPU
+    ; GPU 1 is the second cache init. Keep the vision reserve free, and
+    ; reserve the spare slots on top of it so they cannot consume that room.
+    cmp     byte [rel g_dual_gpu], 0
+    je      .headroom_ready
+    cmp     qword [rel g_expert_cache_slots], 0
+    je      .headroom_ready
+    mov     rcx, EXP_VISION_HEADROOM_BYTES
+    mov     rdx, [rel g_exp_bundle_bytes]
+    imul    rdx, EXP_SWAP_SLOTS
+    add     rcx, rdx
+.headroom_ready:
+%endif
     cmp     rax, rcx
     jbe     .zero_budget
     sub     rax, rcx
@@ -3066,6 +3084,7 @@ expert_cache_begin_prefill:
 
 %ifdef MOE_ACCOUNT
     call    moe_collect
+    PT_CALL prefill_timing_routed
     mov     edi, [rel g_pf_cur_layer]
     lea     rsi, [rbx + DMA_OFF_PF_IN]
     call    moe_prefill_routes

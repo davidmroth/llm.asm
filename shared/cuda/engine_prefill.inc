@@ -895,6 +895,7 @@ pf_run_moe_and_shared:
     extern  expert_cache_prefer_resident
     call    expert_cache_prefer_resident
     mark    expert_conversion
+    PT_CALL prefill_timing_begin_waves
 
 .pf_fused_wave:
     call    expert_cache_next_prefill_wave
@@ -993,6 +994,7 @@ pf_run_moe_and_shared:
     jmp     dispatch_kernel
 
 .pf_moe_sum:
+    PT_CALL prefill_timing_end_waves
     call    expert_cpu_finish
 
     mov     rax, [rel g_d_pf_qkv]
@@ -1598,6 +1600,7 @@ prefill_stage_inputs:
     push    rbx
     sub     rsp, 32
     mov     [rsp], rdi
+    PT_ENTER PT_INPUT
     ; 1. Stage host FP32 embeddings + PLE embeddings for b = 0..B-1
     xor     ebx, ebx            ; b = 0
 .stage_lp:
@@ -1762,6 +1765,7 @@ layer_lp_common:
 .have_input:
 %endif
 .layer_body:
+    PT_LAYER
     mov     eax, ebp
     imul    rax, LD_SIZE
     add     rax, [rel g_layer_descs]
@@ -1770,7 +1774,9 @@ layer_lp_common:
     extern expert_ram_prefetch_layer
     mov     rdi, r12
     mov     esi, ebp
+    PT_INTERRUPT PT_BOOKKEEPING
     call    expert_ram_prefetch_layer
+    PT_CALL prefill_timing_resume
 
     ; Optional PLE layer
     cmp     dword [r12 + LD_HAS_PLE], 0
@@ -2183,7 +2189,9 @@ layer_lp_common:
     mov     rdi, rax
     mov     esi, ebp
     inc     esi
+    PT_INTERRUPT PT_BOOKKEEPING
     call    expert_ram_prefetch_layer
+    PT_CALL prefill_timing_resume
 .no_next_ram:
 
     inc     ebp

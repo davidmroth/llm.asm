@@ -1,18 +1,7 @@
 // Browser checks for the writing-time section. Self-contained: serves ../public with fixture data.
 // Run with: node tests/browser_decode_timing.js
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const http = require('node:http');
-const path = require('node:path');
-const {chromium} = require('playwright');
-
-const PUBLIC = path.join(__dirname, '..', 'public');
-const TYPES = {'.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml'};
-
-function slices(tokens, entries) {
-  const total = entries.reduce((sum, [, , ms]) => sum + ms, 0);
-  return entries.map(([id, label, ms]) => ({id, label, ms, share: ms / total, ms_per_token: ms / tokens}));
-}
+const {slices, serveOverview, runCases} = require('./model_page');
 
 function breakdown(tokens) {
   const groups = slices(tokens, [['gpu_wait', 'Waiting for the GPU', 6000],
@@ -49,31 +38,13 @@ const EMPTY = {filter: {}, summary: {replies: 0, tokens: 0, total_ms: 0, tokens_
   experts: {disk_read_bytes: null, disk_read_bytes_per_token: null, per_gpu: []},
   breakdowns: {reply_length: [], chat_length: []}, trend: []};
 
-function legacyReport() {
-  const card = {stages: [1, 1, 1, 1, 16], picks: 10, cached_picks: 5, uploads: 5, bytes: 10, faults: 0};
-  return {request: 7, total_ns: 80, largest: 4, combined: {...card, stages: [4, 4, 4, 4, 64]},
-    reading: [card, card], writing: [card, card],
-    heat: {conversation: false, replies: 1, catalog: 100, distinct: 10, picks: 40, groups: []}};
-}
-
-function startServer() {
-  const server = http.createServer((req, res) => {
-    const {pathname} = new URL(req.url, 'http://x');
-    const file = pathname === '/dashboard/model' ? 'model.html' : pathname.replace(/^\/(dashboard\/)?/, '');
-    fs.readFile(path.join(PUBLIC, file), (err, body) => {
-      if (err) { res.writeHead(404).end(); return; }
-      res.writeHead(200, {'content-type': TYPES[path.extname(file)]}).end(body);
-    });
-  });
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server)));
-}
-
 async function controlData(page) {
   const control = {fail: false, report: report()};
-  await page.route('**/dashboard/model/data', route => route.fulfill({json: legacyReport()}));
-  await page.route('**/dashboard/expert-cache/data', route => route.fulfill({json: {persisted: {status: 'missing'}}}));
+  await serveOverview(page);
   await page.route('**/dashboard/decode-timing/data', route =>
     route.fulfill(control.fail ? {status: 502, body: 'down'} : {json: control.report}));
+  await page.route('**/dashboard/vision-timing/data', route =>
+    route.fulfill({json: {latest: null, summary: {requests: 0, successes: 0, failures: 0, median_encode_ms: null, last_failure: null}}}));
   return control;
 }
 
@@ -84,7 +55,7 @@ const open = (page, name) => section(page).getByText(name).click();
 
 const cases = {
   async 'leads with the largest group and writing speed'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await section(page).getByRole('heading', {name: 'GPU doing math'}).waitFor();
     await section(page).getByText('40.0 tokens/s', {exact: true}).waitFor();
     await section(page).getByText('25.0 ms per token · 4 replies').waitFor();
@@ -99,7 +70,7 @@ const cases = {
     const work = slices(10, [['experts', 'Expert math', 60], ['routing', 'Expert selection', 40]]);
     data.report.gpu_work.parts = work;
     data.report.gpu_work.per_gpu.forEach(card => { card.parts = work; });
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await groups(page).getByText('CPU loading experts').waitFor();
     await section(page).locator('details').evaluateAll(nodes => nodes.forEach(node => { node.open = true; }));
     await section(page).getByText('Largest share: GPU doing math (60.0%).').first().waitFor();
@@ -117,22 +88,23 @@ const cases = {
 
   async 'falls back to the API label for an unknown group'({page, data, origin}) {
     data.report.groups[1] = {...data.report.groups[1], id: 'future', label: 'Future work'};
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await groups(page).getByText('Future work').waitFor();
   },
 
-  async 'sits above the older summary, which no longer blames card waiting'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+  async 'leaves the older summary on Overview, where it no longer blames card waiting'({page, origin}) {
+    await page.goto(`${origin}/dashboard/model#decode`);
+    await groups(page).waitFor();
+    await page.getByRole('tab', {name: 'Overview'}).click();
     const older = page.getByRole('region', {name: 'Latest reply'});
     await older.getByRole('heading', {name: "Other card's turn"}).waitFor();
     await older.getByText(/Expected: the cards take turns/).waitFor();
     assert.equal(await page.getByText('Card wait').count(), 0);
-    const [above, below] = [await section(page).boundingBox(), await older.boundingBox()];
-    assert.ok(above.y + above.height <= below.y);
+    assert.equal(await section(page).isVisible(), false);
   },
 
   async 'shows exact times on request'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await page.getByRole('checkbox', {name: 'Show exact times'}).check();
     await groups(page).getByText('6.0 s · 15.0 ms/token').waitFor();
     await page.getByRole('checkbox', {name: 'Show exact times'}).uncheck();
@@ -140,7 +112,7 @@ const cases = {
   },
 
   async 'draws the speed trend'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await section(page).getByText('From 30.0 tokens/s to 50.0 tokens/s').waitFor();
     const points = (await section(page).locator('polyline').getAttribute('points')).split(' ');
     assert.equal(points.length, 2);
@@ -148,7 +120,7 @@ const cases = {
   },
 
   async 'opens per-GPU figures on request'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await groups(page).waitFor();
     const gpu = section(page).getByRole('group', {name: 'GPU 0', exact: true});
     assert.equal(await gpu.isVisible(), false);
@@ -160,7 +132,7 @@ const cases = {
   },
 
   async 'opens sampled GPU work on request'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await open(page, 'Closer look at GPU work');
     await section(page).getByText('Sampled 10 tokens, averaging 10.0 ms of GPU work each.').waitFor();
     await section(page).getByRole('list', {name: 'GPU work', exact: true}).getByText('KV-cache attention').waitFor();
@@ -168,13 +140,13 @@ const cases = {
 
   async 'explains missing GPU samples'({page, data, origin}) {
     data.report.gpu_work = null;
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await open(page, 'Closer look at GPU work');
     await section(page).getByText('No GPU samples were recorded for these replies.').waitFor();
   },
 
   async 'keeps length breakdowns open across a refresh'({page, data, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await open(page, 'By reply and chat length');
     await open(page, '64k+ tokens · 25.0 tokens/s · 4 replies');
     const detail = section(page).getByRole('list', {name: '64k+ tokens groups'});
@@ -187,14 +159,14 @@ const cases = {
 
   async 'explains that there is no data yet'({page, data, origin}) {
     data.report = EMPTY;
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await section(page).getByText(/No writing timings yet/).waitFor();
     assert.equal(await page.getByRole('checkbox', {name: 'Show exact times'}).isVisible(), false);
   },
 
   async 'reports an unreachable API and recovers'({page, data, origin}) {
     data.fail = true;
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await section(page).getByRole('alert').getByText(/Could not reach the inference API/).waitFor();
     data.fail = false;
     await refresh(page);
@@ -203,7 +175,7 @@ const cases = {
   },
 
   async 'keeps earlier timings when a refresh fails'({page, data, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await groups(page).waitFor();
     data.fail = true;
     await refresh(page);
@@ -212,7 +184,7 @@ const cases = {
   },
 
   async 'fits narrow screens with every detail open'({page, origin}) {
-    await page.goto(`${origin}/dashboard/model`);
+    await page.goto(`${origin}/dashboard/model#decode`);
     await page.getByRole('checkbox', {name: 'Show exact times'}).check();
     await section(page).locator('details').evaluateAll(nodes => nodes.forEach(node => { node.open = true; }));
     for (const width of [1280, 390, 320]) {
@@ -223,27 +195,4 @@ const cases = {
   }
 };
 
-(async () => {
-  const server = await startServer();
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch();
-  let failed = 0;
-  for (const [name, run] of Object.entries(cases)) {
-    const page = await browser.newPage({viewport: {width: 1280, height: 900}});
-    page.setDefaultTimeout(5000);
-    const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
-    try {
-      await run({page, data: await controlData(page), origin});
-      assert.deepEqual(errors, []);
-      console.log(`PASS ${name}`);
-    } catch (error) {
-      failed += 1;
-      console.log(`FAIL ${name}\n${error.message}`);
-    }
-    await page.close();
-  }
-  await browser.close();
-  server.close();
-  process.exit(failed ? 1 : 0);
-})();
+runCases(cases, controlData);

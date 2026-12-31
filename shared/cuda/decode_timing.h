@@ -60,11 +60,14 @@ typedef struct DecodeTimingPlatform {
 extern uint8_t decode_timing_active;
 extern uint8_t decode_timing_sampling;
 
+/* The system clock, process disk counter and CUDA events. */
+const DecodeTimingPlatform *decode_timing_system_platform(void);
 /* Enables timing with the system clock and CUDA events. */
 void decode_timing_enable(void);
 /* Enables timing with explicit sources. sample_every 0 disables GPU samples. */
 void decode_timing_configure(const DecodeTimingPlatform *platform, uint32_t sample_every);
 uint32_t decode_timing_parse_interval(const char *text);
+uint32_t decode_timing_parse_interval_or(const char *text, uint32_t fallback);
 bool decode_timing_parse_disk_bytes(const char *io_text, uint64_t *bytes);
 
 /* Clears the previous reply. A nonzero `skip` leaves this reply untimed. */

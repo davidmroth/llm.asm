@@ -12,6 +12,8 @@ enum {
     TOTAL_SLOTS = SLOTS + 32, HOT = (TOTAL_SLOTS - EXPERTS) / (LAYERS - 1),
     WIDTH = 32, BUNDLE = 3 * WIDTH * WIDTH / 32 * 18,
     HEADER = 256, HEADROOM = 256 * 1024 * 1024, PROMPT = 4096,
+    VISION_PEAK = 1330 * 1024 * 1024, VISION_MARGIN = 256 * 1024 * 1024,
+    VISION_HEADROOM = VISION_PEAK + VISION_MARGIN, SWAP_SLOTS = 32,
     EXTRA_PAIRS = (PROMPT * TOP_K - HOT * 96 - (EXPERTS - HOT) * 8) / 2
 };
 typedef struct { uint32_t expert, start, end, reserved; } Tile;
@@ -110,7 +112,16 @@ uint64_t __wrap_sys_clock_ns(void) {
     return now += calibration_ns;
 }
 
-uint64_t cuda_free_bytes(void) { return HEADROOM + SLOTS * BUNDLE; }
+static int gpu1_gets_vision_room = 1;
+extern uint64_t g_expert_cache_slots;
+uint64_t cuda_free_bytes(void) {
+    uint64_t free_bytes = (uint64_t)HEADROOM + (uint64_t)SLOTS * BUNDLE;
+    /* The second init is GPU 1. Existing dual-card fixtures keep the same
+     * slot count by giving that card the extra vision reserve. */
+    if (gpu1_gets_vision_room && g_expert_cache_slots)
+        free_bytes += (uint64_t)VISION_HEADROOM - HEADROOM + (uint64_t)SWAP_SLOTS * BUNDLE;
+    return free_bytes;
+}
 void *cuda_alloc(size_t bytes) {
     void *buffer = calloc(1, bytes);
     assert(buffer);
@@ -1027,6 +1038,30 @@ static void test_window_loans(uint32_t policy) {
 }
 #endif
 
+static uint64_t cache_leftover_bytes(uint64_t free_bytes) {
+    return free_bytes - g_local_slots * g_exp_bundle_bytes;
+}
+
+static void test_gpu1_keeps_the_vision_reserve(void) {
+    gpu1_gets_vision_room = 1;
+    uint64_t gpu0_free = cuda_free_bytes();
+    init_model();
+    assert(g_local_slots == TOTAL_SLOTS);
+    uint64_t gpu0_left = cache_leftover_bytes(gpu0_free);
+    assert(gpu0_left >= (uint64_t)HEADROOM - (uint64_t)SWAP_SLOTS * BUNDLE);
+    assert(gpu0_left < VISION_HEADROOM);
+
+    uint64_t gpu1_free = cuda_free_bytes();
+    init_model();
+    assert(g_local_slots == TOTAL_SLOTS);
+    uint64_t gpu1_left = cache_leftover_bytes(gpu1_free);
+    /* Spare slots were reserved on top of the vision headroom. */
+    assert(gpu1_left >= VISION_HEADROOM);
+    assert(gpu1_left >= VISION_PEAK);
+    printf("vision reserve: GPU 0 leftover=%lu GPU 1 leftover=%lu slots=%lu\n",
+           gpu0_left, gpu1_left, g_local_slots);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
 #ifdef PREFILL_WIDE
@@ -1062,6 +1097,10 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "preload")) {
         init_model();
         test_preload_seats_hottest_layer_experts();
+        return 0;
+    }
+    if (!strcmp(argv[1], "vision")) {
+        test_gpu1_keeps_the_vision_reserve();
         return 0;
     }
     init_model();

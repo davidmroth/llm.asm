@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,6 +6,7 @@
 #include "gpu_math_settings.h"
 #include "kernel_profile.h"
 #include "launch_router.h"
+#include "prefill_router.h"
 #include "recurrent_mirror.h"
 
 #define CHECK(condition)                                                                               \
@@ -249,8 +251,138 @@ static void test_profile_stops_after_event_failure(void)
     CHECK(!kernel_profile_begin_token());
 }
 
+static void test_profile_writes_prefill_totals(void)
+{
+    char text[256] = {0};
+    kernel_profile_reset(&(KernelProfileEvents){fake_create, fake_record, fake_elapsed}, 1);
+    CHECK(kernel_profile_begin_token());
+    time_launch("a", 2);
+    FILE *out = fmemopen(text, sizeof text - 1, "w");
+    kernel_profile_write_totals(out, 900);
+    fclose(out);
+    CHECK(strcmp(text, "{\"kernel\":\"a\",\"gpu\":1,\"grid\":[4,1],\"tokens\":900,"
+                       "\"launches\":1,\"ms\":2.000}\n") == 0);
+}
+
+static void test_prefill_settings_have_their_own_names(void)
+{
+    GpuMathSettings s = {0};
+    CHECK(prefill_math_parse("all,-conv", PREFILL_ALL_FEATURES, &s));
+    CHECK(s.features == (PREFILL_ALL_FEATURES & ~PREFILL_FEATURE_CONV));
+    CHECK(!prefill_math_parse("mixer", PREFILL_ALL_FEATURES, &s));
+    CHECK(!prefill_math_load(NULL, "/nonexistent/prefill-math", PREFILL_ALL_FEATURES, &s));
+}
+
+static void test_prefill_router_recognizes_reference_kernels(void)
+{
+    CHECK(prefill_router_classify("moe_bucket_tokens") == PF_BUCKET);
+    CHECK(prefill_router_arg_count(PF_BUCKET) == 9);
+    CHECK(strcmp(prefill_router_reference_name(PF_SUM), "sum_experts") == 0);
+    CHECK(prefill_router_classify("unknown") == PF_OTHER && prefill_router_arg_count(PF_OTHER) == 0);
+}
+
+static void test_disabled_prefill_router_passes_launches_through(void)
+{
+    PrefillRouter prefill;
+    void *fast[PF_FAST_COUNT + 1] = {0};
+    prefill_router_init(&prefill, 0, fast, record, NULL);
+    issued_count = 0;
+    KernelLaunch launch = {.function = &prefill, .name = "gemm_q4_0_tc", .grid = {40, 8, 1}, .arg_count = 8};
+    CHECK(!prefill_router_submit(&prefill, PF_GEMM, &launch));
+    CHECK(issued_count == 1 && issued[0].function == &prefill && issued[0].grid[1] == 8);
+}
+
+static bool remote_cache;
+
+static const char *route_prefill(enum PrefillReference kind, const uint64_t *args, uint32_t count)
+{
+    PrefillRouter prefill;
+    void *fast[PF_FAST_COUNT + 1] = {0};
+    prefill_router_init(&prefill, PREFILL_ALL_FEATURES, fast, record, NULL);
+    prefill.remote_cache = remote_cache;
+    issued_count = 0;
+    KernelLaunch launch = {.name = "reference", .grid = {7, 9, 1}, .block = {32, 4, 1}, .arg_count = count};
+    memcpy(launch.args, args, count * sizeof args[0]);
+    bool replaced = prefill_router_submit(&prefill, kind, &launch);
+    CHECK(issued_count == 1 && replaced == (strcmp(issued[0].name, "reference") != 0));
+    return issued[0].name;
+}
+
+#define ROUTE(kind, ...) route_prefill(kind, (uint64_t[]){__VA_ARGS__}, sizeof((uint64_t[]){__VA_ARGS__}) / 8)
+#define EXPECT(expected, ...) CHECK(strcmp(ROUTE(__VA_ARGS__), expected) == 0)
+
+static void test_prefill_scores_choose_a_tile_by_width(void)
+{
+    EXPECT("pf_scores", PF_GEMM_F32, 0, 0, 0, 48, 100, 2560, 0, 0);
+    CHECK(issued[0].grid[0] == 3 && issued[0].grid[1] == 7 && issued[0].block[1] == 8);
+    EXPECT("pf_scores_narrow", PF_GEMM_F32, 0, 0, 0, 4, 100, 10240, 0, 0);
+    EXPECT("reference", PF_GEMM_F32, 0, 0, 0, 1, 100, 2560, 0, 0);
+    EXPECT("reference", PF_GEMM_F32, 0, 0, 0, 48, 100, 100, 0, 0);
+    EXPECT("reference", PF_GEMM_F32, 0, 0, 0, 32, 100, 2048, 64, 128);
+}
+
+static void test_prefill_projections_need_whole_tiles(void)
+{
+    EXPECT("pf_project", PF_GEMM, 0, 64, 0, 0, 0, 320, 65, 320);
+    CHECK(issued[0].grid[0] == 5 && issued[0].grid[1] == 2);
+    EXPECT("pf_project_short", PF_GEMM, 0, 64, 0, 0, 0, 10240, 65, 10);
+    EXPECT("reference", PF_GEMM, 0, 64, 0, 0, 0, 100, 65, 80);
+    EXPECT("reference", PF_GEMM, 0, 64, 0, 0, 0, 320, 65, 3);
+    EXPECT("reference", PF_GEMM, 0, 66, 0, 0, 0, 320, 65, 80);
+}
+
+static void test_prefill_experts_keep_the_wave_height(void)
+{
+    EXPECT("pf_gate_up", PF_GATE_UP, 0, 64, 0, 0, 0, 0, 0, 640, 80, 100);
+    CHECK(issued[0].grid[0] == 10 && issued[0].grid[1] == 9);
+    EXPECT("pf_down", PF_DOWN, 0, 64, 0, 0, 0, 0, 0, 0, 2560, 20, 1000);
+    CHECK(issued[0].grid[0] == 20 && issued[0].grid[1] == 9);
+    EXPECT("reference", PF_DOWN, 0, 64, 0, 0, 0, 0, 0, 0, 2560, 6, 1000);
+}
+
+static void test_prefill_conv_needs_a_full_history(void)
+{
+    EXPECT("pf_conv_d1", PF_CONV, 16, 0, 64, 32, 100, 10240, 4, 1);
+    CHECK(issued[0].grid[0] == 80 && issued[0].grid[1] == 2);
+    EXPECT("pf_conv_d3", PF_CONV, 16, 0, 64, 32, 100, 10240, 4, 3);
+    EXPECT("reference", PF_CONV, 16, 0, 64, 32, 8, 10240, 4, 3);
+    EXPECT("reference", PF_CONV, 16, 0, 64, 16, 100, 10240, 4, 1);
+}
+
+static void test_prefill_attention_needs_the_model_shape(void)
+{
+    EXPECT("pf_qsa_keys", PF_QSA_KEY, 0, 0, 0, 0, 3, 6, 4, 128, 64, 0, 0, 0);
+    CHECK(issued[0].grid[0] == 3);
+    EXPECT("reference", PF_QSA_KEY, 0, 0, 0, 0, 3, 6, 4, 128, 32, 0, 0, 0);
+    EXPECT("pf_qsa_score_64", PF_QSA_SCORE, 0, 0, 0, 9000, 2048, 4, 128, 512, 4096);
+    CHECK(issued[0].grid[0] == 7 && issued[0].grid[1] == 2);
+    EXPECT("reference", PF_QSA_SCORE, 0, 0, 0, 9000, 2048, 8, 128, 512, 4096);
+    EXPECT("pf_flash", PF_FLASH, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 24, 2, 256, 512);
+    CHECK(issued[0].grid[0] == 6 && issued[0].grid[1] == 3);
+    EXPECT("reference", PF_FLASH, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 16, 2, 256, 512);
+}
+
+static void test_prefill_attention_shares_remote_reads(void)
+{
+    remote_cache = true;
+    EXPECT("pf_flash_shared", PF_FLASH, 16, 32, 0, 0, 0, 0, 0, 48, 0, 33, 24, 2, 256, 512);
+    CHECK(issued[0].grid[0] == 2 && issued[0].grid[1] == 3 && issued[0].block[1] == 12);
+    EXPECT("reference", PF_FLASH, 16, 32, 0, 0, 0, 0, 0, 16, 0, 33, 24, 2, 256, 512);
+    remote_cache = false;
+}
+
 int main(void)
 {
+    test_prefill_attention_shares_remote_reads();
+    test_prefill_scores_choose_a_tile_by_width();
+    test_prefill_projections_need_whole_tiles();
+    test_prefill_experts_keep_the_wave_height();
+    test_prefill_conv_needs_a_full_history();
+    test_prefill_attention_needs_the_model_shape();
+    test_profile_writes_prefill_totals();
+    test_prefill_settings_have_their_own_names();
+    test_prefill_router_recognizes_reference_kernels();
+    test_disabled_prefill_router_passes_launches_through();
     test_disabled_router_passes_launches_through();
     test_projections_share_one_launch();
     test_dependent_projections_stay_apart();

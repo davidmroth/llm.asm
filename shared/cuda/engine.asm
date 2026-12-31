@@ -43,11 +43,12 @@ extern cuda_graph_launch
 extern cuda_note_step
 extern cuda_note_layer
 
-%include "prefill_profile.inc"
 %ifdef MOE_ACCOUNT
 %include "moe_account.inc"
 %endif
 %include "decode_timing.inc"
+%include "prefill_timing.inc"
+%include "prefill_profile.inc"
 %include "gpu_math.inc"
 
 section .rodata
@@ -80,6 +81,10 @@ ptx_moe_mod:
 ptx_fast_mod:
     incbin "kernels/rotary.ptx"
     incbin "kernels/decode_fast.ptx"
+    db 0
+ptx_prefill_mod:
+    incbin "kernels/rotary.ptx"
+    incbin "kernels/prefill_fast.ptx"
     db 0
 %endif
 %ifdef MODEL_Q2_GGUF
@@ -565,7 +570,7 @@ engine_load_kernels:
 %ifdef MODEL_Q2_GGUF
     LOAD_MOD_FN kn_expand_q2,     fn_expand_q2
 %endif
-    GM_ARGS gpu_math_load_card, {lea rdi, [rel ptx_fast_mod]}, {}
+    GM_ARGS gpu_math_load_card, {lea rdi, [rel ptx_fast_mod]}, {lea rsi, [rel ptx_prefill_mod]}
 
     pop     r15
     ret

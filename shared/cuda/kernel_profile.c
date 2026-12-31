@@ -166,3 +166,17 @@ void kernel_profile_write(FILE *out)
                 rows[i].name, rows[i].card, rows[i].grid_x, rows[i].grid_y, profile.sampled,
                 (double)rows[i].launches / profile.sampled, rows[i].total_ms * 1000.0 / profile.sampled);
 }
+
+void kernel_profile_write_totals(FILE *out, uint32_t tokens)
+{
+    uint32_t count;
+    const KernelProfileRow *rows = kernel_profile_rows(&count);
+    if (!profile.sampled)
+        return;
+    for (uint32_t i = 0; i < count; i++)
+        fprintf(out,
+                "{\"kernel\":\"%s\",\"gpu\":%u,\"grid\":[%u,%u],\"tokens\":%u,"
+                "\"launches\":%llu,\"ms\":%.3f}\n",
+                rows[i].name, rows[i].card, rows[i].grid_x, rows[i].grid_y, tokens,
+                (unsigned long long)rows[i].launches, rows[i].total_ms);
+}

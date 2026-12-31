@@ -1,48 +1,13 @@
 //! Exclusive breakdown of writing time, measured by shared/cuda/decode_timing.c.
+use super::timing_wire::{Timing, TimingError, Words, check_groups, check_range, merge_disk};
 use serde::{Deserialize, Serialize};
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 pub(crate) const CAPABILITY: u32 = 1 << 28;
 const HEADER_WORDS: usize = 6;
 const CARD_WORDS: usize = Group::ALL.len() + GpuWork::ALL.len() + 1;
 const PAYLOAD_BYTES: usize = (HEADER_WORDS + 2 * CARD_WORDS) * 8;
-/// Keeps sums over the retained history far from overflow.
-const MAX_WORD: u64 = 1 << 48;
-
-/// Declares a fixed set of counters with one wire order and named JSON fields.
-macro_rules! counters {
-    ($kind:ident, $set:ident, $($variant:ident => $field:ident),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-        #[serde(rename_all = "snake_case")]
-        pub(crate) enum $kind { $($variant),+ }
-
-        impl $kind {
-            pub(crate) const ALL: &'static [$kind] = &[$($kind::$variant),+];
-        }
-
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-        pub(crate) struct $set { $(pub(crate) $field: u64),+ }
-
-        impl $set {
-            pub(crate) fn get(&self, kind: $kind) -> u64 {
-                match kind { $($kind::$variant => self.$field),+ }
-            }
-
-            fn from_fn(mut value: impl FnMut($kind) -> u64) -> Self {
-                Self { $($field: value($kind::$variant)),+ }
-            }
-
-            pub(crate) fn total(&self) -> u64 {
-                $kind::ALL.iter().map(|&kind| self.get(kind)).sum()
-            }
-
-            pub(crate) fn plus(&self, other: &Self) -> Self {
-                Self::from_fn(|kind| self.get(kind) + other.get(kind))
-            }
-        }
-    };
-}
 
 counters!(Group, GroupTimes,
     Input => input,
@@ -81,14 +46,6 @@ pub(crate) struct DecodeTiming {
     pub(crate) cards: [CardTiming; 2],
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TimingError {
-    OutOfRange(u64),
-    GroupsMismatch { groups_ns: u64, total_ns: u64 },
-    SamplesExceedTokens { sampled: u64, tokens: u64 },
-    InvalidDiskFlag(u64),
-}
-
 impl DecodeTiming {
     pub(crate) fn groups(&self) -> GroupTimes {
         self.cards[0].groups_ns.plus(&self.cards[1].groups_ns)
@@ -98,24 +55,28 @@ impl DecodeTiming {
         self.cards[0].gpu_ns.plus(&self.cards[1].gpu_ns)
     }
 
+}
+
+impl Timing for DecodeTiming {
+    const MAGIC: &'static [u8; 4] = b"DEC1";
+    const PAYLOAD_BYTES: usize = PAYLOAD_BYTES;
+
+    fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
     /// Checks the invariants that aggregation relies on.
-    pub(crate) fn validate(self) -> Result<Self, TimingError> {
+    fn validate(self) -> Result<Self, TimingError> {
         let words = [self.tokens, self.total_ns, self.disk_read_bytes.unwrap_or(0)]
             .into_iter()
             .chain(self.cards.iter().flat_map(|card| {
-                Group::ALL
-                    .iter()
-                    .map(|&group| card.groups_ns.get(group))
-                    .chain(GpuWork::ALL.iter().map(|&work| card.gpu_ns.get(work)))
+                card.groups_ns
+                    .values()
+                    .chain(card.gpu_ns.values())
                     .chain([card.expert_capacity])
             }));
-        if let Some(word) = words.into_iter().find(|&word| word > MAX_WORD) {
-            return Err(TimingError::OutOfRange(word));
-        }
-        let groups_ns = self.groups().total();
-        if groups_ns != self.total_ns {
-            return Err(TimingError::GroupsMismatch { groups_ns, total_ns: self.total_ns });
-        }
+        check_range(words)?;
+        check_groups(self.groups().total(), self.total_ns)?;
         if self.sampled_tokens > self.tokens {
             return Err(TimingError::SamplesExceedTokens {
                 sampled: self.sampled_tokens,
@@ -126,12 +87,11 @@ impl DecodeTiming {
     }
 
     /// Adds a later pass of the same reply. Capacity is the latest known value.
-    pub(crate) fn merge(&self, later: &Self) -> Self {
-        let disk_read_bytes = match (self.tokens, later.tokens) {
-            (0, _) => later.disk_read_bytes,
-            (_, 0) => self.disk_read_bytes,
-            _ => self.disk_read_bytes.zip(later.disk_read_bytes).map(|(a, b)| a + b),
-        };
+    fn merge(&self, later: &Self) -> Self {
+        let disk_read_bytes = merge_disk(
+            (self.tokens, self.disk_read_bytes),
+            (later.tokens, later.disk_read_bytes),
+        );
         Self {
             tokens: self.tokens + later.tokens,
             total_ns: self.total_ns + later.total_ns,
@@ -153,18 +113,11 @@ impl DecodeTiming {
         }
     }
 
-    fn decode(payload: &[u8]) -> Result<Self, TimingError> {
-        let mut words = payload
-            .chunks_exact(8)
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap()));
-        let mut next = || words.next().expect("payload length is fixed");
-        let (tokens, total_ns, disk_bytes, disk_flag) = (next(), next(), next(), next());
-        let disk_read_bytes = match disk_flag {
-            0 => None,
-            1 => Some(disk_bytes),
-            other => return Err(TimingError::InvalidDiskFlag(other)),
-        };
-        Self {
+    fn decode(words: &mut Words) -> Result<Self, TimingError> {
+        let (tokens, total_ns) = (words.next(), words.next());
+        let disk_read_bytes = words.disk_read_bytes()?;
+        let mut next = || words.next();
+        Ok(Self {
             tokens,
             total_ns,
             disk_read_bytes,
@@ -175,35 +128,7 @@ impl DecodeTiming {
                 gpu_ns: GpuWorkTimes::from_fn(|_| next()),
                 expert_capacity: next(),
             }),
-        }
-        .validate()
-    }
-}
-
-/// Accumulates the passes of one reply. One lost pass discards the whole
-/// reply so that partial timings are never presented as complete.
-#[derive(Default)]
-pub(crate) enum ReplyTiming {
-    #[default]
-    Unmeasured,
-    Measured(Box<DecodeTiming>),
-    Discarded,
-}
-
-impl ReplyTiming {
-    pub(crate) fn include(&mut self, pass: Option<DecodeTiming>) {
-        *self = match (&*self, pass) {
-            (Self::Discarded, _) | (_, None) => Self::Discarded,
-            (Self::Unmeasured, Some(pass)) => Self::Measured(Box::new(pass)),
-            (Self::Measured(earlier), Some(pass)) => Self::Measured(Box::new(earlier.merge(&pass))),
-        };
-    }
-
-    pub(crate) fn measured(&self) -> Option<DecodeTiming> {
-        match self {
-            Self::Measured(timing) if timing.tokens > 0 => Some(**timing),
-            _ => None,
-        }
+        })
     }
 }
 
@@ -211,26 +136,7 @@ impl ReplyTiming {
 pub(crate) async fn read_timing(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Option<DecodeTiming>> {
-    let mut magic = [0; 4];
-    stream.read_exact(&mut magic).await?;
-    if &magic != b"DEC1" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected DEC1 trailer"));
-    }
-    match stream.read_u32_le().await? as usize {
-        0 => return Ok(None),
-        PAYLOAD_BYTES => {}
-        size => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid DEC1 size {size}"),
-            ));
-        }
-    }
-    let mut payload = [0; PAYLOAD_BYTES];
-    stream.read_exact(&mut payload).await?;
-    Ok(DecodeTiming::decode(&payload)
-        .inspect_err(|error| eprintln!("discarding inconsistent DEC1 timing: {error:?}"))
-        .ok())
+    super::timing_wire::read_trailer(stream).await
 }
 
 #[cfg(test)]
@@ -286,16 +192,14 @@ pub(crate) mod fixture {
             words.extend(GpuWork::ALL.iter().map(|&work| card.gpu_ns.get(work)));
             words.push(card.expert_capacity);
         }
-        let mut bytes = b"DEC1".to_vec();
-        bytes.extend((PAYLOAD_BYTES as u32).to_le_bytes());
-        bytes.extend(words.into_iter().flat_map(u64::to_le_bytes));
-        bytes
+        crate::moe::timing_wire::frame::<DecodeTiming>(words)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{fixture::*, *};
+    use crate::moe::timing_wire::ReplyTiming;
 
     async fn read(bytes: &[u8]) -> io::Result<Option<DecodeTiming>> {
         read_timing(&mut &bytes[..]).await

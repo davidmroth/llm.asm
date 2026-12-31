@@ -44,7 +44,9 @@ global tok_encode_bpe, engine_snapshot, engine_snapshot_delta, engine_snapshot_l
 global cuEventCreate, cuEventRecord, cuEventElapsedTime
 global expertCache_save
 global ple_timing_reset, ple_timing_report_stderr
-global gpu_math_begin_reply, gpu_math_end_reply
+global gpu_math_begin_reply, gpu_math_end_reply, gpu_math_begin_prefill, gpu_math_end_prefill
+gpu_math_begin_prefill:
+gpu_math_end_prefill:
 gpu_math_begin_reply:
 gpu_math_end_reply:
 expertCache_save:

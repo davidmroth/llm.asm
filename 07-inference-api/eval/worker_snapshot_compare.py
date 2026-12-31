@@ -128,9 +128,19 @@ def open_request(worker, ids, limit=GENERATED):
     return cached
 
 
-def forget_live_prefix(worker):
+def unrelated_prompt(length):
+    """A prompt that shares no prefix with the chat.
+
+    The worker rebuilds its expert cache whenever the prompt length changes
+    its chunk size, so this keeps the length of the prompt that follows.
+    """
+    repeats = length // len(UNRELATED_PROMPT) + 1
+    return (UNRELATED_PROMPT * repeats)[:length]
+
+
+def forget_live_prefix(worker, length):
     """Drop the worker's in-GPU prefix so the next request must restore."""
-    open_request(worker, UNRELATED_PROMPT)
+    open_request(worker, unrelated_prompt(length))
     worker.stdin.write(word(0) + word(0) + word(0))
     worker.stdin.flush()
     drain_trailer(worker)
@@ -195,7 +205,7 @@ def trial_lengths(length, step, follow_ups):
     return [length + step * index for index in range(follow_ups + 1)]
 
 
-def run_cases(worker, caps, tokens, lengths, storage):
+def run_cases(worker, caps, tokens, lengths, storage, restores=1):
     previous = None
     for index, length in enumerate(lengths):
         cached = previous.depth if previous else 0
@@ -203,13 +213,14 @@ def run_cases(worker, caps, tokens, lengths, storage):
         yield dict(case="cold" if index == 0 else f"followup-{index}", **row)
         if index < len(lengths) - 1:
             previous = snapshot
-    forget_live_prefix(worker)
-    row, _ = measure(worker, caps, tokens[:lengths[-1]], previous.depth,
-                     base=previous, restore=previous, storage=storage)
-    yield dict(case="restored", **row)
+    for _ in range(restores):
+        forget_live_prefix(worker, lengths[-1])
+        row, _ = measure(worker, caps, tokens[:lengths[-1]], previous.depth,
+                         base=previous, restore=previous, storage=storage)
+        yield dict(case="restored", **row)
 
 
-def trial(binary, model, ple, token_file, length, step, follow_ups):
+def trial(binary, model, ple, token_file, length, step, follow_ups, restores):
     raw = Path(token_file).read_bytes()
     tokens = list(struct.unpack(f"<{len(raw) // 4}I", raw))
     lengths = trial_lengths(length, step, follow_ups)
@@ -222,7 +233,7 @@ def trial(binary, model, ple, token_file, length, step, follow_ups):
             if read_exact(worker, 4) != b"Q4S3":
                 raise SnapshotMismatch("expected a Q4S3 worker")
             caps = read_word(worker)
-            for row in run_cases(worker, caps, tokens, lengths, PrefillStorage(worker.pid, model)):
+            for row in run_cases(worker, caps, tokens, lengths, PrefillStorage(worker.pid, model), restores):
                 print(json.dumps(row), flush=True)
         except EOFError as error:
             try:
@@ -241,4 +252,5 @@ if __name__ == "__main__":
     parser.add_argument("--length", type=int, default=32768)
     parser.add_argument("--step", type=int, default=1024)
     parser.add_argument("--follow-ups", type=int, default=3)
+    parser.add_argument("--restores", type=int, default=1)
     trial(**vars(parser.parse_args()))

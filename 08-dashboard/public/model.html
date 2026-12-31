@@ -6,11 +6,15 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <script>document.documentElement.dataset.theme=localStorage.getItem("llm-asm-theme")||"dark";</script>
   <title>Inside the model · llm.asm</title>
-  <link rel="stylesheet" href="/dashboard/model/view.css?v=17">
+  <link rel="stylesheet" href="/dashboard/model/view.css?v=18">
   <link rel="stylesheet" href="/dashboard/nav.css?v=15">
   <script defer src="/dashboard/nav.js?v=15"></script>
-  <script defer src="/dashboard/model/decode-timing.js?v=2"></script>
-  <script defer src="/dashboard/model/view.js?v=18"></script>
+  <script defer src="/dashboard/model/tabs.js?v=1"></script>
+  <script defer src="/dashboard/model/timing-view.js?v=1"></script>
+  <script defer src="/dashboard/model/prefill-timing.js?v=1"></script>
+  <script defer src="/dashboard/model/decode-timing.js?v=3"></script>
+  <script defer src="/dashboard/model/vision-timing.js?v=1"></script>
+  <script defer src="/dashboard/model/view.js?v=19"></script>
 </head>
 <body>
   <main>
@@ -39,65 +43,94 @@
         <button type="button" id="refresh">Refresh</button>
       </div>
     </div>
-    <section aria-labelledby="decode-timing-title" id="decode-timing">
-      <div class="row">
-        <h2 id="decode-timing-title">Where writing time goes</h2>
-        <label hidden><input type="checkbox" id="decode-timing-exact"> Show exact times</label>
-      </div>
-      <p id="decode-timing-status" role="alert" hidden></p>
-      <div id="decode-timing-body"></div>
-    </section>
-    <section id="empty" hidden>
-      <h2>Waiting for a measured reply</h2>
-      <p>Send a prompt. The breakdown will appear here when the reply finishes.</p>
-    </section>
-    <div id="report" hidden>
-      <section aria-label="Latest reply" class="overview">
-        <div class="headline">
-          <strong id="largest"></strong>
-          <div><span>Largest share</span><h2 id="stage"></h2></div>
-          <p class="takeaway" id="takeaway"></p>
-        </div>
-        <div id="distribution"></div>
-        <p>Reading and writing on both cards. Work can overlap, so these shares show activity, not elapsed time. Shares are rounded to 0.1%.</p>
-      </section>
-      <div class="row">
-        <h2>Time by card</h2>
-        <label><input type="checkbox" id="absolute"> Show milliseconds</label>
-      </div>
-      <div id="cards"></div>
-      <section aria-label="Specialist coverage">
-        <div class="row"><h2>Specialist coverage</h2><span id="scope"></span></div>
-        <p>Share of all picks handled by the busiest specialists.</p>
-        <div id="coverage"></div>
-        <details>
-          <summary>View counts</summary>
-          <p id="distinct"></p>
-          <ul id="counts"></ul>
-        </details>
-      </section>
-      <section aria-label="Eviction churn" id="eviction-section" hidden>
-        <div class="row"><h2>Eviction churn</h2><span id="eviction-summary"></span></div>
-        <p>Most-evicted specialists in VRAM during this reply.</p>
-        <div id="eviction-top"></div>
-      </section>
-      <details id="method">
-        <summary>How to read these measurements</summary>
-        <p>Drive wait estimates time off the processor during staging copies with major page faults. It is not a direct drive timer. Memory copy measures processor time spent staging weights.</p>
-        <p>GPU timers cover weight transfers and routed specialist math. Other card's turn is the time one card sits idle while the other works. The cards take turns by design, so this is expected and is mostly not lost time. During parallel prompt reading it is the wait at each handoff.</p>
-        <p>Cache coverage counts picks already on that card before placement. Counts include routed specialists, not shared layers. Other model work and time in the queue are excluded.</p>
-      </details>
+    <div class="tabs" role="tablist" aria-label="Model views">
+      <button type="button" role="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
+      <button type="button" role="tab" id="tab-prefill" data-tab="prefill" aria-controls="panel-prefill" aria-selected="false" tabindex="-1">Prefill</button>
+      <button type="button" role="tab" id="tab-decode" data-tab="decode" aria-controls="panel-decode" aria-selected="false" tabindex="-1">Decode</button>
+      <button type="button" role="tab" id="tab-vision" data-tab="vision" aria-controls="panel-vision" aria-selected="false" tabindex="-1">Vision</button>
     </div>
-    <section aria-label="Expert cache" id="expert-cache-section">
-      <div class="row">
-        <div class="controls">
-          <h2>Expert cache</h2>
-          <span class="cache-pill" id="expert-cache-status" data-tone="neutral">Loading…</span>
+    <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
+      <section id="empty" hidden>
+        <h2>Waiting for a measured reply</h2>
+        <p>Send a prompt. The breakdown will appear here when the reply finishes.</p>
+      </section>
+      <div id="report" hidden>
+        <section aria-label="Latest reply" class="overview">
+          <div class="headline">
+            <strong id="largest"></strong>
+            <div><span>Largest share</span><h2 id="stage"></h2></div>
+            <p class="takeaway" id="takeaway"></p>
+          </div>
+          <div id="distribution"></div>
+          <p>Reading and writing on both cards. Work can overlap, so these shares show activity, not elapsed time. Shares are rounded to 0.1%.</p>
+        </section>
+        <div class="row">
+          <h2>Time by card</h2>
+          <label><input type="checkbox" id="absolute"> Show milliseconds</label>
         </div>
-        <span id="expert-cache-updated"></span>
+        <div id="cards"></div>
+        <section aria-label="Specialist coverage">
+          <div class="row"><h2>Specialist coverage</h2><span id="scope"></span></div>
+          <p>Share of all picks handled by the busiest specialists.</p>
+          <div id="coverage"></div>
+          <details>
+            <summary>View counts</summary>
+            <p id="distinct"></p>
+            <ul id="counts"></ul>
+          </details>
+        </section>
+        <section aria-label="Eviction churn" id="eviction-section" hidden>
+          <div class="row"><h2>Eviction churn</h2><span id="eviction-summary"></span></div>
+          <p>Most-evicted specialists in VRAM during this reply.</p>
+          <div id="eviction-top"></div>
+        </section>
+        <details id="method">
+          <summary>How to read these measurements</summary>
+          <p>Drive wait estimates time off the processor during staging copies with major page faults. It is not a direct drive timer. Memory copy measures processor time spent staging weights.</p>
+          <p>GPU timers cover weight transfers and routed specialist math. Other card's turn is the time one card sits idle while the other works. The cards take turns by design, so this is expected and is mostly not lost time. During parallel prompt reading it is the wait at each handoff.</p>
+          <p>Cache coverage counts picks already on that card before placement. Counts include routed specialists, not shared layers. Other model work and time in the queue are excluded.</p>
+        </details>
       </div>
-      <div id="expert-cache-body"></div>
-    </section>
+      <section aria-label="Expert cache" id="expert-cache-section">
+        <div class="row">
+          <div class="controls">
+            <h2>Expert cache</h2>
+            <span class="cache-pill" id="expert-cache-status" data-tone="neutral">Loading…</span>
+          </div>
+          <span id="expert-cache-updated"></span>
+        </div>
+        <div id="expert-cache-body"></div>
+      </section>
+    </div>
+    <div role="tabpanel" id="panel-prefill" aria-labelledby="tab-prefill" hidden>
+      <section aria-labelledby="prefill-timing-title" id="prefill-timing" class="timing">
+        <div class="row">
+          <h2 id="prefill-timing-title">Where reading time goes</h2>
+          <label hidden><input type="checkbox" id="prefill-timing-exact"> Show exact times</label>
+        </div>
+        <p id="prefill-timing-status" class="timing-status" role="alert" hidden></p>
+        <div id="prefill-timing-body"></div>
+      </section>
+    </div>
+    <div role="tabpanel" id="panel-decode" aria-labelledby="tab-decode" hidden>
+      <section aria-labelledby="decode-timing-title" id="decode-timing" class="timing">
+        <div class="row">
+          <h2 id="decode-timing-title">Where writing time goes</h2>
+          <label hidden><input type="checkbox" id="decode-timing-exact"> Show exact times</label>
+        </div>
+        <p id="decode-timing-status" class="timing-status" role="alert" hidden></p>
+        <div id="decode-timing-body"></div>
+      </section>
+    </div>
+    <div role="tabpanel" id="panel-vision" aria-labelledby="tab-vision" hidden>
+      <section aria-labelledby="vision-timing-title" id="vision-timing" class="timing">
+        <div class="row">
+          <h2 id="vision-timing-title">Vision requests</h2>
+        </div>
+        <p id="vision-timing-status" class="timing-status" role="alert" hidden></p>
+        <div id="vision-timing-body"></div>
+      </section>
+    </div>
   </main>
 </body>
 </html>

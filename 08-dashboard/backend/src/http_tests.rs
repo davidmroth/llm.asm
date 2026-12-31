@@ -186,6 +186,21 @@ async fn mock_api() -> String {
                         Json(serde_json::json!({"query": query, "summary": {"replies": 3}}))
                     }),
                 )
+                .route(
+                    "/prefill-timing",
+                    get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                        Json(serde_json::json!({"query": query, "summary": {"replies": 5}}))
+                    }),
+                )
+                .route(
+                    "/vision-timing",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "latest": {"request_id": 9, "ok": true},
+                            "summary": {"requests": 1, "successes": 1, "failures": 0}
+                        }))
+                    }),
+                )
                 .route("/metrics", get(|| async { "inference_finished 3\n" }))
                 .route("/health", get(|| async { "ok" }))
                 .route("/ready", get(|| async { "ok" })),
@@ -365,5 +380,35 @@ async fn decode_timing_relays_filters_to_the_api() {
     assert_eq!(json_body(&filtered)["query"], "request=7&since=10");
 
     let script = http_get(addr, "/dashboard/model/decode-timing.js").await;
+    assert!(script.starts_with("HTTP/1.1 200"), "{script}");
+}
+
+#[tokio::test]
+async fn prefill_timing_relays_filters_to_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = serve_mock_dashboard(&dir).await;
+    let addr = base.trim_start_matches("http://").parse().unwrap();
+
+    let filtered = http_get(addr, "/dashboard/prefill-timing/data?request=7").await;
+    assert_eq!(json_body(&filtered)["query"], "request=7");
+    assert_eq!(json_body(&filtered)["summary"]["replies"], 5);
+
+    for name in ["tabs", "timing-view", "prefill-timing"] {
+        let script = http_get(addr, &format!("/dashboard/model/{name}.js")).await;
+        assert!(script.starts_with("HTTP/1.1 200"), "{script}");
+    }
+}
+
+#[tokio::test]
+async fn vision_timing_relays_the_api_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = serve_mock_dashboard(&dir).await;
+    let addr = base.trim_start_matches("http://").parse().unwrap();
+
+    let report = http_get(addr, "/dashboard/vision-timing/data").await;
+    assert_eq!(json_body(&report)["latest"]["request_id"], 9);
+    assert_eq!(json_body(&report)["summary"]["successes"], 1);
+
+    let script = http_get(addr, "/dashboard/model/vision-timing.js").await;
     assert!(script.starts_with("HTTP/1.1 200"), "{script}");
 }

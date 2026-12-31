@@ -105,16 +105,26 @@ static const DecodeTimingPlatform system_platform = {
     .elapsed_ms = cuEventElapsedTime,
 };
 
-uint32_t decode_timing_parse_interval(const char *text)
+const DecodeTimingPlatform *decode_timing_system_platform(void)
+{
+    return &system_platform;
+}
+
+uint32_t decode_timing_parse_interval_or(const char *text, uint32_t fallback)
 {
     if (!text || *text < '0' || *text > '9')
-        return DECODE_DEFAULT_SAMPLE_EVERY;
+        return fallback;
     char *end;
     errno = 0;
     unsigned long value = strtoul(text, &end, 10);
     if (errno || *end || value > MAX_SAMPLE_EVERY)
-        return DECODE_DEFAULT_SAMPLE_EVERY;
+        return fallback;
     return (uint32_t)value;
+}
+
+uint32_t decode_timing_parse_interval(const char *text)
+{
+    return decode_timing_parse_interval_or(text, DECODE_DEFAULT_SAMPLE_EVERY);
 }
 
 void decode_timing_enable(void)

@@ -130,13 +130,14 @@ fn routes(app: Dashboard) -> Router {
         .route("/dashboard/data", get(data))
         .route("/dashboard/model/data", get(model_data))
         .route("/dashboard/expert-cache/data", get(expert_cache_data))
-        .route("/dashboard/decode-timing/data", get(decode_timing_data))
-        .route(
-            "/dashboard/model/decode-timing.js",
-            get(|State(app): State<Dashboard>| async move {
-                serve_asset(&app, "model/decode-timing.js")
-            }),
-        )
+        .route("/dashboard/decode-timing/data", timing_route("/decode-timing"))
+        .route("/dashboard/prefill-timing/data", timing_route("/prefill-timing"))
+        .route("/dashboard/vision-timing/data", timing_route("/vision-timing"))
+        .route("/dashboard/model/decode-timing.js", asset_route("model/decode-timing.js"))
+        .route("/dashboard/model/prefill-timing.js", asset_route("model/prefill-timing.js"))
+        .route("/dashboard/model/vision-timing.js", asset_route("model/vision-timing.js"))
+        .route("/dashboard/model/timing-view.js", asset_route("model/timing-view.js"))
+        .route("/dashboard/model/tabs.js", asset_route("model/tabs.js"))
         .route("/dashboard/dashboard.css", get(asset_dashboard_css))
         .route(
             "/dashboard/loading.js",
@@ -303,14 +304,20 @@ async fn expert_cache_data(State(app): State<Dashboard>) -> Response {
 }
 
 /// Forwards filters unchanged; the API validates them and does the math.
-async fn decode_timing_data(
-    State(app): State<Dashboard>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
-) -> Response {
-    match query {
-        Some(query) => relay_json(&app, &format!("/decode-timing?{query}")).await,
-        None => relay_json(&app, "/decode-timing").await,
-    }
+fn timing_route(endpoint: &'static str) -> axum::routing::MethodRouter<Dashboard> {
+    get(
+        move |State(app): State<Dashboard>,
+              axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+            match query {
+                Some(query) => relay_json(&app, &format!("{endpoint}?{query}")).await,
+                None => relay_json(&app, endpoint).await,
+            }
+        },
+    )
+}
+
+fn asset_route(name: &'static str) -> axum::routing::MethodRouter<Dashboard> {
+    get(move |State(app): State<Dashboard>| async move { serve_asset(&app, name) })
 }
 
 async fn relay_json(app: &Dashboard, path: &str) -> Response {

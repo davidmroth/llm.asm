@@ -17,5 +17,8 @@ bool gpu_math_parse(const char *text, uint32_t all, GpuMathSettings *settings);
 /* Reads settings from `path` when given, otherwise from `text`. */
 bool gpu_math_load(const char *text, const char *path, uint32_t all, GpuMathSettings *settings);
 const char *gpu_math_feature_name(int index);
+/* The same syntax over the prefill feature names. */
+bool prefill_math_parse(const char *text, uint32_t all, GpuMathSettings *settings);
+bool prefill_math_load(const char *text, const char *path, uint32_t all, GpuMathSettings *settings);
 
 #endif

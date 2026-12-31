@@ -37,4 +37,5 @@ Browser-side loading tests:
 node --test tests/loading.test.js
 node tests/browser_loading.js   # needs the playwright package
 node tests/browser_decode_timing.js
+node tests/browser_prefill_timing.js
 ```

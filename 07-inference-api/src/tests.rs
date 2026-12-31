@@ -194,6 +194,7 @@ impl scheduler::Backend for MeasuredReply {
         job.moe
             .include(moe::read_pass(&mut bytes.as_slice()).await?);
         job.moe.include_timing(Some(moe::decode_timing::fixture::sample()));
+        job.moe.include_prefill_timing(Some(moe::prefill_timing::fixture::sample()));
         job.emit(Event::Text("pong".into())).await;
         job.emit(Event::Done {
             timings: Default::default(),
@@ -277,6 +278,8 @@ async fn decode_timing_survives_a_dashboard_restart() {
     let history = Queue::open(1, 256, &db).unwrap().history();
     let stored = serde_json::from_value(history[0]["decode_timing"].clone()).unwrap();
     assert_eq!(moe::decode_timing::fixture::sample(), stored);
+    let stored = serde_json::from_value(history[0]["prefill_timing"].clone()).unwrap();
+    assert_eq!(moe::prefill_timing::fixture::sample(), stored);
 }
 
 /// A worker that answers each prompt with one token. With `timed` it
@@ -300,6 +303,8 @@ def send_word(n):
 caps = 0
 if timed and os.environ.get("ASM_DECODE_TIMING_V1") == "1":
     caps = (1 << 31) | (1 << 28)
+    if b"PRE1" in trailer and os.environ.get("ASM_PREFILL_TIMING_V1") == "1":
+        caps |= 1 << 27
 send(b"Q4W4"); send_word(524288 | caps)
 while True:
     word()
@@ -336,6 +341,20 @@ async fn worker_stores_negotiated_decode_timing() {
     for entry in &history {
         assert_eq!(entry["status"], "ok");
         assert_eq!(entry["decode_timing"]["tokens"], 10);
+        assert!(entry["prefill_timing"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn worker_stores_negotiated_prefill_timing() {
+    let mut trailer = moe::decode_timing::fixture::trailer(&moe::decode_timing::fixture::sample());
+    trailer.extend(moe::prefill_timing::fixture::trailer(&moe::prefill_timing::fixture::sample()));
+    let history = history_from_worker(true, &trailer).await;
+    assert_eq!(history.len(), 2);
+    for entry in &history {
+        assert_eq!(entry["status"], "ok");
+        assert_eq!(entry["decode_timing"]["tokens"], 10);
+        assert_eq!(entry["prefill_timing"]["tokens"], 1000);
     }
 }
 
@@ -385,12 +404,57 @@ async fn decode_timing_endpoint_serves_filtered_history() {
     assert_eq!(report["summary"]["replies"], 1);
     assert_eq!(report["experts"]["per_gpu"][0]["cache"]["cached_picks"], 900);
     assert_eq!(get("/decode-timing?conversation_id=other").await["summary"]["replies"], 0);
+    let reading = get("/prefill-timing?conversation_id=chat&request=1").await;
+    assert_eq!(reading["summary"]["tokens"], 1000);
+    assert_eq!(get("/prefill-timing?conversation_id=other").await["summary"]["replies"], 0);
     let spec = get("/openapi.json").await;
+    assert_eq!(spec["paths"]["/prefill-timing"]["get"]["parameters"][1]["name"], "request");
+    assert!(http_get(addr, "/prefill-timing?request=abc").await.starts_with("HTTP/1.1 400"));
     assert_eq!(spec["paths"]["/decode-timing"]["get"]["parameters"][1]["name"], "request");
     for invalid in ["request=abc", "since=9&until=3", "chat=x"] {
         let response = http_get(addr, &format!("/decode-timing?{invalid}")).await;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn vision_timing_endpoint_serves_image_records_only() {
+    let queue = Queue::new(1, 256);
+    queue.record_vision(crate::vision_stats::VisionRecord {
+        request_id: 9,
+        conversation_id: Some("chat".into()),
+        queued_at_s: 10,
+        image_count: 1,
+        images: vec![crate::vision_stats::ImageSize {
+            width: 1440,
+            height: 1440,
+            pixels: 2_073_600,
+        }],
+        encode_ms: 42.5,
+        gpu1_free_mib: Some(1600),
+        ok: false,
+        error: Some("CUDA out of memory".into()),
+    });
+    let app = routes(App {
+        queue,
+        model: "mock",
+        adapter: &model::PlainText,
+        engine: None,
+        expert_cache: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = http_get(addr, "/vision-timing").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let report: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(report["latest"]["request_id"], 9);
+    assert_eq!(report["latest"]["images"][0]["width"], 1440);
+    assert_eq!(report["summary"]["failures"], 1);
+    assert_eq!(report["summary"]["last_failure"], "CUDA out of memory");
+    let spec = http_get(addr, "/openapi.json").await;
+    assert!(spec.contains("/vision-timing"), "{spec}");
     server.abort();
 }
 

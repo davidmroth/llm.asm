@@ -45,6 +45,19 @@ class RouteTests(unittest.TestCase):
         script = classify("/dashboard/model/decode-timing.js")
         self.assertEqual(script.asset_name, "model/decode-timing.js")
 
+    def test_prefill_timing_routes(self) -> None:
+        route = classify("/dashboard/prefill-timing/data?request=7")
+        self.assertEqual((route.kind, route.query), ("proxy", "request=7"))
+        for name in ("tabs", "timing-view", "prefill-timing"):
+            script = classify(f"/dashboard/model/{name}.js")
+            self.assertEqual(script.asset_name, f"model/{name}.js")
+
+    def test_vision_timing_routes(self) -> None:
+        route = classify("/dashboard/vision-timing/data")
+        self.assertEqual(route.kind, "proxy")
+        script = classify("/dashboard/model/vision-timing.js")
+        self.assertEqual(script.asset_name, "model/vision-timing.js")
+
     def test_legacy_requests_path_redirects(self) -> None:
         route = classify("/requests")
         self.assertEqual(route.kind, "redirect")

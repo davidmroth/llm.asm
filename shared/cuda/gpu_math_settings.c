@@ -6,17 +6,29 @@
 #include <string.h>
 
 #include "launch_router.h"
+#include "prefill_router.h"
 
 static const char *const names[FEATURE_COUNT] = {
     "local_state", "local_residual", "project", "mixer", "linear",
     "router", "shared", "attention", "argmax"};
 
+static const char *const prefill_names[PREFILL_FEATURE_COUNT] = {
+    "scores", "project", "experts", "conv", "select", "attention"};
+
+typedef struct FeatureSet {
+    const char *const *names;
+    int count;
+} FeatureSet;
+
+static const FeatureSet decode_set = {names, FEATURE_COUNT};
+static const FeatureSet prefill_set = {prefill_names, PREFILL_FEATURE_COUNT};
+
 const char *gpu_math_feature_name(int index) { return names[index]; }
 
-static uint32_t find_feature(const char *name)
+static uint32_t find_feature(const FeatureSet *set, const char *name)
 {
-    for (int i = 0; i < FEATURE_COUNT; i++)
-        if (strcmp(names[i], name) == 0)
+    for (int i = 0; i < set->count; i++)
+        if (strcmp(set->names[i], name) == 0)
             return 1u << i;
     return 0;
 }
@@ -32,7 +44,7 @@ static bool parse_interval(const char *digits, uint32_t *every)
     return true;
 }
 
-static bool apply_entry(const char *entry, uint32_t all, GpuMathSettings *settings)
+static bool apply_entry(const FeatureSet *set, const char *entry, uint32_t all, GpuMathSettings *settings)
 {
     static const char profile[] = "profile=";
     if (strcmp(entry, "all") == 0) {
@@ -46,14 +58,14 @@ static bool apply_entry(const char *entry, uint32_t all, GpuMathSettings *settin
     if (strncmp(entry, profile, sizeof profile - 1) == 0)
         return parse_interval(entry + sizeof profile - 1, &settings->profile_every);
     bool remove = entry[0] == '-';
-    uint32_t feature = find_feature(entry + remove);
+    uint32_t feature = find_feature(set, entry + remove);
     if (!feature)
         return false;
     settings->features = remove ? settings->features & ~feature : settings->features | feature;
     return true;
 }
 
-bool gpu_math_parse(const char *text, uint32_t all, GpuMathSettings *settings)
+static bool parse_settings(const FeatureSet *set, const char *text, uint32_t all, GpuMathSettings *settings)
 {
     char buffer[256];
     if (strlen(text) >= sizeof buffer)
@@ -61,16 +73,16 @@ bool gpu_math_parse(const char *text, uint32_t all, GpuMathSettings *settings)
     strcpy(buffer, text);
     GpuMathSettings parsed = *settings;
     for (char *entry = strtok(buffer, ", \t\r\n"); entry; entry = strtok(NULL, ", \t\r\n"))
-        if (!apply_entry(entry, all, &parsed))
+        if (!apply_entry(set, entry, all, &parsed))
             return false;
     *settings = parsed;
     return true;
 }
 
-bool gpu_math_load(const char *text, const char *path, uint32_t all, GpuMathSettings *settings)
+static bool load_settings(const FeatureSet *set, const char *text, const char *path, uint32_t all, GpuMathSettings *settings)
 {
     if (!path || !*path)
-        return !text || gpu_math_parse(text, all, settings);
+        return !text || parse_settings(set, text, all, settings);
     char buffer[256];
     FILE *file = fopen(path, "r");
     if (!file)
@@ -79,5 +91,25 @@ bool gpu_math_load(const char *text, const char *path, uint32_t all, GpuMathSett
     bool complete = feof(file) != 0;
     fclose(file);
     buffer[length] = '\0';
-    return complete && gpu_math_parse(buffer, all, settings);
+    return complete && parse_settings(set, buffer, all, settings);
+}
+
+bool gpu_math_parse(const char *text, uint32_t all, GpuMathSettings *settings)
+{
+    return parse_settings(&decode_set, text, all, settings);
+}
+
+bool gpu_math_load(const char *text, const char *path, uint32_t all, GpuMathSettings *settings)
+{
+    return load_settings(&decode_set, text, path, all, settings);
+}
+
+bool prefill_math_parse(const char *text, uint32_t all, GpuMathSettings *settings)
+{
+    return parse_settings(&prefill_set, text, all, settings);
+}
+
+bool prefill_math_load(const char *text, const char *path, uint32_t all, GpuMathSettings *settings)
+{
+    return load_settings(&prefill_set, text, path, all, settings);
 }

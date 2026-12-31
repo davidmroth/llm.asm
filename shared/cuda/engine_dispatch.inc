@@ -59,6 +59,8 @@ dispatch_kernel_z:
 %ifdef GPU_MATH
     cmp     byte [rel gpu_math_active], 0
     jne     gpu_math_launch
+    cmp     byte [rel prefill_math_active], 0
+    jne     prefill_math_launch
 %endif
     jmp     cuda_launch
 

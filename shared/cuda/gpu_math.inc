@@ -12,6 +12,7 @@
 %ifdef GPU_MATH
 extern gpu_math_active, gpu_math_early_gate, gpu_math_register, gpu_math_load_card, gpu_math_launch
 extern gpu_math_expect_inject, gpu_math_flush, gpu_math_begin_reply, gpu_math_end_reply
+extern gpu_math_begin_prefill, gpu_math_end_prefill, prefill_math_active, prefill_math_launch
 extern gpu_math_begin_pass, gpu_math_end_pass, gpu_math_arrive, gpu_math_leave, gpu_math_drained
 
 %macro GM_SAVE 0
@@ -47,6 +48,11 @@ extern gpu_math_begin_pass, gpu_math_end_pass, gpu_math_arrive, gpu_math_leave, 
 %%skip:
     popfq
 %endmacro
+%macro PM_ARGS 2
+    GM_SAVE
+    mov     edi, %2
+    GM_CALL %1
+%endmacro
 ; %1 target, %2 and %3 are instruction bodies that load rdi and rsi.
 %macro GM_ARGS 3
     GM_SAVE
@@ -60,5 +66,7 @@ extern gpu_math_begin_pass, gpu_math_end_pass, gpu_math_arrive, gpu_math_leave, 
 %macro GM_ACTIVE 1
 %endmacro
 %macro GM_ARGS 3
+%endmacro
+%macro PM_ARGS 2
 %endmacro
 %endif

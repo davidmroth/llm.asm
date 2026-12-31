@@ -143,6 +143,7 @@ pub struct Worker {
     moe: bool,
     evict: bool,
     timing: bool,
+    prefill_timing: bool,
     delta: bool,
     checkpoints: Option<std::sync::Arc<crate::prefix_checkpoint::PrefixCheckpoints>>,
     encoder: Option<Command>,
@@ -217,6 +218,7 @@ impl Worker {
             .env("ASM_MOE_V1", "1")
             .env("ASM_MOE_EVICT_V1", "1")
             .env("ASM_DECODE_TIMING_V1", "1")
+            .env("ASM_PREFILL_TIMING_V1", "1")
             .env("ASM_SNAP_DELTA_V1", "1")
             .args(&command[1..3])
             .args(mode)
@@ -234,10 +236,12 @@ impl Worker {
         let moe = context & crate::moe::CAPABILITY != 0;
         let evict = moe && (context & crate::moe::EVICT_CAPABILITY != 0);
         let timing = moe && (context & crate::moe::decode_timing::CAPABILITY != 0);
+        let prefill_timing = timing && (context & crate::moe::prefill_timing::CAPABILITY != 0);
         let delta = checkpoints.is_some() && (context & crate::prefix_delta::CAPABILITY != 0);
         let mask = crate::moe::CAPABILITY
             | crate::moe::EVICT_CAPABILITY
             | crate::moe::decode_timing::CAPABILITY
+            | crate::moe::prefill_timing::CAPABILITY
             | crate::prefix_delta::CAPABILITY;
         if version != expected || context & !mask != profile.context() {
             return Err(io::Error::other("incompatible Qwen worker"));
@@ -246,6 +250,7 @@ impl Worker {
             moe,
             evict,
             timing,
+            prefill_timing,
             delta,
             checkpoints,
             encoder: crate::vision::command(profile)?,
@@ -292,10 +297,22 @@ impl Backend for Worker {
                 .encoder
                 .as_mut()
                 .ok_or_else(|| io::Error::other("missing encoder"))?;
+            let gpu1_free_mib = crate::vision::gpu1_free_mib();
+            let encode_started = tokio::time::Instant::now();
             match crate::vision::encode(encoder, &job.images, self.profile).await {
-                Ok(frame) => frame,
+                Ok(frame) => {
+                    job.vision = Some(vision_record(job, encode_started, gpu1_free_mib, true, None));
+                    frame
+                }
                 Err(error) => {
                     eprintln!("vision encoder failed: {error}");
+                    job.vision = Some(vision_record(
+                        job,
+                        encode_started,
+                        gpu1_free_mib,
+                        false,
+                        Some(error.to_string()),
+                    ));
                     job.emit(Event::Error(502, "vision encoder failed")).await;
                     return Ok(());
                 }
@@ -493,6 +510,11 @@ impl Backend for Worker {
                 job.moe
                     .include_timing(crate::moe::decode_timing::read_timing(socket).await?);
             }
+            if self.prefill_timing {
+                job.moe.include_prefill_timing(
+                    crate::moe::timing_wire::read_trailer(socket).await?,
+                );
+            }
             job.moe.include(crate::moe::read_pass(socket).await?);
             if self.evict {
                 job.moe
@@ -527,6 +549,27 @@ impl Backend for Worker {
             job.anchor_reports.push(report);
         }
         Ok(())
+    }
+}
+
+fn vision_record(
+    job: &Job,
+    started: tokio::time::Instant,
+    gpu1_free_mib: Option<u64>,
+    ok: bool,
+    error: Option<String>,
+) -> crate::vision_stats::VisionRecord {
+    let images = crate::vision_stats::image_sizes(&job.images);
+    crate::vision_stats::VisionRecord {
+        request_id: job.request_id(),
+        conversation_id: job.conversation_id().map(str::to_string),
+        queued_at_s: job.queued_at_s(),
+        image_count: images.len() as u32,
+        images,
+        encode_ms: started.elapsed().as_secs_f64() * 1_000.0,
+        gpu1_free_mib,
+        ok,
+        error,
     }
 }
 

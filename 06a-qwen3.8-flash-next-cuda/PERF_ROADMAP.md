@@ -311,6 +311,89 @@ Against the previous worker `df6ec203`, in old/new/new/old order with separate p
 
 ---
 
+## Faster Prefill GPU Math (2026-12-30) — deployed
+
+Bit-exact prefill speedups for dual-GPU, host-cached Q4_0, plus prefill timing. `shared/cuda/prefill_math.c` and `prefill_router.c` swap reference launches for generated kernels in `shared/cuda/kernels/prefill_fast.ptx`. Shapes the new kernels do not cover keep the reference. `ASM_PREFILL_MATH=none` turns them off, `ASM_PREFILL_MATH=-conv` turns one off, and `ASM_PREFILL_MATH=profile=1 ASM_PREFILL_PROFILE=file` records per-kernel timing. `ASM_PREFILL_MATH_FILE` is reread for every prefill grant.
+
+### Prefill timing
+
+- `shared/cuda/prefill_timing.c` charges prefill wall time to six groups per GPU, counts expert bytes and cache hits, and samples GPU work on 1 layer in 3 (`ASM_PREFILL_SAMPLE_EVERY`). The worker sends a `PRE1` report when started with `ASM_PREFILL_TIMING_V1=1`.
+- Request history keeps the report. `GET /prefill-timing` summarizes it, and `/dashboard/model` now has Overview, Prefill and Decode tabs.
+- Overhead in off/on/on/off order on 16,384 tokens was 0.4%, with identical output.
+
+| Before tuning | 79,000-token cold prompt | 1,000-token follow-up at 78,848 |
+|---|---:|---:|
+| GPU math | 73.4% | 32.5% |
+| Moving experts | 18.4% | 58.0% |
+| Input | 3.3% | 0.9% |
+| Disk | 2.5% | 3.2% |
+| Bookkeeping | 2.3% | 5.4% |
+| Expert bytes copied | 117 GB | 23 GB |
+| Cache hit rate | 90.1% | 91.0% |
+
+GPU work on the 79,000-token prompt: experts 23.3%, projections 23.1%, full attention 15.6% (9.2% on GPU 0, 21.4% on GPU 1), routing 13.5%, mixing 13.4%, linear attention 7.2%, shared expert 3.9%.
+
+### Per-kernel profile
+
+Milliseconds over a 32,768-token prompt. The total fell from 14,556 to 8,843 ms.
+
+| Reference kernel | GPU 0 | GPU 1 | Before | After |
+|---|---:|---:|---:|---:|
+| `gemm_q4_0_tc` | 2,075 | 1,947 | 4,022 | 2,301 |
+| `gemm_f32_batched` | 1,226 | 1,176 | 2,401 | 816 |
+| `moe_gate_up_grouped_tc` | 1,095 | 998 | 2,093 | 1,570 |
+| `gqa_flash_q4_sparse_tc` | 412 | 783 | 1,195 | 592 |
+| `moe_down_grouped_tc` | 608 | 558 | 1,167 | 725 |
+| `rmsnorm_zero_centered_batched` | 262 | 264 | 525 | 525 |
+| `conv1d_silu_batched` | 272 | 250 | 522 | 126 |
+| `deltanet_wy_recur_tc` | 193 | 187 | 380 | 406 |
+| `hc_inject_streams_batched` | 183 | 195 | 379 | 378 |
+| `hc_mix_streams_batched` | 168 | 168 | 336 | 336 |
+| `qsa_indexer_prep_k_only` | 136 | 151 | 288 | 2 |
+| `qsa_score_blocks_tc` | 28 | 256 | 284 | 39 |
+| `sum_experts` | 103 | 103 | 205 | 205 |
+| `deltanet_wy_prep` | 100 | 95 | 195 | 207 |
+
+### Speedups
+
+Each was tried in off/on/on/off order on 16,384 tokens with `07-inference-api/eval/worker_prefill_timing.py`, on top of those already kept. Every candidate produced identical output. Savings are the share of sampled GPU time.
+
+| Setting | Change | GPU time saved |
+|---|---|---:|
+| `project` | 64×64 tiles with a double-buffered `cp.async` pipeline | 14.0% |
+| `scores` | FP32 projections share 16×16 staged tiles and reduce with a scattering butterfly | 11.7% |
+| `experts` | Pipelined expert projections with 128 weight rows per block | 9.5% |
+| `attention` | Prefetched, swizzled flash attention on GPU 0; on GPU 1 all 12 heads of a KV group share one read | 5.9% |
+| `select` | One block per indexer key group; each warp reuses 32 keys over eight query blocks | 3.0% |
+| `conv` | Convolution split into 64-token spans | 2.2% |
+
+- The first flash kernel halved GPU 0's time and was 14% slower on GPU 1, which reads the cache across cards. The shared form cut GPU 1 from 783 to 409 ms. It parks packed queries in its own output rows until the results replace them.
+- `attention` was measured last and saved 7.5% after 61,440 cached tokens.
+- Not attempted: `moe_bucket_tokens` (0.5%) and fusing the norm, mixing and injection kernels, which already run near memory bandwidth.
+- `shared/cuda/kernels/test_prefill_fast.py` compares each routed case with the reference bit for bit.
+- Within one process, 16,384 tokens after 61,440 cached went from 1,720 to 2,510 tok/s before the shared flash kernel was added. A 1,024-token follow-up there went from 1.89 to 1.71 s.
+
+### Results
+
+Against the previous worker `9239b1fb`, in old/new/new/old order with separate processes. `worker_snapshot_compare.py` read 65,536 real tokens, three follow-ups of 1,279 tokens and three restores; `compare_snapshot_trials.py` scored it. Raw data: `/home/bot/asm-prefill-speedup/gates/pfcmp/` and `gates/gm/t1`, `t2` on the GPU host.
+
+| Worker | Cold prefill | Follow-up | Restored follow-up | 79K cold prefill | Decode compute ms/token |
+|---|---:|---:|---:|---:|---:|
+| `9239b1fb` | 42.1 s (1,557 tok/s) | 3.51 s | 3.55 s | 50.5 s (1,566 tok/s) | 11.45 |
+| `21ba50ad` | 31.0 s (2,114 tok/s) | 3.31 s | 3.18 s | 34.6 s (2,288 tok/s) | 11.48 |
+
+- Generated tokens and checkpoint digests matched in every run. Expert capacity stayed at 5,482 and 6,899.
+- Decode wall speed was 47.5 against 46.1 tok/s with unchanged compute time. The two runs of the old worker differed by 3% themselves, and the 600-token warmup left both below the 56 tok/s measured with 800.
+- A first comparison (`pfcmp/first/`) showed the same cold gain (43.2 → 32.3 s) and faster follow-ups, but restores took 9.3 s against 10.7 s. Its 300-token reset prompt made the worker resize its chunk and rebuild the expert cache twice, and the old worker alone ranged from 9.0 to 10.3 s. The harness now keeps the prompt length when it drops a prefix.
+- Gates passed: GPU check 4/4 (token `248046`; the standalone CLI it runs does not use these kernels), Quick cold 23/23 in 166.1 s, Quick warm 23/23 in 92.9 s, Greedy 23/23. The previous worker took 171.9 s and 98.5 s on the Quick runs.
+- Deployed as `releases/prefill-math-befc3060` (API), `releases/prefill-math-21ba50ad` (worker) and dashboard release `dashboard.3VUpqx0o`. `run.previous` restores API `e17a4777` and worker `9239b1fb`; the previous dashboard is `dashboard.KSuj5iGn`.
+
+### For the next phase
+
+After tuning, a 32,768-token prompt spends 66% of its time in GPU math and 28% moving experts. Routed experts (30%), projections (22%) and mixing (19%) lead the GPU work. On the short prompts of the quality gates, moving experts is 59% of prefill time. The locked-RAM and overlapped-transfer stages of the saved plan below target that share.
+
+---
+
 ## Saved Plan: Bring Strata-style Speedups to the Engine (2026-12-30)
 
 *(Saved for later.)* This is the full five-stage plan, kept here before the active plan was narrowed to GPU math. Its to-dos and locked decisions come first, followed by the original plan text.

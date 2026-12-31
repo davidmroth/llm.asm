@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "launch_router.h"
+#include "prefill_router.h"
 
 typedef void (*ProbeSink)(const char *name, const uint32_t *grid, const uint32_t *block, uint32_t count,
                           const uint64_t *args);
@@ -44,3 +45,29 @@ void probe_expect_inject(uint64_t w, uint64_t x, uint64_t y, uint32_t rows, uint
 void probe_flush(void) { launch_router_flush(&router); }
 
 void probe_set_remote(void) { router.remote_cache = true; }
+
+static PrefillRouter prefill_router;
+
+void probe_prefill_init(uint32_t features, ProbeSink sink)
+{
+    void *fast[PF_FAST_COUNT + 1] = {0};
+    probe_sink = sink;
+    prefill_router_init(&prefill_router, features, fast, forward, NULL);
+}
+
+void probe_prefill_set_remote(void) { prefill_router.remote_cache = true; }
+
+uint32_t probe_prefill_arg_count(const char *name)
+{
+    return prefill_router_arg_count(prefill_router_classify(name));
+}
+
+void probe_prefill_submit(const char *name, const uint32_t *grid, const uint32_t *block, uint32_t count,
+                          const uint64_t *args)
+{
+    KernelLaunch launch = {.name = name, .kind = REF_OTHER, .arg_count = count};
+    memcpy(launch.grid, grid, sizeof launch.grid);
+    memcpy(launch.block, block, sizeof launch.block);
+    memcpy(launch.args, args, count * sizeof args[0]);
+    prefill_router_submit(&prefill_router, prefill_router_classify(name), &launch);
+}

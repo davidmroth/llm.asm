@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from worker_decode_compare import word
 from worker_snapshot_compare import (
-    Layout, Snapshot, SnapshotMismatch, boundary, capture, merge_delta, trial_lengths, write_stream,
+    Layout, Snapshot, SnapshotMismatch, boundary, capture, merge_delta, trial_lengths, unrelated_prompt, write_stream,
 )
 
 
@@ -52,6 +52,11 @@ class SnapshotCompareTest(unittest.TestCase):
     def test_follow_ups_extend_past_the_previous_checkpoint(self):
         first, second = trial_lengths(32768, 1024, 1)
         self.assertLess(boundary(first), boundary(second))
+
+    def test_it_keeps_the_prompt_length_when_forgetting_a_prefix(self):
+        prompt = unrelated_prompt(8192)
+        self.assertEqual(len(prompt), 8192)
+        self.assertEqual(prompt[0], prompt[300])
 
 
 if __name__ == "__main__":

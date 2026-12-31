@@ -60,7 +60,22 @@ pf_active: resb 1
 
 section .text
 ; Mark the end of a stage on the existing stream, without waiting for the GPU.
+; Stages that close one kind of work for the sampled prefill timer.
+%define pt_work_ple PT_WORK_SHARED
+%define pt_work_mix_weights PT_WORK_MIXING
+%define pt_work_mix_inject PT_WORK_MIXING
+%define pt_work_projections PT_WORK_PROJECTIONS
+%define pt_work_linear_gates PT_WORK_PROJECTIONS
+%define pt_work_linear_attention PT_WORK_LINEAR
+%define pt_work_selection PT_WORK_FULL
+%define pt_work_full_attention PT_WORK_FULL
+%define pt_work_routing PT_WORK_ROUTING
+%define pt_work_expert_down PT_WORK_EXPERTS
+%define pt_work_shared_and_merge PT_WORK_SHARED
 %macro mark 1
+%ifdef pt_work_%1
+    PT_MARK pt_work_%1
+%endif
     cmp byte [rel pf_active], 0
     je %%skip
     mov edi, stage_%1

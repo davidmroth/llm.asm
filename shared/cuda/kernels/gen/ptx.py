@@ -26,6 +26,7 @@ class Kernel:
         """params: list of (type, name)."""
         self.name, self.doc, self.params = name, doc, params
         self.counts, self.shared, self.body, self.labels = {}, [], [], 0
+        self.limits = ""
         self.arg = {}
         for kind, param in params:
             self.arg[param] = self.op(kind, f"ld.param.{kind}", f"[p_{param}]")
@@ -108,7 +109,7 @@ class Kernel:
         params = ",\n".join(f"    .param .{kind} p_{name}" for kind, name in self.params)
         decls = [f"    .reg .{kind} %{TYPE_PREFIX[kind]}<{count}>;" for kind, count in self.counts.items()]
         doc = "\n".join(f"// {line}" for line in self.doc.splitlines())
-        return "\n".join([doc, f".visible .entry {self.name}(", params, ")", "{", *self.shared, *decls,
+        return "\n".join([doc, f".visible .entry {self.name}(", params, f") {self.limits}".rstrip(), "{", *self.shared, *decls,
                           *self.body, "}", ""])
 
 

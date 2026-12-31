@@ -22,7 +22,7 @@ endstruc
 extern moe_enabled, moe_invalid, moe_reply, moe_reset
 extern moe_evictions, moe_evict_total, moe_record_eviction
 extern moe_begin, moe_end, moe_switch, moe_parallel, moe_window_wait
-extern moe_gpu_start, moe_gpu_end, moe_collect
+extern moe_gpu_start, moe_gpu_end, moe_collect, moe_fence_listeners
 extern moe_stage_begin, moe_stage_end, moe_stage_helper_faults
 extern moe_prefill_routes, moe_decode_routes
 %endif

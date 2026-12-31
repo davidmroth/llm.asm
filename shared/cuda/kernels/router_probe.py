@@ -9,6 +9,9 @@ FAST_MODULE = ("rotary.ptx", "decode_fast.ptx")
 FEATURES = ("local_state", "local_residual", "project", "mixer", "linear", "router",
             "shared", "attention", "argmax")
 ALL = (1 << len(FEATURES)) - 1
+PREFILL_MODULE = ("rotary.ptx", "prefill_fast.ptx")
+PREFILL_FEATURES = ("scores", "project", "experts", "conv", "select", "attention")
+PREFILL_ALL = (1 << len(PREFILL_FEATURES)) - 1
 SPAN = 1 << 32
 SINK = ct.CFUNCTYPE(None, ct.c_char_p, ct.POINTER(ct.c_uint32), ct.POINTER(ct.c_uint32), ct.c_uint32,
                     ct.POINTER(ct.c_uint64))
@@ -41,14 +44,13 @@ class RouterProbe:
 
     def _collect(self, name, grid, block, count, args):
         name = name.decode()
-        module = self.modules.get(name, FAST_MODULE)
+        module = self.modules.get(name, self.fast_module)
         self.routed.append(Step(module, name, tuple(grid[:3]), tuple(block[:3]),
                                 tuple(self._decode(args[i]) for i in range(count))))
 
     def route(self, steps, features=ALL, inject=None, remote=False):
         """`inject` is the gemv_f32 step that closes a mixer, announced up front."""
-        self.names, self.routed = [], []
-        self.modules = {step.kernel: step.module for step in steps}
+        self._start(steps, FAST_MODULE)
         self.lib.probe_init(features, self.sink)
         if remote:
             self.lib.probe_set_remote()
@@ -56,10 +58,29 @@ class RouterProbe:
             w, x, y, rows, columns = inject.args
             self.lib.probe_expect_inject(self._address(w), self._address(x), self._address(y),
                                          rows.value, columns.value)
-        for step in steps:
-            values = [self._address(a) if isinstance(a, Ref) else encode_scalar(a) for a in step.args]
-            self.lib.probe_submit(step.kernel.encode(), (ct.c_uint32 * 3)(*(*step.grid, 1, 1)[:3]),
-                                  (ct.c_uint32 * 3)(*(*step.block, 1, 1)[:3]), len(values),
-                                  (ct.c_uint64 * len(values))(*values))
+        self._submit(self.lib.probe_submit, steps)
         self.lib.probe_flush()
         return self.routed
+
+    def route_prefill(self, steps, features=PREFILL_ALL, remote=False):
+        self._start(steps, PREFILL_MODULE)
+        for step in steps:
+            expected = self.lib.probe_prefill_arg_count(step.kernel.encode())
+            if expected and expected != len(step.args):
+                raise ValueError(f"{step.kernel} takes {expected} arguments, got {len(step.args)}")
+        self.lib.probe_prefill_init(features, self.sink)
+        if remote:
+            self.lib.probe_prefill_set_remote()
+        self._submit(self.lib.probe_prefill_submit, steps)
+        return self.routed
+
+    def _start(self, steps, fast_module):
+        self.names, self.routed, self.fast_module = [], [], fast_module
+        self.modules = {step.kernel: step.module for step in steps}
+
+    def _submit(self, submit, steps):
+        for step in steps:
+            values = [self._address(a) if isinstance(a, Ref) else encode_scalar(a) for a in step.args]
+            submit(step.kernel.encode(), (ct.c_uint32 * 3)(*(*step.grid, 1, 1)[:3]),
+                   (ct.c_uint32 * 3)(*(*step.block, 1, 1)[:3]), len(values),
+                   (ct.c_uint64 * len(values))(*values))

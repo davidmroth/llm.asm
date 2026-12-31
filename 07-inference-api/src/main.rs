@@ -17,6 +17,7 @@ mod tests;
 #[cfg(test)]
 mod tool_calling_tests;
 mod vision;
+mod vision_stats;
 mod worker;
 mod worker_pause;
 
@@ -173,12 +174,15 @@ async fn expert_cache(State(app): State<App>) -> Json<expert_cache::ExpertCacheR
     })
 }
 
-async fn decode_timing(
-    State(app): State<App>,
-    query: Result<
-        axum::extract::Query<moe::decode_summary::Filter>,
-        axum::extract::rejection::QueryRejection,
-    >,
+type TimingQuery = Result<
+    axum::extract::Query<moe::timing_report::Filter>,
+    axum::extract::rejection::QueryRejection,
+>;
+
+fn timing_response<S: moe::timing_report::HistorySample, R: serde::Serialize>(
+    app: &App,
+    query: TimingQuery,
+    report: impl FnOnce(moe::timing_report::Filter, &[S]) -> R,
 ) -> Response {
     let filter = match query {
         Ok(axum::extract::Query(filter)) => filter,
@@ -186,11 +190,23 @@ async fn decode_timing(
     };
     match filter.validate() {
         Ok(filter) => {
-            let samples = app.queue.decode_samples(&filter);
-            Json(moe::decode_summary::report(filter, &samples)).into_response()
+            let samples = app.queue.timing_samples(&filter);
+            Json(report(filter, &samples)).into_response()
         }
         Err(error) => failure(400, &error.to_string()),
     }
+}
+
+async fn decode_timing(State(app): State<App>, query: TimingQuery) -> Response {
+    timing_response(&app, query, moe::decode_summary::report)
+}
+
+async fn prefill_timing(State(app): State<App>, query: TimingQuery) -> Response {
+    timing_response(&app, query, moe::prefill_summary::report)
+}
+
+async fn vision_timing(State(app): State<App>) -> Json<vision_stats::VisionReport> {
+    Json(app.queue.vision_report())
 }
 
 async fn metrics(State(app): State<App>) -> String {
@@ -460,6 +476,7 @@ async fn openapi() -> Json<Value> {
         "/telemetry",
         "/expert-cache",
         "/decode-timing",
+        "/vision-timing",
         "/openapi.json",
     ] {
         paths[path] = json!({"get":{"responses":{"200":{"description":"Successful request"}}}});
@@ -471,14 +488,23 @@ async fn openapi() -> Json<Value> {
         paths[path]["parameters"] =
             json!([{"name":param,"in":"path","required":true,"schema":{"type":kind}}]);
     }
-    paths["/decode-timing"]["get"] = json!({
-        "summary": "Where writing time went across the last 1,000 requests",
-        "parameters": moe::decode_summary::FILTERS.map(|(name, kind, description)| json!({
+    for (path, summary) in [
+        ("/decode-timing", "Where writing time went across the last 1,000 requests"),
+        ("/prefill-timing", "Where reading time went across the last 1,000 requests"),
+    ] {
+    paths[path] = json!({"get": {
+        "summary": summary,
+        "parameters": moe::timing_report::FILTERS.map(|(name, kind, description)| json!({
             "name":name,"in":"query","required":false,"description":description,"schema":{"type":kind}
         })),
         "responses":{"200":{"description":"Summary, groups, GPU work, experts, breakdowns and trend"},
             "400":{"description":"Invalid filter"}}
-    });
+    }});
+    }
+    paths["/vision-timing"] = json!({"get": {
+        "summary": "Image encode stats across the last 1,000 image requests",
+        "responses":{"200":{"description":"Latest image request and recent success, failure, and encode-time summary"}}
+    }});
     paths["/queue/{id}"]["delete"] =
         json!({"responses":{"204":{"description":"Cancellation requested"}}});
     for (path, input) in [
@@ -589,6 +615,8 @@ fn routes(app: App) -> Router {
         .route("/telemetry", get(telemetry))
         .route("/expert-cache", get(expert_cache))
         .route("/decode-timing", get(decode_timing))
+        .route("/prefill-timing", get(prefill_timing))
+        .route("/vision-timing", get(vision_timing))
         .nest("/dashboard", dashboard_ui_redirects())
         .merge(legacy_dashboard_redirects())
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))

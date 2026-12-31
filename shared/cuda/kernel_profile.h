@@ -38,5 +38,7 @@ const KernelProfileRow *kernel_profile_rows(uint32_t *count);
 uint32_t kernel_profile_tokens(void);
 /* Writes one JSON object per row, slowest first. */
 void kernel_profile_write(FILE *out);
+/* Writes totals for one prefill grant of `tokens` prompt tokens. */
+void kernel_profile_write_totals(FILE *out, uint32_t tokens);
 
 #endif

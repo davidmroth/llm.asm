@@ -12,7 +12,7 @@ extern cuEventCreate, cuEventRecord, cuEventElapsedTime
 global moe_enabled, moe_invalid, moe_reply, moe_reset
 global moe_evictions, moe_evict_total, moe_record_eviction
 global moe_begin, moe_end, moe_switch, moe_parallel, moe_window_wait
-global moe_gpu_start, moe_gpu_end, moe_collect
+global moe_gpu_start, moe_gpu_end, moe_collect, moe_fence_listeners
 
 ; Between route fences: at most 512 distinct uploads and 512 compute waves.
 %define POOL_SIZE 1024
@@ -33,6 +33,8 @@ samples: resb 2 * POOL_SIZE * Sample_size
 pending: resd 2
 sample_open: resd 2
 serial_start: resq 1
+; Optional void (*)(uint32_t device) callbacks run after each fence.
+moe_fence_listeners: resq 2
 phase: resd 1
 moe_enabled: resb 1
 moe_invalid: resb 1
@@ -406,6 +408,10 @@ record_event:
 ; Called only after an existing compute fence, including the joins from
 ; the copy stream. A timing error drops the sample, never the reply.
 moe_collect:
+    mov rax, [moe_fence_listeners]
+    or rax, [moe_fence_listeners + 8]
+    jnz notify_fence
+collect_samples:
     cmp byte [moe_enabled], 0
     je .skip
     push rbx
@@ -463,4 +469,21 @@ moe_collect:
     pop r12
     pop rbx
 .skip:
+    ret
+
+notify_fence:
+    push rbx
+    call collect_samples
+    xor ebx, ebx
+.next:
+    mov rax, [moe_fence_listeners + rbx*8]
+    test rax, rax
+    jz .skip
+    mov edi, [pf_installed]
+    call rax
+.skip:
+    inc ebx
+    cmp ebx, 2
+    jb .next
+    pop rbx
     ret

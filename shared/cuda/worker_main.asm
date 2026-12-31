@@ -10,15 +10,19 @@ default rel
 %include "moe_account.inc"
 %include "model_format.inc"
 %include "decode_timing.inc"
+%include "prefill_timing.inc"
 %include "gpu_math.inc"
+extern prefill_timing_drained
 extern g_expert_cache_mode, g_cfg_nlayers, g_cfg_nexp
 section .rodata
 moe_offer: db "ASM_MOE_V1=1", 0
 evict_offer: db "ASM_MOE_EVICT_V1=1", 0
 delta_offer: db "ASM_SNAP_DELTA_V1=1", 0
 timing_offer: db "ASM_DECODE_TIMING_V1=1", 0
+prefill_offer: db "ASM_PREFILL_TIMING_V1=1", 0
 %else
 %include "decode_timing.inc"
+%include "prefill_timing.inc"
 %include "gpu_math.inc"
 %endif
 
@@ -70,6 +74,8 @@ evict_enabled: resb 1
 timing_requested: resb 1
 timing_enabled: resb 1
 timing_skipped: resb 1
+prefill_requested: resb 1
+prefill_enabled: resb 1
 %endif
 delta_requested: resb 1
 delta_enabled: resb 1
@@ -119,8 +125,16 @@ _start:
     lea     rsi, [rel timing_offer]
     call    str_eq
     test    eax, eax
-    jz      .environment
+    jz      .check_prefill_offer
     mov     byte [timing_requested], 1
+    jmp     .environment
+.check_prefill_offer:
+    mov     rdi, r12
+    lea     rsi, [rel prefill_offer]
+    call    str_eq
+    test    eax, eax
+    jz      .environment
+    mov     byte [prefill_requested], 1
     jmp     .environment
 .options:
 %endif
@@ -222,6 +236,16 @@ _start:
     bts     eax, 28
     mov     ebx, eax
     call    decode_timing_enable
+    ; Prefill timing shares the skip bit and follows the DEC1 trailer.
+    cmp     byte [prefill_requested], 1
+    jne     .timing_ready
+    mov     byte [prefill_enabled], 1
+    bts     ebx, 27
+    lea     rdi, [rel moe_reply]
+    call    prefill_timing_enable
+    lea     rax, [rel prefill_timing_drained]
+    mov     [rel moe_fence_listeners], rax
+.timing_ready:
     mov     eax, ebx
 .check_evict:
 %endif
@@ -388,6 +412,8 @@ _start:
     call    moe_reset
     movzx   edi, byte [timing_skipped]
     call    decode_timing_reset
+    movzx   edi, byte [timing_skipped]
+    call    prefill_timing_reset
 %endif
     dec     r12
     mov     ebx, [tokens + r12*4]
@@ -423,6 +449,8 @@ _start:
 %ifdef MOE_ACCOUNT
     mov     edi, MOE_READ
     call    moe_begin
+    GM_ALWAYS gpu_math_begin_prefill
+    DT_HOOK prefill_enabled, prefill_timing_begin_grant, {[rel pf_installed]}
 %endif
     lea     rdi, [tokens + r14*4]
     mov     esi, r14d
@@ -433,6 +461,8 @@ _start:
     jz      fail
     mov     r13d, eax
 %ifdef MOE_ACCOUNT
+    DT_HOOK prefill_timing_active, prefill_timing_end_grant, r13d
+    PM_ARGS gpu_math_end_prefill, r13d
     call    moe_end
 %endif
     add     r14, r13
@@ -605,6 +635,19 @@ _start:
     mov     edi, 1
     mov     rsi, r13
     mov     edx, DT_BYTES
+    call    sys_write_all
+    test    rax, rax
+    jnz     fail
+    cmp     byte [prefill_enabled], 0
+    je      .send_moe
+    mov     eax, 'PRE1'
+    call    send_word
+    mov     eax, PT_BYTES
+    call    send_word
+    call    prefill_timing_finish
+    mov     edi, 1
+    mov     rsi, rax
+    mov     edx, PT_BYTES
     call    sys_write_all
     test    rax, rax
     jnz     fail

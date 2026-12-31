@@ -40,6 +40,7 @@ pub struct Job {
     telemetry: Telemetry,
     pub input: Vec<u8>,
     pub images: Vec<image::RgbImage>,
+    pub(crate) vision: Option<crate::vision_stats::VisionRecord>,
     queued_bytes: usize,
     pub limit: u32,
     tx: mpsc::Sender<Event>,
@@ -549,6 +550,18 @@ fn trace_recent_scores_drop_the_oldest_frames() {
 }
 
 impl Job {
+    pub(crate) fn request_id(&self) -> u64 {
+        self.entry.id
+    }
+
+    pub(crate) fn conversation_id(&self) -> Option<&str> {
+        self.conversation_id.as_deref()
+    }
+
+    pub(crate) fn queued_at_s(&self) -> u64 {
+        self.entry.queued_at_s
+    }
+
     pub fn record_token(&mut self, bytes: &[u8], now: Instant) -> TokenKind {
         let kind = self.adapter.classify_token(bytes);
         if let Some(tools) = &mut self.tools
@@ -967,6 +980,8 @@ struct State {
     db: Option<rusqlite::Connection>,
     comparison: Option<crate::anchors::Comparison>,
     history: VecDeque<serde_json::Value>,
+    #[serde(default)]
+    vision: crate::vision_stats::VisionLog,
     tool_errors: u64,
     tool_batches: u64,
     prompt: u64,
@@ -1165,6 +1180,7 @@ impl Queue {
             sampling,
             adapter,
             images,
+            vision: None,
             queued_bytes,
             tools: (!specs.is_empty()).then(|| ToolOutput {
                 specs,
@@ -1254,11 +1270,20 @@ impl Queue {
         self.state.lock().unwrap().history.clone()
     }
 
-    pub(crate) fn decode_samples(
+    pub(crate) fn timing_samples<S: crate::moe::timing_report::HistorySample>(
         &self,
-        filter: &crate::moe::decode_summary::Filter,
-    ) -> Vec<crate::moe::decode_summary::Sample> {
+        filter: &crate::moe::timing_report::Filter,
+    ) -> Vec<S> {
         filter.select(&self.state.lock().unwrap().history)
+    }
+
+    pub(crate) fn vision_report(&self) -> crate::vision_stats::VisionReport {
+        self.state.lock().unwrap().vision.report()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_vision(&self, record: crate::vision_stats::VisionRecord) {
+        self.state.lock().unwrap().vision.record(record);
     }
 
     pub fn comparison(&self) -> Option<crate::anchors::Comparison> {
@@ -1350,10 +1375,12 @@ impl Queue {
         let mut prefill_experts = None;
         let mut decode_experts = None;
         let mut decode_timing = None;
+        let mut prefill_timing = None;
         if result.is_ok() && t.complete && !t.failed {
             prefill_experts = job.moe.prefill_account();
             decode_experts = job.moe.decode_account();
             decode_timing = job.moe.decode_timing();
+            prefill_timing = job.moe.prefill_timing();
             self.reports.lock().unwrap().publish(
                 job.entry.id,
                 job.conversation_id.as_deref(),
@@ -1399,6 +1426,9 @@ impl Queue {
                 s.interrupted += 1;
                 "interrupted"
             };
+            if let Some(record) = job.vision.take() {
+                s.vision.record(record);
+            }
             s.history.push_back(serde_json::json!({
                 "reasoning":t.effort.map(|effort| serde_json::json!({
                     "effort":effort,"budget":t.budget,"tokens":t.reasoning_tokens,
@@ -1412,6 +1442,7 @@ impl Queue {
                 "prefill_experts":prefill_experts,
                 "decode_experts":decode_experts,
                 "decode_timing":decode_timing,
+                "prefill_timing":prefill_timing,
                 "calls":t.calls,"prefill_us":t.prefill_us,"decode_us":t.decode_us,"decode_tokens":t.decode_tokens
             }));
             s.corrections += u64::from(job.is_correction());

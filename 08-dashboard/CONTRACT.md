@@ -20,17 +20,23 @@ figure. Each history entry also carries the raw `decode_experts` and
 `decode_timing` measurements. Each slice has a stable `id`. The dashboard
 picks its display wording by `id` and falls back to the API's `label`.
 
+`GET /prefill-timing` does the same for reading time, with the same filters
+and response shape. Its `breakdowns.new_tokens` groups requests by the number
+of newly read tokens, and `gpu_work` scales sampled layer passes up to the
+whole request. History entries carry the raw `prefill_timing` measurement.
+
 `GET /dashboard` and the other page URLs on the API redirect to the dashboard
 origin. Dashboard data routes are not served by the API.
 
 ## Dashboard
 
-The dashboard reads `/telemetry`, `/expert-cache`, `/decode-timing`, and `/metrics` from the API. It publishes:
+The dashboard reads `/telemetry`, `/expert-cache`, `/decode-timing`, `/prefill-timing`, and `/metrics` from the API. It publishes:
 
 - `/dashboard/data`
 - `/dashboard/model/data`
 - `/dashboard/expert-cache/data`
 - `/dashboard/decode-timing/data` (forwards the same filters)
+- `/dashboard/prefill-timing/data` (forwards the same filters)
 - `/dashboard/metrics`
 - `/dashboard/scorecard/*`
 

@@ -1,10 +1,15 @@
+#[macro_use]
+pub(crate) mod timing_wire;
 pub(crate) mod decode_summary;
 pub(crate) mod decode_timing;
 mod eviction;
 mod heat;
 pub(crate) mod journal;
+pub(crate) mod prefill_summary;
+pub(crate) mod prefill_timing;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timing_report;
 mod wire;
 
 #[cfg(test)]
@@ -49,7 +54,8 @@ pub(crate) struct Pass {
 pub(crate) struct Reply {
     pass: Option<Pass>,
     evictions: Option<Vec<u64>>,
-    timing: decode_timing::ReplyTiming,
+    timing: timing_wire::ReplyTiming<decode_timing::DecodeTiming>,
+    prefill: timing_wire::ReplyTiming<prefill_timing::PrefillTiming>,
     incomplete: bool,
 }
 
@@ -75,6 +81,14 @@ impl Reply {
 
     pub(crate) fn decode_timing(&self) -> Option<decode_timing::DecodeTiming> {
         self.timing.measured()
+    }
+
+    pub(crate) fn include_prefill_timing(&mut self, pass: Option<prefill_timing::PrefillTiming>) {
+        self.prefill.include(pass);
+    }
+
+    pub(crate) fn prefill_timing(&self) -> Option<prefill_timing::PrefillTiming> {
+        self.prefill.measured()
     }
 
     fn complete_pass(&self) -> Option<&Pass> {

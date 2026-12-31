@@ -307,7 +307,7 @@
       const [modelResult] = await Promise.allSettled([
         fetch('/dashboard/model/data', {cache: 'no-store', signal: AbortSignal.timeout(8000)}),
         refreshExpertCache(),
-        window.decodeTiming?.refresh()
+        window.timingViews?.refresh()
       ]);
       if (modelResult.status !== 'fulfilled') throw modelResult.reason;
       const response = modelResult.value;

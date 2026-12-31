@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gpu_math_driver.h"
 #include "gpu_math_settings.h"
+#include "prefill_math.h"
 #include "kernel_profile.h"
 #include "launch_router.h"
 #include "recurrent_mirror.h"
@@ -12,39 +14,24 @@
 enum { CARDS = 2, PEER = 1, MAX_KERNELS = 128, HOST_CACHED = 1, RESIDUAL_RESERVE = 1 << 16 };
 enum { ALL_FEATURES = (1 << FEATURE_COUNT) - 1, DEFAULT_FEATURES = ALL_FEATURES };
 
-/* Mirrors LAUNCH_* in cuda_driver.inc. */
-typedef struct LaunchConfig {
-    uint32_t grid[3];
-    uint32_t block[3];
-    uint32_t shared;
-    void **params;
-    void *stream;
-} LaunchConfig;
-_Static_assert(sizeof(LaunchConfig) == 48, "LaunchConfig layout");
-
 typedef struct Runtime {
     uint64_t device;
     void *context;
 } Runtime;
 
 void cuda_check_or_die(int status, const char *what);
-void cuda_launch(void *function, const LaunchConfig *config);
 void cuda_stream_sync(void *stream);
-void *cuda_load_ptx_mod_raw(const char *ptx);
-void *cuda_get_fn_raw(void *module, const char *name);
-int cuEventCreate(void **event, unsigned flags);
-int cuEventRecord(void *event, void *stream);
-int cuEventElapsedTime(float *ms, void *begin, void *end);
 int cuMemcpyDtoDAsync_v2(uint64_t target, uint64_t source, size_t bytes, void *stream);
 int cuMemsetD8Async(uint64_t target, unsigned char value, size_t bytes, void *stream);
 int cuCtxGetCurrent(void **context);
 int cuCtxSetCurrent(void *context);
 
-extern uint32_t pf_installed, g_expert_cache_mode, g_cfg_hc_d, g_cfg_n_lin_layers;
+extern uint32_t g_expert_cache_mode, g_cfg_hc_d, g_cfg_n_lin_layers;
 extern uint64_t g_dual_gpu, g_q2_path, peer_bytes, g_d_h, g_d_hnorm, g_d_hc_inj, g_d_slab;
 extern uint64_t g_d_lin_ssm, g_lin_ssm_stride, g_d_lin_cstates, g_lin_cstate_stride;
 extern uint64_t peer_pf_base, pf_alloc_bytes;
 extern void *g_stream;
+extern void (*moe_fence_listeners[2])(uint32_t device);
 extern Runtime peer_rt;
 
 typedef struct KnownKernel {
@@ -102,6 +89,7 @@ void gpu_math_register(const char *name, void *function)
         abort();
     }
     card->known[card->known_count++] = (KnownKernel){function, name, launch_router_classify(name)};
+    prefill_math_register(math.loaded % CARDS, name, function);
 }
 
 static void issue(void *context, const KernelLaunch *launch)
@@ -146,9 +134,10 @@ static void apply_settings(void)
     recurrent_mirror_init(&math.mirror, &layout, &peer_copies);
 }
 
-void gpu_math_load_card(const char *ptx)
+void gpu_math_load_card(const char *ptx, const char *prefill_ptx)
 {
     Card *card = &math.cards[math.loaded % CARDS];
+    prefill_math_load_card(math.loaded % CARDS, prefill_ptx);
     void *module = cuda_load_ptx_mod_raw(ptx);
     for (int i = 0; i < FAST_COUNT; i++)
         card->fast[i] = cuda_get_fn_raw(module, launch_router_fast_name(i));
@@ -239,6 +228,19 @@ static void release_mirror(void)
     recurrent_mirror_release(&math.mirror);
     cuda_stream_sync(math.peer_stream);
     cuda_check_or_die(cuCtxSetCurrent(previous), "cuCtxSetCurrent");
+}
+
+void gpu_math_begin_prefill(void)
+{
+    /* A reply's profile shares the recorder, so it keeps ownership. */
+    prefill_math_begin(is_supported(), !math.in_reply);
+    moe_fence_listeners[1] = prefill_math_drained;
+}
+
+void gpu_math_end_prefill(uint32_t tokens)
+{
+    moe_fence_listeners[1] = NULL;
+    prefill_math_end(tokens);
 }
 
 void gpu_math_begin_reply(void)

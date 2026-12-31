@@ -38,6 +38,8 @@ class Case:
     reference: list = field(default_factory=list)
     candidate: list = field(default_factory=list)
     scratch: list = field(default_factory=list)
+    # Removes ordering that the reference itself leaves unspecified.
+    canonical: object = None
 
     def input(self, name, values):
         self.buffers[name] = np.ascontiguousarray(values).tobytes()
@@ -130,6 +132,8 @@ def compare_case(device, case):
         actual = arena.run(case.candidate)
     finally:
         arena.close()
+    if case.canonical:
+        expected, actual = case.canonical(expected), case.canonical(actual)
     for name in case.outputs:
         require_identical(f"{case.name}/{name}", expected[name], actual[name])
     return expected

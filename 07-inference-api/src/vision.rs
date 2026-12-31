@@ -112,6 +112,7 @@ pub fn command(profile: crate::qwen::Profile) -> io::Result<Option<Command>> {
                 .process_group(0)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true);
             Ok(Some(command))
         }
@@ -136,6 +137,7 @@ pub async fn encode(
         .stdout
         .as_mut()
         .ok_or_else(|| io::Error::other("missing encoder stdout"))?;
+    let mut stderr = child.stderr.take();
     let mut frame = (images.len() as u32).to_le_bytes().to_vec();
     for image in images {
         let (w, h) = image.dimensions();
@@ -146,16 +148,75 @@ pub async fn encode(
         frame.extend((w / 32).to_le_bytes());
         let offset = frame.len();
         frame.resize(offset + (w * h / 1024) as usize * hidden * 2, 0);
-        output.read_exact(&mut frame[offset..]).await?;
+        if let Err(error) = output.read_exact(&mut frame[offset..]).await {
+            return Err(encoder_failure(&mut child, stderr.as_mut(), error).await);
+        }
     }
     // Closing stdin ends the encoder's frame loop and releases its GPU context.
     drop(child.stdin.take());
     drop(child.stdout.take());
     let status = child.wait().await?;
     if !status.success() {
-        return Err(io::Error::other(format!("vision encoder exited: {status}")));
+        return Err(encoder_status_error(status, stderr.as_mut()).await);
     }
     Ok(frame)
+}
+
+async fn encoder_failure(
+    child: &mut tokio::process::Child,
+    stderr: Option<&mut tokio::process::ChildStderr>,
+    error: io::Error,
+) -> io::Error {
+    let _ = child.kill().await;
+    let status = child.wait().await.ok();
+    let mut detail = String::new();
+    if let Some(stderr) = stderr {
+        let _ = stderr.read_to_string(&mut detail).await;
+    }
+    let detail = detail.trim();
+    if detail.is_empty() {
+        match status {
+            Some(status) => io::Error::other(format!("{error}; vision encoder exited: {status}")),
+            None => error,
+        }
+    } else {
+        io::Error::other(format!("{error}: {detail}"))
+    }
+}
+
+async fn encoder_status_error(
+    status: std::process::ExitStatus,
+    stderr: Option<&mut tokio::process::ChildStderr>,
+) -> io::Error {
+    let mut detail = String::new();
+    if let Some(stderr) = stderr {
+        let _ = stderr.read_to_string(&mut detail).await;
+    }
+    let detail = detail.trim();
+    if detail.is_empty() {
+        io::Error::other(format!("vision encoder exited: {status}"))
+    } else {
+        io::Error::other(format!("vision encoder exited: {status}: {detail}"))
+    }
+}
+
+pub fn gpu1_free_mib() -> Option<u64> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--id=1",
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]

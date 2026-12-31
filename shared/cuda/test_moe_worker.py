@@ -10,9 +10,10 @@ def words(*values):
     return struct.pack(f"<{len(values)}I", *values)
 
 
-def run_worker(measured, requests, evict=False, timing=False):
+def run_worker(measured, requests, evict=False, timing=False, prefill=False):
     env = {**os.environ, "ASM_MOE_V1": str(int(measured)),
-           "ASM_DECODE_TIMING_V1": str(int(timing))}
+           "ASM_DECODE_TIMING_V1": str(int(timing)),
+           "ASM_PREFILL_TIMING_V1": str(int(prefill))}
     if evict:
         env["ASM_MOE_EVICT_V1"] = "1"
     process = subprocess.run(
@@ -35,6 +36,8 @@ TRAILER = b"MOE1" + words(98624)
 EVICT_TRAILER = b"EVC1" + words(98304)
 TIMING_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 28))
 TIMING_TRAILER = b"DEC1" + words(288)
+PREFILL_HEADER = b"Q4W4" + words(524288 | (1 << 31) | (1 << 28) | (1 << 27))
+PREFILL_TRAILER = b"PRE1" + words(312)
 
 
 class WorkerAccountingTests(unittest.TestCase):
@@ -95,6 +98,36 @@ class WorkerAccountingTests(unittest.TestCase):
         self.assertEqual(first[0], 0)
         second, _ = self.split_timing(rest[len(OUTPUT):])
         self.assertEqual(second[0], 1)
+
+    def test_prefill_timing_follows_dec1_and_resets_per_request(self):
+        response = run_worker(True, GENERATE + PROMPT + words(0), timing=True, prefill=True)
+        start = len(PREFILL_HEADER + OUTPUT)
+        self.assertEqual(response[:start], PREFILL_HEADER + OUTPUT)
+        first, rest = self.split_prefill(response[start:])
+        self.assertEqual(first[0], 1)
+        self.assertEqual(first[1], sum(first[7:13]) + sum(first[23:29]))
+        self.assertEqual(first[21], 1)
+        second, rest = self.split_prefill(rest[8:])
+        self.assertEqual((second[0], second[1], second[21]), (0, 0, 0))
+        self.assertEqual(rest, b"")
+
+    def test_skipped_request_sends_an_empty_prefill_report(self):
+        skipped = words((1 << 27) | 1) + GENERATE[4:]
+        response = run_worker(True, skipped, timing=True, prefill=True)
+        report, _ = self.split_prefill(response[len(PREFILL_HEADER + OUTPUT):])
+        self.assertEqual(report[0], 0)
+
+    def test_prefill_timing_needs_decode_timing(self):
+        self.assertEqual(run_worker(True, words(1, 0), prefill=True), HEADER + words(0))
+
+    def split_prefill(self, response):
+        self.assertEqual(response[:8], TIMING_TRAILER)
+        start = 8 + 288
+        self.assertEqual(response[start:start + 8], PREFILL_TRAILER)
+        report = struct.unpack_from("<39Q", response, start + 8)
+        end = start + 8 + 312
+        self.assertEqual(response[end:end + 8], TRAILER)
+        return report, response[end + 8 + 98624:]
 
     def split_timing(self, response):
         assert response[:8] == TIMING_TRAILER
